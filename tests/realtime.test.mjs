@@ -1,0 +1,171 @@
+/*! Copyright (c) 2026 xueheyezi and WhaleCall contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {setTimeout as delay} from 'node:timers/promises';
+import {Realtime} from '../src/realtime.ts';
+import {seedOptions} from '../src/seed.ts';
+import {bytes,probeFrame} from '../src/pcm.ts';
+import {fakeSeed,sample,asr,tts} from './fake-seed.mjs';
+import {until} from './fake-media.mjs';
+
+async function connected(t,options={}) {
+  const f=await fakeSeed(t,options);
+  const output=[];
+  let cleared=0,blocked=false;
+  const voice=new Realtime(f.options,{
+    write:pcm=>{if(blocked) return false; output.push(pcm); return true;},
+    pending:()=>0,
+    clear:()=>{cleared++;return true;},
+  });
+  t.after(()=>voice.stop());
+  const status=()=>voice.status();
+  voice.start();
+  if (options.manual) await until(()=>f.input.length);
+  else await until(()=>status().phase==='listening');
+  return {...f,voice,status,outputFrames:output,clears:()=>cleared,block:value=>{blocked=value;}};
+}
+
+test('模型只允许固定供应商，禁止自定义目标、透传参数或把密钥放入配置',()=>{
+  const cfg={enabled:true,provider:'seeduplex'};
+  const key='x'.repeat(32);
+  const options=seedOptions(cfg,key);
+  assert.ok(!JSON.stringify(options).includes(key));
+  for (const patch of [{enabled:'true'},{provider:'local'},{voice:'bad voice'},{key},{endpoint:'ws://127.0.0.1'},
+    {voice:'a'.repeat(97)},{instructions:'读出历史'}]) assert.throws(()=>seedOptions({...cfg,...patch},key));
+  assert.throws(()=>seedOptions(cfg,''));
+  assert.throws(()=>seedOptions(cfg,key+'\r\nX: leaked'));
+});
+
+test('握手前不缓存、不上传，协商格式正确，握手后静音与语音同样实时发送',async t=>{
+  const f=await connected(t,{manual:true});
+  const create=f.input[0];
+  assert.equal(create.type,'session.create');
+  assert.equal(create.session.model,'1.2.6.1');
+  assert.deepEqual(create.session.audio.input.format,{type:'pcm',rate:16000});
+  assert.deepEqual(create.session.audio.output.format,{type:'pcm_s16le',rate:24000});
+  assert.equal(create.session.audio.output.voice,'test_voice');
+  assert.ok(!('id' in create.session) && !('tools' in create.session));
+  f.voice.capture(probeFrame(1));
+  await delay(35);
+  assert.equal(f.input.length,1);
+  f.send('session.created');
+  await until(()=>f.status().phase==='listening');
+  f.voice.capture(Buffer.alloc(bytes));
+  f.voice.capture(probeFrame(2));
+  await until(()=>f.times.length===2);
+  const audio=f.events('input_audio_buffer.append').map(msg=>Buffer.from(msg.audio,'base64'));
+  assert.deepEqual(audio[0],Buffer.alloc(640));
+  assert.equal(audio[1].length,640);
+  assert.ok(audio[1].some(v=>v));
+  assert.equal(f.voice.stop(),true);
+  f.voice.capture(probeFrame(3));
+  await until(()=>f.events('session.close').length);
+  assert.equal(f.voice.stop(),false);
+  assert.equal(f.status().phase,'stopped');
+  assert.equal(f.times.length,2);
+});
+
+test('全双工插话清空缓冲，确认前后迟到的旧语音、旧结束事件与用量不串话',async t=>{
+  const f=await connected(t);
+  f.send(asr+'completed',{transcript:'不应泄露的词'});
+  f.output('started',1,{response_id:''});
+  f.output('delta',1,{delta:sample(6000,960*35)});
+  await until(()=>f.outputFrames.length>0);
+  assert.equal(f.status().phase,'responding');
+  assert.ok(f.status().firstPacketMs>=0);
+  f.voice.capture(probeFrame(2));
+  await until(()=>f.times.length>0);
+  f.send(asr+'started');
+  f.send(asr+'started');
+  await until(()=>f.events('response.cancel').length===1);
+  assert.equal(f.clears(),1);
+  assert.equal(f.status().bufferedMs,0);
+  const cut=f.outputFrames.length;
+  f.voice.capture(probeFrame(3));
+  f.output('delta',1,{delta:sample()});
+  f.output('done',1);
+  f.send('response.canceled',{event_id:'ack'});
+  f.output('started',1);
+  f.output('delta',1,{delta:sample()});
+  f.output('started',2,{response_id:''});
+  f.output('delta',1,{delta:sample()});
+  f.send('response.done',{usage:{tokens:99}});
+  f.output('done',1);
+  f.output('delta',2,{delta:sample(-5000,1500)});
+  f.output('done',2);
+  await until(()=>f.outputFrames.length>=cut+2 && f.times.length===2);
+  await delay(45);
+  assert.equal(f.outputFrames.length,cut+2);
+  assert.ok(f.outputFrames.slice(cut).every(p=>p.readInt16LE(220)<-4500));
+  assert.equal(f.status().interruptions,1);
+  assert.equal(f.status().phase,'listening');
+  assert.ok(!JSON.stringify(f.status()).includes('不应泄露'));
+  assert.equal(f.events('response.cancel').length,1);
+});
+
+test('远端取消立即停止，手动清除已生成的余音不再发送取消指令',async t=>{
+  const f=await connected(t);
+  f.block(true);
+  f.output('started',1);
+  f.output('delta',1,{delta:sample()});
+  await until(()=>f.status().bufferedMs>0);
+  f.send('response.canceled');
+  await until(()=>f.clears()===1);
+  f.output('started',2);
+  f.output('delta',2,{delta:sample()});
+  f.output('done',2);
+  await until(()=>f.status().bufferedMs===40);
+  assert.ok(f.voice.interrupt());
+  f.block(false);
+  await delay(60);
+  assert.equal(f.outputFrames.length,0);
+  assert.equal(f.clears(),2);
+  assert.equal(f.events('response.cancel').length,0);
+});
+
+test('上行拥塞只保留最近三帧，停止后不补发',async t=>{
+  const f=await connected(t);
+  for(let i=0;i<80;i++) f.voice.capture(Buffer.alloc(bytes));
+  assert.ok(f.status().dropped>=76);
+  f.voice.stop();
+  await until(()=>f.events('session.close').length);
+  assert.equal(f.times.length,1);
+});
+
+test('打断未确认时限时关闭，拒绝继续发送与复用',async t=>{
+  const f=await connected(t);
+  f.output('started',1);
+  await until(()=>f.status().phase==='responding');
+  assert.equal(f.voice.interrupt(),true);
+  f.output('started',2);
+  f.output('delta',2,{delta:sample()});
+  await until(()=>!f.status().active);
+  assert.equal(f.status().issue,'timeout');
+  assert.equal(f.outputFrames.length,0);
+  f.voice.start();
+  await delay(35);
+  assert.equal(f.sessions.length,1);
+});
+
+for (const [label,issue,attack] of [
+  ['模型拒绝请求','service',f=>f.send('error',{message:'private-text'})],
+  ['非 PCM 数据','protocol',f=>f.output('delta',1,{delta:'!bad'})],
+  ['缺少回复身份','protocol',f=>f.send(tts+'delta',{delta:sample()})],
+  ['二进制帧','protocol',f=>f.sessions[0].socket.send(Buffer.from('private-text'))],
+  ['断网','network',f=>f.sessions[0].socket.terminate()],
+  ['播放积压','backlog',f=>{for(let n=0;n<5;n++) f.output('delta',1,{delta:sample(30,960*48)});}],
+]) test(label+'时只停止本次模型会话，无敏感错误或重试',async t=>{
+  const f=await connected(t);
+  f.block(true);
+  f.output('started',1);
+  attack(f);
+  await until(()=>!f.status().active);
+  assert.equal(f.status().issue,issue);
+  assert.equal(f.status().bufferedMs,0);
+  assert.equal(f.clears(),1);
+  assert.ok(!JSON.stringify(f.status()).includes('private-text'));
+  assert.equal(f.sessions.length,1);
+});

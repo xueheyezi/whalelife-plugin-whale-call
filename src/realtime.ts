@@ -1,0 +1,261 @@
+/*! Copyright (c) 2026 xueheyezi and WhaleCall contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+import WebSocket from 'ws';
+import { record } from './bridge.ts';
+import { frameMs } from './pcm.ts';
+import { Microphone, Speaker } from './resample.ts';
+import { createSession, decodeAudio, disconnect, type SeedOptions } from './seed.ts';
+
+type Packet = Record<string,unknown>;
+type Output = { write:(pcm:Buffer)=>boolean; clear:()=>boolean; pending:()=>number };
+type Phase='idle'|'invalid'|'connecting'|'listening'|'responding'|'interrupting'|'stopped'|'failed';
+export type VoiceState={
+  phase:Phase; active:boolean; uploaded:number; dropped:number; bufferedMs:number;
+  interruptions:number; firstPacketMs:number|null; issue?:'timeout'|'network'|'service'|'protocol'|'backlog';
+};
+export const voiceState=(phase:Phase):VoiceState=>({
+  phase, active:false, uploaded:0, dropped:0, bufferedMs:0, interruptions:0, firstPacketMs:null,
+});
+
+// A late scheduler tick must never blast a backlog of input or output into a socket.
+class Pacer {
+  private due=0;
+  private timer?:NodeJS.Timeout;
+
+  pump(send:()=>boolean) {
+    if (this.timer) return;
+    const now=performance.now();
+    if (now>=this.due-1) {
+      this.due=Math.max(this.due+frameMs,now+frameMs-1);
+      if (!send()) return;
+    }
+    this.timer=setTimeout(()=>{
+      this.timer=undefined;
+      this.pump(send);
+    },Math.max(1,Math.round(this.due-performance.now())));
+  }
+
+  reset() { clearTimeout(this.timer); this.timer=undefined; this.due=0; }
+}
+
+function id(value:unknown) {
+  if (value===undefined || value===null) return '';
+  if (typeof value!=='string' || value.length>256) throw Error();
+  return value;
+}
+
+type Turn = { question:string; response:string; speaker:Speaker; received:boolean };
+const maxFrames=200;
+
+// One instance owns exactly one cloud session. No retry, history or audio crosses this boundary.
+export class Realtime {
+  private config:SeedOptions;
+  private out:Output;
+  private ws?:WebSocket;
+  private state=voiceState('idle');
+  private serial=0;
+  private deadline?:NodeJS.Timeout;
+  private mic=new Microphone();
+  private input:{data:Buffer; at:number}[]=[];
+  private output:Buffer[]=[];
+  private sendClock=new Pacer();
+  private playClock=new Pacer();
+  private turn?:Turn;
+  private retired=new Set<string>();
+  private endOfSpeech?:number;
+
+  constructor(config:SeedOptions, output:Output) {
+    this.config=config;
+    this.out=output;
+  }
+
+  status():VoiceState {
+    return {...this.state,bufferedMs:this.output.length*frameMs};
+  }
+
+  start() {
+    if (this.state.phase!=='idle') return;
+    this.state.phase='connecting';
+    this.state.active=true;
+    try {
+      const ws=this.ws=this.config.open();
+      this.arm(8500);
+      ws.on('error',()=>this.stop('network'));
+      ws.on('close',()=>this.stop('network'));
+      ws.on('open',()=>this.send(createSession(this.config.voice)));
+      ws.on('message',(data,binary)=>{
+        if (!this.state.active) return;
+        try {
+          if (binary) throw Error();
+          this.receive(record(JSON.parse(data.toString())));
+        } catch { this.stop('protocol'); }
+      });
+    } catch { this.stop('network'); }
+  }
+
+  private arm(ms:number) {
+    clearTimeout(this.deadline);
+    this.deadline=setTimeout(()=>this.stop('timeout'),ms);
+  }
+
+  private send(packet:Packet) {
+    if (!this.state.active) return false;
+    const ws=this.ws;
+    if (!ws || ws.readyState!==WebSocket.OPEN) { this.stop('network'); return false; }
+    if (ws.bufferedAmount>8192) { this.stop('backlog'); return false; }
+    try {
+      ws.send(JSON.stringify({...packet,event_id:'event_'+(++this.serial)}));
+      return true;
+    } catch { this.stop('network'); return false; }
+  }
+
+  capture(data:Buffer) {
+    if (!this.state.active || this.state.phase==='connecting') return;
+    if (this.input.length===3) { this.input.shift(); this.state.dropped++; }
+    this.input.push({data,at:performance.now()});
+    this.sendClock.pump(()=>{
+      while (this.input.length && performance.now()-this.input[0].at>75) {
+        this.input.shift();
+        this.state.dropped++;
+      }
+      const frame=this.input.shift();
+      if (!frame || !this.state.active) return false;
+      const audio=this.mic.convert(frame.data).toString('base64');
+      if (this.send({type:'input_audio_buffer.append',audio})) this.state.uploaded++;
+      return !!this.input.length;
+    });
+  }
+
+  private play(frames:Buffer[]) {
+    if (this.output.length+frames.length>maxFrames) { this.stop('backlog'); return; }
+    this.output.push(...frames);
+    if (!this.output.length) return;
+    this.playClock.pump(()=>{
+      if (!this.output.length || !this.state.active) return false;
+      if (this.out.write(this.output[0])) this.output.shift();
+      return !!this.output.length;
+    });
+  }
+
+  private retire() {
+    if (!this.turn) return;
+    const {response,question}=this.turn;
+    if (response) this.retired.add('r:'+response);
+    if (question) this.retired.add('q:'+question);
+    // Never forget an interrupted ID during a session.
+    if (this.retired.size>8192) this.stop('backlog');
+    this.turn=undefined;
+  }
+
+  private flush() {
+    this.playClock.reset();
+    this.output.length=0;
+    this.out.clear();
+  }
+
+  interrupt(remote=false) {
+    if (!this.state.active || this.state.phase==='connecting') return false;
+    if (this.state.phase==='interrupting') {
+      if (remote) {
+        clearTimeout(this.deadline);
+        this.state.phase='listening';
+      }
+      return false;
+    }
+    const generating=!!this.turn;
+    if (!generating && !this.output.length && !this.out.pending()) return false;
+    this.state.interruptions++;
+    this.retire();
+    if (!this.state.active) return true;
+    this.flush();
+    if (!this.state.active) return true;
+    if (generating && !remote) {
+      this.state.phase='interrupting';
+      this.arm(2500);
+      this.send({type:'response.cancel'});
+    } else this.state.phase='listening';
+    return true;
+  }
+
+  private receive(msg:Packet) {
+    if (typeof msg.type!=='string') throw Error();
+    if (msg.type==='error' || msg.type==='session.closed') { this.stop('service'); return; }
+    if (this.state.phase==='connecting') {
+      if (msg.type!=='session.created') throw Error();
+      clearTimeout(this.deadline);
+      this.state.phase='listening';
+      return;
+    }
+    if (msg.type==='conversation.item.input_audio_transcription.started') {
+      this.endOfSpeech=undefined;
+      this.interrupt();
+      return;
+    }
+    if (msg.type==='conversation.item.input_audio_transcription.completed') {
+      this.endOfSpeech=performance.now();
+      return;
+    }
+    if (msg.type==='response.canceled') {
+      const response=id(msg.response_id);
+      if (this.state.phase!=='interrupting' && response && this.retired.has('r:'+response)) return;
+      this.interrupt(true);
+      return;
+    }
+    // response.done carries usage and can arrive after the next utterance.
+    if (!['response.output_audio.started','response.output_audio.delta','response.output_audio.done'].includes(msg.type)) return;
+    if (this.state.phase==='interrupting') return;
+    const question=id(msg.question_id), response=id(msg.response_id);
+    if (this.retired.has('r:'+response) || this.retired.has('q:'+question)) return;
+    if (msg.type==='response.output_audio.started') {
+      if (this.turn && ((question && this.turn.question && question!==this.turn.question) ||
+                        (response && this.turn.response && response!==this.turn.response))) {
+        this.retire();
+        if (!this.state.active) return;
+        this.flush();
+        if (!this.state.active) return;
+      }
+      this.turn??={question,response,speaker:new Speaker(),received:false};
+      this.state.phase='responding';
+    }
+    // Require a fresh synthesis start and bind its first non-empty IDs.
+    const turn=this.turn;
+    if (!turn || (turn.question && question && question!==turn.question) ||
+        (turn.response && response && response!==turn.response)) return;
+    turn.response||=response;
+    turn.question||=question;
+    if (msg.type==='response.output_audio.delta') {
+      if (!response && !question) throw Error();
+      if (!turn.received) {
+        turn.received=true;
+        this.state.firstPacketMs=this.endOfSpeech===undefined ? null : Math.round(performance.now()-this.endOfSpeech);
+        this.endOfSpeech=undefined;
+      }
+      this.play(turn.speaker.push(decodeAudio(msg.delta)));
+    } else if (msg.type==='response.output_audio.done') {
+      const frames=turn.speaker.push(Buffer.alloc(0),true);
+      this.retire();
+      if (!this.state.active) return;
+      this.state.phase='listening';
+      this.play(frames);
+    }
+  }
+
+  stop(issue?:VoiceState['issue']) {
+    if (!this.state.active) return false;
+    this.state.active=false;
+    this.state.phase=issue?'failed':'stopped';
+    this.state.issue=issue;
+    clearTimeout(this.deadline);
+    this.sendClock.reset();
+    this.input.length=0;
+    this.mic=new Microphone();
+    this.turn=undefined;
+    this.retired.clear();
+    this.flush();
+    if (this.ws) disconnect(this.ws);
+    this.ws=undefined;
+    return true;
+  }
+}
