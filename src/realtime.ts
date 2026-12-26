@@ -6,10 +6,12 @@ import WebSocket from 'ws';
 import { record } from './bridge.ts';
 import { frameMs } from './pcm.ts';
 import { Microphone, Speaker } from './resample.ts';
+import { PlayedTurns, type Receipt } from './played.ts';
+import type { Prepared } from './persona.ts';
 import { createSession, decodeAudio, disconnect, type SeedOptions } from './seed.ts';
 
 type Packet = Record<string,unknown>;
-type Output = { write:(pcm:Buffer)=>boolean; clear:()=>boolean; pending:()=>number };
+type Output = { write:(pcm:Buffer,ack?:Receipt)=>boolean; clear:()=>boolean; pending:()=>number };
 type Phase='idle'|'invalid'|'connecting'|'listening'|'responding'|'interrupting'|'stopped'|'failed';
 export type VoiceState={
   phase:Phase; active:boolean; uploaded:number; dropped:number; bufferedMs:number;
@@ -71,7 +73,9 @@ export class Realtime {
   private deadline?:NodeJS.Timeout;
   private mic=new Microphone();
   private input:{data:Buffer; at:number}[]=[];
-  private output:Buffer[]=[];
+  private output:{pcm:Buffer;ack?:Receipt}[]=[];
+  private instructions?:string;
+  private played?:PlayedTurns;
   private sendClock=new Pacer();
   private playClock=new Pacer();
   private turn?:Turn;
@@ -79,9 +83,11 @@ export class Realtime {
   private retired=new Set<string>();
   private endOfSpeech?:number;
 
-  constructor(config:SeedOptions, output:Output) {
+  constructor(config:SeedOptions, output:Output, prepared?:Prepared) {
     this.config=config;
     this.out=output;
+    this.instructions=prepared?.instructions;
+    if (prepared?.remember) this.played=new PlayedTurns(prepared.remember);
   }
 
   status():VoiceState {
@@ -97,7 +103,10 @@ export class Realtime {
       this.arm(8500);
       ws.on('error',()=>this.stop('network'));
       ws.on('close',()=>this.stop('network'));
-      ws.on('open',()=>this.send(createSession(this.config.voice)));
+      ws.on('open',()=>{
+        this.send(createSession(this.config.voice,this.instructions));
+        this.instructions=undefined;
+      });
       ws.on('message',(data,binary)=>{
         if (!this.state.active) return;
         try {
@@ -143,11 +152,12 @@ export class Realtime {
 
   private play(frames:Buffer[]) {
     if (this.output.length+frames.length>maxFrames) { this.stop('backlog'); return; }
-    this.output.push(...frames);
+    for (const pcm of frames) this.output.push({pcm,ack:this.played?.frame()});
     if (!this.output.length) return;
     this.playClock.pump(()=>{
       if (!this.output.length || !this.state.active) return false;
-      if (this.out.write(this.output[0])) this.output.shift();
+      const {pcm,ack}=this.output[0];
+      if (this.out.write(pcm,ack)) this.output.shift();
       return !!this.output.length;
     });
   }
@@ -166,6 +176,7 @@ export class Realtime {
   }
 
   private flush() {
+    this.played?.discard();
     this.playClock.reset();
     this.output.length=0;
     this.out.clear();
@@ -209,10 +220,24 @@ export class Realtime {
     if (msg.type==='conversation.item.input_audio_transcription.started') {
       this.endOfSpeech=undefined;
       this.interrupt();
+      this.played?.start(id(msg.item_id));
       return;
     }
     if (msg.type==='conversation.item.input_audio_transcription.completed') {
       this.endOfSpeech=performance.now();
+      this.played?.transcribed(id(msg.item_id),msg.transcript ?? msg.text);
+      return;
+    }
+    if (msg.type==='conversation.item.input_audio_transcription.failed') {
+      this.played?.discard();
+      return;
+    }
+    if (msg.type==='response.output_text.done' && this.played) {
+      const question=id(msg.question_id),response=id(msg.response_id);
+      if (this.played.waitingText(question,response) || (this.state.phase!=='interrupting' &&
+          !this.retired.has('r:'+response) && !this.retired.has('q:'+question))) {
+        this.played.text(question,response,msg.text);
+      }
       return;
     }
     if (msg.type==='response.canceled') {
@@ -264,11 +289,13 @@ export class Realtime {
       }
       this.play(turn.speaker.push(decodeAudio(msg.delta)));
     } else if (msg.type==='response.output_audio.done') {
+      if (msg.error || (msg.status_code!==undefined && msg.status_code!==0)) this.played?.discard();
       const frames=turn.speaker.push(Buffer.alloc(0),true);
       this.retire();
       if (!this.state.active) return;
       this.state.phase='listening';
       this.play(frames);
+      this.played?.ended(turn.question,turn.response);
     }
   }
 
@@ -280,6 +307,7 @@ export class Realtime {
     clearTimeout(this.deadline);
     this.sendClock.reset();
     this.input.length=0;
+    this.instructions=undefined;
     this.mic=new Microphone();
     this.turn=undefined;
     this.canceling=undefined;

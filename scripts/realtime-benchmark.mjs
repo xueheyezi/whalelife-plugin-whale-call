@@ -26,7 +26,7 @@ function summary(times) {
     p95Ms:ms(sorted[Math.ceil(times.length*.95)-1]),maxMs:ms(sorted.at(-1))};
 }
 
-let timer;
+let timer,remembered=0;
 try {
   media.sync(bridge.target);
   await until(()=>{
@@ -34,7 +34,7 @@ try {
     bridge.capture();
     return false;
   });
-  assert.ok(media.startVoice());
+  assert.ok(media.startVoice({instructions:'离线合成测试',remember:()=>{remembered++;}}));
   await until(()=>media.status().voice.phase==='listening');
   const started=performance.now();
   const tick=()=>{
@@ -45,11 +45,13 @@ try {
   };
   tick();
   await until(()=>model.times.length>=2);
+  model.send(asr+'started',{item_id:'i1'});
   for(let turn=1;turn<=rounds;turn++) {
     const before=writes.length;
     const sign=turn%2?1:-1;
     const delta=sample(sign*4000,1920);
-    model.send(asr+'completed');
+    model.send(asr+'completed',{item_id:'i'+turn,transcript:'我们去散步吧'});
+    model.send('response.output_text.done',{question_id:'q'+turn,response_id:'r'+turn,text:'一起去公园吧'});
     model.output('started',turn,{response_id:''});
     const sent=performance.now();
     model.output('delta',turn,{delta});
@@ -58,7 +60,7 @@ try {
     model.output('delta',turn,{delta});
     await until(()=>writes.length>=before+2);
     const cut=performance.now();
-    model.send(asr+'started');
+    model.send(asr+'started',{item_id:'i'+(turn+1)});
     await until(()=>clears.length===turn && model.events('response.cancel').length===turn);
     stop.push(clears[turn-1]-cut);
     assert.ok(bridge.writes.slice(before).every(w=>sign*w.data.readInt16LE(160)>3500));
@@ -71,12 +73,13 @@ try {
   await until(()=>model.times.length+media.status().voice.dropped===captured.length);
   const state=media.status();
   assert.equal(state.voice.interruptions,rounds);
+  assert.equal(remembered,0);
   assert.equal(state.voice.bufferedMs,0);
   assert.equal(state.gaps,0);
   const upload=model.times.map((time,i)=>time-captured[i]);
   console.log(JSON.stringify({
     durationMs:Math.round(performance.now()-started),rounds,uploaded:state.voice.uploaded,
-    dropped:state.voice.dropped,played:state.played,
+    dropped:state.voice.dropped,played:state.played,remembered,
     captureToModel:state.voice.dropped ? null : summary(upload),
     first40msChunkToWrite:summary(first),speechStartedToClear:summary(stop),
   },null,2));

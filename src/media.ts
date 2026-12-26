@@ -9,6 +9,8 @@ import WebSocket from 'ws';
 import { record } from './bridge.ts';
 import { Realtime, voiceState, type VoiceState } from './realtime.ts';
 import type { SeedOptions } from './seed.ts';
+import type { Prepared } from './persona.ts';
+import type { Receipt } from './played.ts';
 import { bytes, createEchoFilter, format, frameMs, probeFrame, rmsDb, type EchoFilter } from './pcm.ts';
 
 export type MediaOptions = { port: number; receiveLine: string; sendLine: string; token: string };
@@ -67,7 +69,7 @@ async function preflight(options: MediaOptions, signal: AbortSignal) {
   } finally { req.destroy(); }
 }
 
-type PendingFrame = { pcm: Buffer; referenced: boolean; created: number };
+type PendingFrame = { pcm: Buffer; referenced: boolean; created: number; ack?:Receipt };
 type Packet = Record<string, unknown>;
 type Session = {
   target: Target; abort: AbortController; socket?: WebSocket; filter?: EchoFilter;
@@ -102,14 +104,19 @@ export class Media {
     return copy;
   }
 
-  startVoice() {
+  canStartVoice() {
     const s=this.session;
     if (!s || s.abort.signal.aborted || this.stats.phase!=='ready' || performance.now()-s.lastReceive>500 ||
         !this.voiceOptions || this.voiceOptions==='invalid' || this.voice?.status().active ||
         this.stats.testing || s.frames.size || s.clearing) return false;
+    return true;
+  }
+
+  startVoice(prepared?:Prepared) {
+    if (!this.canStartVoice() || !this.voiceOptions || this.voiceOptions==='invalid') return false;
     this.voice=new Realtime(this.voiceOptions,{
-      write:pcm=>this.write(pcm), clear:()=>this.clear(), pending:()=>this.stats.pendingMs,
-    });
+      write:(pcm,ack)=>this.write(pcm,ack), clear:()=>this.clear(), pending:()=>this.stats.pendingMs,
+    },prepared);
     this.voice.start();
     return true;
   }
@@ -276,15 +283,17 @@ export class Media {
       s.reference.push(item.pcm);
     }
     if (receipt.state==='played' || receipt.state==='cancelled') {
-      if (receipt.state==='played' && receipt.playedBytes===bytes) this.stats.played++;
+      const played=receipt.state==='played' && receipt.playedBytes===bytes;
+      if (played) this.stats.played++;
       s.frames.delete(receipt.id);
+      item.ack?.(played);
       this.stats.pendingMs=s.frames.size*frameMs;
       if (!s.frames.size) this.stats.outputDb=-90;
     }
   }
 
   // No backlog outside the bridge. The producer must pace, pause or discard its current output.
-  write(pcm: Buffer) {
+  write(pcm: Buffer, ack?:Receipt) {
     const s=this.session;
     if (!s || this.stats.phase!=='ready' || s.clearing || s.frames.size>=5 || pcm.length!==bytes) return false;
     const playbackId=randomUUID();
@@ -292,7 +301,7 @@ export class Media {
       this.request(s,'audio.write',{ playbackId, callId:s.callId, frame:{
         ...format, callId:s.callId, timestamp:Date.now(), sequence:this.stats.sent, data:pcm.toString('base64'),
       } });
-      s.frames.set(playbackId,{ pcm:Buffer.from(pcm), referenced:false, created:performance.now() });
+      s.frames.set(playbackId,{ pcm:Buffer.from(pcm), referenced:false, created:performance.now(), ack });
       this.stats.sent++;
       this.stats.outputDb=rmsDb(pcm);
       this.stats.pendingMs=s.frames.size*frameMs;

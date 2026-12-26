@@ -9,6 +9,7 @@ import { CallControl, parseBinding, restorePending, audioActions, type AudioActi
 import { readFile } from 'node:fs/promises';
 import { Media, mediaOptions } from './src/media.ts';
 import { seedOptions, type SeedOptions } from './src/seed.ts';
+import { parsePersona, PersonaPlan } from './src/persona.ts';
 import { diagnose } from './src/diagnostics.ts';
 
 function send(res: ServerResponse, status: number, body: unknown) {
@@ -44,15 +45,25 @@ async function start(ctx: Context): Promise<CallControl | null> {
     });
   const config = await ctx.config.read('media.json') as {enabled?:boolean} | null;
   let media: Media | undefined;
+  let persona: PersonaPlan | 'invalid' | undefined;
   if (config?.enabled===true) {
     const secret = (await readFile(new URL('./data/media.token', import.meta.url),
       {encoding:'utf8',signal:ctx.signal})).trim();
     if (secret===token) throw Error('请使用独立的媒体令牌');
-    media=new Media(mediaOptions(config, secret, binding.port),binding.selfId,binding.peerId,undefined,
-      await voiceConfig(ctx,[token,secret]));
+    const voice=await voiceConfig(ctx,[token,secret]);
+    if (voice && voice!=='invalid') {
+      try {
+        const profile=parsePersona(await ctx.config.read('persona.json'),binding);
+        if (profile) persona=new PersonaPlan(ctx,binding,profile);
+      } catch {
+        ctx.signal.throwIfAborted();
+        persona='invalid';
+      }
+    }
+    media=new Media(mediaOptions(config, secret, binding.port),binding.selfId,binding.peerId,undefined,voice);
   }
   const control = new CallControl(binding, token, ctx.signal, {
-    media,
+    media,persona,
     validateBinding: async () => {
       const [sessions, personas] = await Promise.all([ctx.sessions.list(), ctx.personas.list()]);
       return sessions.some(s => s.id === binding.sessionId) && personas.some(p => p.id === binding.personaId);

@@ -15,6 +15,7 @@ import { temporaryDirectory } from './temporary-directory.ts';
 import { fakeMedia, until } from './fake-media.mjs';
 import { fakeBridge } from './fake-bridge.mjs';
 import { fakeSeed, asr, sample } from './fake-seed.mjs';
+import { profile, messages, speak } from './persona-fixture.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { output } from '../scripts/build.mjs';
 
@@ -60,6 +61,7 @@ async function withHost(t, bridge, verify) {
       await writeFile(source,local);
       await writeFile(join(data,'realtime.json'),JSON.stringify({enabled:true,provider:'seeduplex'}));
       await writeFile(join(data,'realtime.key'),bridge.seed.key);
+      if (bridge.profile) await writeFile(join(data,'persona.json'),JSON.stringify(bridge.profile));
     }
   }
   const logger = { secrets: [], log() {}, debug() {}, info() {}, warn() {}, error() {} };
@@ -71,8 +73,22 @@ async function withHost(t, bridge, verify) {
     } catch { res.writeHead(500).end(); }
   });
   try {
-    await runtime.builtin('sessions', { plugin: () => ({ list: async () => [{ id: 'demo-session' }] }) });
-    await runtime.builtin('personas', { list: () => [{ id:'demo-persona' }] });
+    const {Memory}=await fromHost('memory');
+    const {MemoryEngine}=await fromHost('memory-engine');
+    const memory=new Memory(join(root,'memory'),logger);
+    await memory.init();
+    await memory.saveSessionMeta('demo-session',{});
+    memory.engine=new MemoryEngine(memory);
+    if (bridge?.fixtures) for (const row of bridge.fixtures) await memory.appendEvent(row);
+    const context=async(id,persona)=>{
+      assert.equal(id,'demo-session');
+      assert.equal(persona,'demo-persona');
+      if (bridge?.onContext) await bridge.onContext();
+      return {id,persona:'小潮',policy:{history_enabled:bridge?.history!==false},available_messages:8};
+    };
+    await runtime.builtin('memory',memory);
+    await runtime.builtin('sessions', { plugin: () => ({ list: async () => [{ id: 'demo-session' }], context }) });
+    await runtime.builtin('personas', { list: () => [{ id:'demo-persona',name:'小潮',model:null }] });
     await runtime.builtin('web', { registerPlugin: routes.register.bind(routes) });
     await runtime.bus.start();
     await runtime.loadPath('whale-call');
@@ -90,7 +106,7 @@ async function withHost(t, bridge, verify) {
       }
     }
     const base = 'http://127.0.0.1:' + server.address().port + '/plugins/whale-call/';
-    await verify(base);
+    await verify(base,memory);
     await runtime.stop('whale-call');
     assert.equal(routes.pages().length, 0);
     assert.equal((await fetch(base + 'diagnose',{method:'POST'})).status, 404);
@@ -435,5 +451,185 @@ if (process.env.WHALECALL_PLAYWRIGHT) test('Chrome 小屏核对语音授权、�
       clearInterval(timer);
       await browser.close();
     }
+  });
+});
+
+async function profileBridge(t,opts={}) {
+  const b=await fakeBridge(t);
+  b.profile={...profile,...opts};
+  b.media=await fakeMedia(t,{hold:true,builtin:true});
+  b.seed=await fakeSeed(t);
+  b.state.call={...b.incoming,phase:'connected'};
+  const timer=setInterval(()=>b.media.capture(),20);
+  t.after(()=>clearInterval(timer));
+  return b;
+}
+
+test('隔离宿主用真实记忆引擎衔接私聊与下一通电话，只记录本机完整播完的轮次', {timeout:20000},async t=>{
+  const b=await profileBridge(t);
+  const s=b.seed,f=b.media;
+  const forbidden='另一好友的往事';
+  b.fixtures=[...messages('other',forbidden,'保密',{peer:'direct:10000005',sender:'10000005'}),...messages()];
+  let reads=0;
+  b.onContext=()=>{reads++;};
+  await withHost(t,b,async (base,memory)=>{
+    const {wait,act}=speechPanel(base);
+    const ready=await wait(v=>v.audio?.phase==='ready');
+    assert.equal(ready.persona.phase,'ready');
+    assert.equal(reads,0);
+    assert.equal((await act('voiceStart',ready.revision)).status,409);
+    assert.equal((await act('voiceContext',ready.revision,{style:'override'})).status,400);
+    assert.equal(s.sessions.length,0);
+    const response=await act('voiceContext',ready.revision);
+    assert.equal(response.status,200,await response.text());
+    await until(()=>s.times.length);
+    const first=s.events('session.create')[0].session.instructions;
+    for (const word of ['小潮','小渔','萤火虫','今晚看月亮吗','等云散了']) assert.ok(first.includes(word),word);
+    for (const word of [forbidden,profile.selfId,profile.peerId,profile.sessionId,profile.personaId,'ext-1']) assert.ok(!first.includes(word));
+    speak(s,1,'我想在海边放风筝','好呀，我们带蓝色那只');
+    await until(()=>f.writes.length===2);
+    f.playback(f.writes[1].id);
+    f.playback(f.writes[1].id);
+    await delay(70);
+    assert.equal((await wait(v=>v.persona)).persona.saved,0);
+    f.playback(f.writes[0].id);
+    const saved=await wait(v=>v.persona?.shared===1);
+    assert.equal(saved.persona.saved,1);
+    assert.equal(saved.persona.chats,1);
+    for(const word of ['风筝','蓝色','小潮','小渔','萤火虫','月亮',forbidden]) assert.ok(!JSON.stringify(saved).includes(word));
+    const experiences=(await memory.engine.state('demo-session')).records.filter(row=>row.source==='whale-call');
+    assert.equal(experiences.length,1);
+    assert.ok(experiences[0].text.includes('风筝') && experiences[0].text.includes('蓝色'));
+    assert.ok(experiences[0].text.includes('本机播完'));
+    const found=await memory.engine.search('demo-session','风筝',{manual:true});
+    assert.ok(found.items.some(row=>row.id===experiences[0].id));
+    speak(s,2,'不应该写入这一句','这句没播完');
+    await until(()=>f.writes.length===4);
+    f.playback(f.writes[2].id);
+    s.send(asr+'started',{item_id:'i3'});
+    await until(()=>f.clears()>=1);
+    f.playback(f.writes[3].id);
+    b.state.call.phase='ended';
+    await wait(v=>v.phase==='ended');
+    await until(()=>s.events('session.close').length===1);
+    f.call.id='boot-a:0:incoming-b';
+    b.state.call={...b.incoming,phase:'connected',id:'incoming-b'};
+    const next=await wait(v=>v.audio?.phase==='ready');
+    assert.equal(next.persona.saved,1);
+    assert.equal(s.sessions.length,1);
+    assert.equal((await act('voiceContext',next.revision)).status,200);
+    await until(()=>s.events('session.create').length===2);
+    const second=s.events('session.create')[1].session.instructions;
+    assert.ok(second.includes('风筝') && second.includes('蓝色'));
+    assert.ok(!second.includes('没播完') && !second.includes('不应该写入'));
+    assert.equal((await memory.readSession('demo-session')).length,b.fixtures.length);
+    assert.equal(reads,2);
+  });
+});
+
+test('私有模式允许跨通话读取，迟到的最终文本只记一次，不进入文字会话检索',{timeout:15000},async t=>{
+  const b=await profileBridge(t,{shareWithChat:false,recentPairs:0});
+  const f=b.media,s=b.seed;
+  await withHost(t,b,async (base,memory)=>{
+    const {wait,act}=speechPanel(base);
+    const live=await wait(v=>v.audio?.phase==='ready');
+    assert.equal((await act('voiceContext',live.revision)).status,200);
+    await until(()=>s.times.length);
+    s.send(asr+'started',{item_id:'i1'});
+    s.send(asr+'completed',{item_id:'i1',transcript:'喜欢海盐冰淇淋'});
+    s.output('started',1);
+    s.output('delta',1,{delta:sample()});
+    s.output('done',1);
+    await until(()=>f.writes.length===2);
+    for (const frame of f.writes) f.playback(frame.id);
+    const played=await wait(v=>v.audio?.played===2);
+    assert.equal(played.persona.saved,0);
+    for (let n=0;n<2;n++) s.send('response.output_text.done',{question_id:'q1',response_id:'r1',text:'我也想尝尝'});
+    const saved=await wait(v=>v.persona?.saved===1);
+    assert.equal(saved.persona.shared,0);
+    assert.equal((await memory.engine.search('demo-session','海盐冰淇淋',{manual:true})).items.length,0);
+    const stopped=await (await act('voiceStop',saved.revision)).json();
+    await until(()=>f.clears()===1);
+    await delay(60);
+    assert.equal((await act('voiceContext',stopped.revision)).status,200);
+    await until(()=>s.events('session.create').length===2);
+    assert.equal(s.events('session.create')[1].session.instructions.split('海盐冰淇淋').length,2);
+  });
+});
+
+test('绑定已换人或历史关闭时，禁止绕过授权走通用对话或连接云端',{timeout:18000},async t=>{
+  for(const bad of [true,false]) {
+    const b=await profileBridge(t,bad?{peerId:'10000009'}:{});
+    b.history=false;
+    await withHost(t,b,async base=>{
+      const {wait,act}=speechPanel(base);
+      const ready=await wait(v=>v.audio?.phase==='ready');
+      assert.equal((await act('voiceStart',ready.revision)).status,409);
+      const result=await act('voiceContext',ready.revision);
+      assert.equal(result.status,409);
+      const view=await result.json();
+      assert.equal(view.persona.phase,bad?'invalid':'unavailable');
+      assert.equal(view.phase,'connected');
+      assert.equal(b.seed.sessions.length,0);
+      assert.ok(view.actions.includes('hangup'));
+    });
+  }
+});
+
+test('读取上下文时挂断不会阻塞控制或将旧内容发往云端',{timeout:14000},async t=>{
+  const b=await profileBridge(t);
+  const entered=Promise.withResolvers(),resume=Promise.withResolvers();
+  b.onContext=async()=>{entered.resolve();await resume.promise;};
+  await withHost(t,b,async base=>{
+    const {wait,act}=speechPanel(base);
+    const ready=await wait(v=>v.audio?.phase==='ready');
+    const starting=act('voiceContext',ready.revision);
+    await entered.promise;
+    try {
+      b.state.call.phase='ended';
+      await wait(v=>v.phase==='ended');
+    } finally { resume.resolve(); }
+    assert.equal((await starting).status,409);
+    assert.equal(b.seed.sessions.length,0);
+  });
+});
+
+if (process.env.WHALECALL_PLAYWRIGHT) test('Chrome 授权范围展示、取消、开启与记忆状态显示均不泄露正文',{timeout:18000},async t=>{
+  const b=await profileBridge(t);
+  const f=b.media,s=b.seed;
+  b.fixtures=messages();
+  let reads=0;
+  b.onContext=()=>{reads++;};
+  const {chromium}=await import(pathToFileURL(process.env.WHALECALL_PLAYWRIGHT).href);
+  await withHost(t,b,async base=>{
+    const browser=await chromium.launch({channel:'chrome',headless:true});
+    try {
+      const page=await browser.newPage({viewport:{width:365,height:760}});
+      const errors=[];
+      page.on('pageerror',e=>errors.push(e.message));
+      page.setDefaultTimeout(5500);
+      await page.route('**/*',route=>route.request().url().startsWith(base)?route.continue():route.abort());
+      await page.goto(base+'settings');
+      const click=id=>page.locator('#'+id).click();
+      await click('voiceStart');
+      const note=await page.locator('#voiceConsent').innerText();
+      for(const phrase of ['人格名称','最多 3 轮','4 轮','会话经历','火山引擎']) assert.ok(note.includes(phrase));
+      await click('voiceCancel');
+      assert.equal(reads,0);
+      assert.equal(s.sessions.length,0);
+      await click('voiceStart');
+      await click('voiceConfirm');
+      await page.getByText('正在聆听',{exact:true}).waitFor();
+      speak(s,1,'今晚去散步吧','我在小路口等你');
+      await until(()=>f.writes.length===2);
+      for (const frame of f.writes) f.playback(frame.id);
+      await page.getByText('写入经历 1 条',{exact:false}).waitFor();
+      const content=await page.content();
+      for (const word of [s.key,'小路口','散步','小潮','萤火虫','月亮',profile.peerId]) assert.ok(!content.includes(word));
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+      await click('voiceStop');
+      await page.getByText('已结束',{exact:true}).waitFor();
+      assert.deepEqual(errors,[]);
+    } finally {await browser.close();}
   });
 });

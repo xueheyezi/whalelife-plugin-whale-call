@@ -4,6 +4,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import type { Media, AudioState } from './media.ts';
+import type { PersonaPlan, PersonaState, Prepared } from './persona.ts';
 import { profile } from './diagnostics.ts';
 import { IdentityError, inspect, record, submit, type Action, type Options } from './bridge.ts';
 
@@ -27,17 +28,19 @@ export function parseBinding(value: unknown): Binding | null {
 }
 
 type Observation = Awaited<ReturnType<typeof inspect>>;
-export const audioActions=['tone','clear','voiceStart','voiceStop'] as const;
+export const audioActions=['tone','clear','voiceStart','voiceContext','voiceStop'] as const;
 export type AudioAction=typeof audioActions[number];
 type Pending = { action: Action; key: string };
 type Host = {
   media?: Media;
+  persona?: PersonaPlan|'invalid';
   validateBinding: () => Promise<boolean>;
   persist: (pending: Pending | null) => Promise<void>;
 };
 export type View = {
   phase: string; revision: string; actions: Action[]; message: string;
   audio?: AudioState;
+  persona?: PersonaState|{phase:'invalid'};
   peer?: string; autoAnswer?: boolean;
 };
 type Current = { id: string; phase: string; actions: Action[]; authorized: boolean };
@@ -112,6 +115,7 @@ export class CallControl {
     if (this.options.signal?.aborted) return {phase:'stopped', revision:'', actions:[], message:'插件已停用。'};
     const copy = structuredClone(this.view);
     if (this.host.media) copy.audio=this.host.media.status();
+    if (this.host.persona) copy.persona=this.host.persona==='invalid' ? {phase:'invalid'} : this.host.persona.status();
     return copy;
   }
 
@@ -259,15 +263,31 @@ export class CallControl {
       return {attempted,view:this.status()};
     }
     let attempted = false;
+    let prepared:Prepared|undefined;
+    const plan=this.host.persona;
+    const denied=()=>({attempted:false,view:this.status()});
+    if (action==='voiceStart' && plan) return denied();
+    if (action==='voiceContext') {
+      if (!plan || plan==='invalid' || !this.host.media?.canStartVoice() || request.aborted ||
+          this.view.phase!=='connected' || !revision || this.view.revision!==revision) return denied();
+      // Never hold the call-control lock during host memory I/O. Recheck the
+      // live route and revision after the read, before opening the cloud socket.
+      const signal=AbortSignal.any([request,this.options.signal!,AbortSignal.timeout(5000)]);
+      if (signal.aborted) return denied();
+      prepared=await Promise.race([plan.prepare(signal),new Promise<undefined>(resolve=>{
+        signal.addEventListener('abort',()=>resolve(undefined),{once:true});
+      })]);
+      if (!prepared || signal.aborted) return denied();
+    }
     if (this.running) await this.running;
     await this.run(async () => {
       if (!this.host.media || request.aborted || !revision || revision!==this.view.revision) return;
-      if (action==='voiceStart' && !await this.host.validateBinding()) throw new IdentityError('绑定失效');
+      if (action!=='tone' && !await this.host.validateBinding()) throw new IdentityError('绑定失效');
       await this.observe();
       this.options.signal!.throwIfAborted();
       if (request.aborted || revision!==this.view.revision || this.view.phase!=='connected') return;
-      attempted = action==='tone' ? this.host.media.testTone() : this.host.media.startVoice();
-      if (attempted && action==='voiceStart') this.view.revision=this.revision=randomUUID();
+      attempted = action==='tone' ? this.host.media.testTone() : this.host.media.startVoice(prepared);
+      if (attempted && action!=='tone') this.view.revision=this.revision=randomUUID();
     });
     return { attempted, view:this.status() };
   }

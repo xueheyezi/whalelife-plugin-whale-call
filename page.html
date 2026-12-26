@@ -45,6 +45,10 @@ h2{font-size:18px;margin:30px 0 4px}
 #voiceStats{font-variant-numeric:tabular-nums}
 #voice[data-active=true] #voiceState::before{content:"";display:inline-block;width:.6em;height:.6em;margin-right:.45em;border-radius:50%;background:currentColor}
 #voiceConsent{color:var(--wait)}
+#persona{margin:12px 0;padding:12px 14px;background:var(--bg);border-radius:12px}
+#persona p{margin:3px 0 0}
+#persona b{color:var(--accent)}
+#memoryError{color:var(--wait)}
 meter{display:block;width:100%;height:14px;accent-color:var(--accent)}
 #levels{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
 #stats{font-variant-numeric:tabular-nums}
@@ -88,6 +92,12 @@ button:disabled{cursor:default}
 <div id="voice">
 <div id="voiceTitle"><strong>AI 实时对话</strong><span id="voiceState" role="status">未启用</span></div>
 <p id="voiceNote">云端语音默认关闭。配置后仍需每通电话手动开启。</p>
+<div id="persona" hidden>
+<b>人格与通话记忆</b>
+<p id="personaNote"></p>
+<p id="memoryStats" hidden></p>
+<p id="memoryError" role="status" hidden></p>
+</div>
 <p id="voiceStats" hidden></p>
 <p id="voiceConsent" hidden>开启后会持续向火山引擎发送对方语音，可能产生 API 费用。请先征得对方同意。关闭本页不会结束 AI 对话。</p>
 <button type="button" id="voiceStart" hidden>开启 AI 对话</button>
@@ -150,11 +160,34 @@ const labels = {
 const byId = id => document.getElementById(id);
 const controls = [...document.querySelectorAll('[data-op]')];
 let view, confirming = false, voiceConfirming = false, sending = false, timer, sequence = 0;
+const consent=byId('voiceConsent').textContent;
+function renderPersona(p) {
+  byId('persona').hidden=!p;
+  byId('voiceConsent').textContent=consent;
+  if (!p) return;
+  const invalid=p.phase==='invalid';
+  const details='发送人格名称和通话设定'+(p.recentPairs?'、最多 '+p.recentPairs+' 轮已送达的 QQ 私聊':'')+
+    (p.rememberCalls?'和最近 4 轮已播完的通话摘录。':'。');
+  const saving=p.rememberCalls?'本机播完后保存简短转写，最多保留 4 轮。':'不保存通话转写。';
+  const sharing=p.shareWithChat?'另写入会话经历，其他有权访问该会话或共享记忆的人格也可能读到。':'';
+  byId('personaNote').textContent=invalid?'通话设定与当前绑定不符或格式无效。请核对后重新加载。'
+    :p.phase==='preparing'?'正在准备本次通话…':details+saving+sharing;
+  byId('voiceConsent').textContent=consent+' 同时向火山引擎'+details+saving+sharing;
+  byId('memoryStats').hidden=invalid || !(p.chats || p.calls || p.saved || p.shared);
+  byId('memoryStats').textContent='本次参考私聊 '+p.chats+' 轮、通话 '+p.calls+' 轮 · 本次加载后保存 '+p.saved+' 轮'+
+    (p.shareWithChat?' · 写入经历 '+p.shared+' 条':'');
+  byId('memoryError').hidden=p.phase!=='unavailable' && !p.errors;
+  byId('memoryError').textContent=p.phase==='unavailable'?'未能读取绑定人格或记忆，请核对会话的历史开关和宿主状态。'
+    :'部分通话记忆未能保存，请核对宿主存储。';
+}
 function renderVoice(a) {
   const v=a?.voice;
+  const p=view.persona;
+  renderPersona(p);
   const on=!!v?.active;
   const playing=v?.phase==='responding' || v?.bufferedMs>0 || (on && a.pendingMs>0);
-  const available=a?.phase==='ready' && v && !on && v.phase!=='invalid' && !a.testing && !a.pendingMs;
+  const available=a?.phase==='ready' && v && !on && v.phase!=='invalid' && !a.testing && !a.pendingMs &&
+    p?.phase!=='invalid' && p?.phase!=='preparing';
   if (!available) voiceConfirming=false;
   const labels={invalid:'配置待核对',idle:'等待开启',connecting:'正在连接',listening:playing?'正在回复':'正在聆听',
     responding:'正在回复',interrupting:'已停播，等待确认',stopped:'已结束',failed:'已中断'};
@@ -165,7 +198,7 @@ function renderVoice(a) {
     : v.phase==='failed' ? ({network:'模型连接中断。',service:'模型服务结束了会话，请核对授权和额度。',
       protocol:'回复格式异常。',backlog:'音频积压过多。',timeout:'连接或取消确认超时。'})[v.issue]+' 已停止上传，不会自动重连。'
     : on ? '豆包全双工 · 开启期间会发送对方语音。可以直接插话，结束 AI 对话会保留 QQ 通话。'
-    : '豆包全双工 · 仅本次通话有效。当前使用通用对话，不读取人格记忆。';
+    : p ? '豆包全双工 · 按绑定人格和通话设定交流。' : '豆包全双工 · 仅本次通话有效。当前使用通用对话，不读取人格记忆。';
   byId('voiceStats').hidden=!v || !(on || v.uploaded);
   if (v) byId('voiceStats').textContent='上行 '+v.uploaded+' 帧 · 丢弃 '+v.dropped+' 帧 · AI 待播 '+v.bufferedMs+
     ' ms · 打断 '+v.interruptions+' 次'+(v.firstPacketMs==null?'':' · 识别结束到首包 '+v.firstPacketMs+' ms');
@@ -246,7 +279,7 @@ byId('tone').onclick = () => update('tone');
 byId('clear').onclick = () => update('clear');
 byId('voiceStart').onclick = () => { voiceConfirming=true; render(view); };
 byId('voiceCancel').onclick = () => { voiceConfirming=false; render(view); };
-byId('voiceConfirm').onclick = () => { if (voiceConfirming) update('voiceStart'); };
+byId('voiceConfirm').onclick = () => { if (voiceConfirming) update(view.persona?'voiceContext':'voiceStart'); };
 byId('voiceStop').onclick = () => update('voiceStop');
 byId('voiceInterrupt').onclick = () => update('clear');
 byId('cancelDial').onclick = () => { confirming = false; render(view); };

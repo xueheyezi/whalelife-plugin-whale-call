@@ -20,12 +20,12 @@ export function seedOptions(raw:unknown, key:string): SeedOptions {
   })};
 }
 
-export function createSession(voice:string) {
+export function createSession(voice:string,instructions?:string) {
   return {
     type:'session.create',
     session:{
       model:'1.2.6.1',
-      instructions:'你是正在进行一对一语音通话的 AI 助手。用自然、简短的中文交流，每次先回应一两句。认真听完，用户插话时停下听。不要编造共同经历。',
+      instructions:instructions ?? '你是正在进行一对一语音通话的 AI 助手。用自然、简短的中文交流，每次先回应一两句。认真听完，用户插话时停下听。不要编造共同经历。',
       audio:{
         input:{format:{type:'pcm',rate:16000}},
         output:{format:{type:'pcm_s16le',rate:24000}, voice, speed:0, loudness:0},
