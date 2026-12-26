@@ -45,10 +45,11 @@ export async function fakeMedia(t,options={}) {
     write:async(data,id)=>{
       const receipt={id,state:'queued',acceptedBytes:data.length,playedBytes:0};
       writes.push({data,id});
+      options.onWrite?.(performance.now());
       if (!options.hold) setImmediate(()=>playback(id));
       return receipt;
     },
-    clear:async()=>{clearing++;},
+    clear:async()=>{clearing++; options.onClear?.(performance.now()); await options.beforeClearAck?.();},
   });
   const control=Object.assign(new EventEmitter(),{caps:{},notices:[],calls:new Map([[call.id,call]]),
     start:async()=>{},stop:async()=>{}});

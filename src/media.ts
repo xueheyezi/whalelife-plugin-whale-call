@@ -7,6 +7,8 @@ import { get } from 'node:http';
 import { once } from 'node:events';
 import WebSocket from 'ws';
 import { record } from './bridge.ts';
+import { Realtime, voiceState, type VoiceState } from './realtime.ts';
+import type { SeedOptions } from './seed.ts';
 import { bytes, createEchoFilter, format, frameMs, probeFrame, rmsDb, type EchoFilter } from './pcm.ts';
 
 export type MediaOptions = { port: number; receiveLine: string; sendLine: string; token: string };
@@ -15,6 +17,7 @@ export type AudioState = {
   phase: 'waiting' | 'checking' | 'ready' | 'blocked' | 'offline';
   received: number; sent: number; played: number; gaps: number;
   inputDb: number; outputDb: number; pendingMs: number; testing: boolean;
+  voice?: VoiceState;
 };
 const initial = (): AudioState => ({ phase:'waiting', received:0, sent:0, played:0, gaps:0,
   inputDb:-90, outputDb:-90, pendingMs:0, testing:false });
@@ -78,18 +81,41 @@ export class Media {
   private selfId: string;
   private peerId: string;
   private capture: (clean: Buffer) => void;
+  private voiceOptions?: SeedOptions | 'invalid';
+  private voice?: Realtime;
   private session?: Session;
   private stats = initial();
   private closed = false;
 
-  constructor(options: MediaOptions, selfId: string, peerId: string, capture: (clean: Buffer) => void = () => {}) {
+  constructor(options: MediaOptions, selfId: string, peerId: string, capture: (clean: Buffer) => void = () => {},
+      voiceOptions?: SeedOptions | 'invalid') {
     this.options=options;
     this.selfId=selfId;
     this.peerId=peerId;
     this.capture=capture;
+    this.voiceOptions=voiceOptions;
   }
 
-  status() { return {...this.stats}; }
+  status(): AudioState {
+    const copy={...this.stats};
+    if (this.voiceOptions) copy.voice=this.voice?.status() ?? voiceState(this.voiceOptions==='invalid'?'invalid':'idle');
+    return copy;
+  }
+
+  startVoice() {
+    const s=this.session;
+    if (!s || s.abort.signal.aborted || this.stats.phase!=='ready' || performance.now()-s.lastReceive>500 ||
+        !this.voiceOptions || this.voiceOptions==='invalid' || this.voice?.status().active ||
+        this.stats.testing || s.frames.size || s.clearing) return false;
+    this.voice=new Realtime(this.voiceOptions,{
+      write:pcm=>this.write(pcm), clear:()=>this.clear(), pending:()=>this.stats.pendingMs,
+    });
+    this.voice.start();
+    return true;
+  }
+
+  stopVoice() { return this.voice?.stop() ?? false; }
+  interrupt() { return this.voice?.status().active ? this.voice.interrupt() : this.clear(); }
 
   sync(target: Target | null) {
     if (this.closed) return;
@@ -112,9 +138,19 @@ export class Media {
   private stop(s: Session, phase: AudioState['phase']) {
     if (s.abort.signal.aborted) return;
     s.abort.abort();
+    if (this.session===s) {
+      this.stopVoice();
+      this.voice=undefined;
+    }
     clearInterval(s.monitor);
     clearInterval(s.tone);
-    s.socket?.terminate();
+    if (s.clearing && s.socket?.readyState===WebSocket.OPEN) {
+      // Let the final audio.clear leave the socket, even on a local hangup.
+      const timer=setTimeout(()=>s.socket?.terminate(),500);
+      timer.unref();
+      s.socket.once('close',()=>clearTimeout(timer));
+      s.socket.close();
+    } else s.socket?.terminate();
     s.filter?.close();
     s.reference.length=0;
     s.requests.clear();
@@ -225,6 +261,7 @@ export class Media {
     this.stats.phase='ready';
     this.stats.received++;
     this.stats.inputDb=rmsDb(clean);
+    this.voice?.capture(clean);
     this.capture(clean);
   }
 
@@ -277,7 +314,8 @@ export class Media {
 
   testTone() {
     const s=this.session;
-    if (!s || this.stats.phase!=='ready' || this.stats.testing || s.frames.size || s.clearing) return false;
+    if (!s || this.stats.phase!=='ready' || this.stats.testing || s.frames.size || s.clearing ||
+        this.voice?.status().active) return false;
     this.stats.testing=true;
     let index=0;
     s.tone=setInterval(()=>{

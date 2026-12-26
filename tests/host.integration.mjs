@@ -5,6 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { randomInt } from 'node:crypto';
 import { once } from 'node:events';
 import { cp, mkdir, writeFile, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -13,6 +14,7 @@ import ts from 'typescript';
 import { temporaryDirectory } from './temporary-directory.ts';
 import { fakeMedia, until } from './fake-media.mjs';
 import { fakeBridge } from './fake-bridge.mjs';
+import { fakeSeed, asr, sample } from './fake-seed.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { output } from '../scripts/build.mjs';
 
@@ -46,6 +48,19 @@ async function withHost(t, bridge, verify) {
       await writeFile(join(data,'media.json'), JSON.stringify(settings));
       await writeFile(join(data,'media.token'),token);
     }
+    if (bridge.seed) {
+      // Only the disposable host copy points to a loopback server. Production has no URL override.
+      const source=join(data,'..','src','seed.ts');
+      const code=await readFile(source,'utf8');
+      const target='wss://openspeech.bytedance.com/api/v3/duplex/realtime/dialogue';
+      assert.match(bridge.seed.url,/^ws:\/\/127\.0\.0\.1:\d+\/voice$/);
+      assert.equal(code.split(target).length,2);
+      const local=code.replace(target,bridge.seed.url);
+      assert.ok(!local.includes('wss://'));
+      await writeFile(source,local);
+      await writeFile(join(data,'realtime.json'),JSON.stringify({enabled:true,provider:'seeduplex'}));
+      await writeFile(join(data,'realtime.key'),bridge.seed.key);
+    }
   }
   const logger = { secrets: [], log() {}, debug() {}, info() {}, warn() {}, error() {} };
   const runtime = new Runtime(root, logger);
@@ -64,8 +79,16 @@ async function withHost(t, bridge, verify) {
     const entry = runtime.list().find(item => item.id === 'whale-call');
     assert.equal(entry?.status, 'active', entry?.error);
     assert.equal(routes.pages().length, 1);
-    server.listen(0, '127.0.0.1');
-    await once(server, 'listening');
+    // Windows may allocate a low ephemeral port forbidden by both Fetch and Chrome.
+    for (let attempt=0; ; attempt++) {
+      server.listen(randomInt(49152,65536),'127.0.0.1');
+      try {
+        await once(server,'listening');
+        break;
+      } catch (error) {
+        if (attempt>=9 || !['EADDRINUSE','EACCES'].includes(error.code)) throw error;
+      }
+    }
     const base = 'http://127.0.0.1:' + server.address().port + '/plugins/whale-call/';
     await verify(base);
     await runtime.stop('whale-call');
@@ -260,6 +283,154 @@ if (process.env.WHALECALL_PLAYWRIGHT) test('Chrome 音频面板显示接收进�
       await page.getByText('已播 20 帧',{exact:false}).waitFor({timeout:4500});
       assert.equal(f.writes.length,20);
       assert.ok(!JSON.stringify(await page.content()).includes(f.config.token));
+    } finally {
+      clearInterval(timer);
+      await browser.close();
+    }
+  });
+});
+
+function speechPanel(base) {
+  const act=(action,revision,extra={})=>fetch(base+'action',{method:'POST',headers:{
+    'Content-Type':'application/json','X-Whale-Call':'control'},body:JSON.stringify({action,revision,...extra})});
+  const wait=async check=>{
+    let view;
+    for (let i=0;i<120;i++) {
+      view=await (await fetch(base+'state',{method:'POST'})).json();
+      if (check(view)) return view;
+      await delay(35);
+    }
+    assert.fail('等待通话状态超时 '+JSON.stringify(view));
+  };
+  return {act,wait};
+}
+
+test('隔离宿主手动开启实时语音，打断后换轮，撤销路由与停用时断开模型', {timeout:24000},async t=>{
+  const b=await fakeBridge(t);
+  const f=b.media=await fakeMedia(t);
+  const s=b.seed=await fakeSeed(t);
+  b.state.call={...b.incoming};
+  const timer=setInterval(()=>f.capture(),20);
+  t.after(()=>clearInterval(timer));
+  await withHost(t,b,async base=>{
+    const {act,wait}=speechPanel(base);
+    const ring=await wait(v=>v.phase==='ringing');
+    assert.equal((await act('voiceStart',ring.revision)).status,409);
+    b.state.call.phase='connected';
+    const ready=await wait(v=>v.audio?.phase==='ready');
+    assert.equal(ready.audio.voice.phase,'idle');
+    assert.equal((await act('voiceStart',ring.revision)).status,409);
+    assert.equal((await act('voiceStart',ready.revision,{provider:'test'})).status,400);
+    assert.equal(s.sessions.length,0);
+    assert.equal((await act('voiceStart',ready.revision)).status,200);
+    await until(()=>s.times.length>=3);
+    const live=await wait(v=>v.audio?.voice?.uploaded>=3);
+    assert.notEqual(ready.revision,live.revision);
+    assert.ok(s.sessions[0].authorized);
+    assert.equal((await act('voiceStart',ready.revision)).status,409);
+    assert.equal((await act('tone',live.revision)).status,409);
+    for (const secret of [b.binding.selfId,b.binding.peerId,b.binding.personaId,b.binding.sessionId,
+                          f.config.token,b.token,s.key]) {
+      assert.ok(!JSON.stringify(live).includes(secret));
+      assert.ok(!JSON.stringify(s.input).includes(secret));
+    }
+    assert.equal(Buffer.from(s.events('input_audio_buffer.append')[0].audio,'base64').length,640);
+    s.send(asr+'completed',{transcript:'秘密文字'});
+    s.output('started',1);
+    s.output('delta',1,{delta:sample(9000,960*25)});
+    await until(()=>f.writes.length>0);
+    s.send(asr+'started');
+    await until(()=>s.events('response.cancel').length===1 && f.clears()===1);
+    const count=f.writes.length;
+    s.send('response.canceled');
+    s.output('started',2);
+    s.output('delta',1,{delta:sample()});
+    s.output('delta',2,{delta:sample(-7000)});
+    s.output('done',2);
+    const resumed=await wait(v=>v.audio?.voice?.interruptions===1 && f.writes.length>=count+2);
+    assert.ok(f.writes.slice(count).every(frame=>frame.data.readInt16LE(160)<-6500));
+    assert.ok(!JSON.stringify(resumed).includes('秘密文字'));
+    b.state.host.routeReady=false;
+    await wait(v=>v.audio?.phase==='waiting');
+    await until(()=>s.events('session.close').length===1);
+    const ended=s.times.length;
+    b.state.host.routeReady=true;
+    const restored=await wait(v=>v.audio?.phase==='ready');
+    assert.notEqual(restored.revision,live.revision);
+    assert.equal((await act('voiceStart',live.revision)).status,409);
+    assert.equal(restored.audio.voice.active,false);
+    assert.equal(s.times.length,ended);
+    assert.equal(s.sessions.length,1);
+    assert.equal((await act('voiceStart',restored.revision)).status,200);
+    await until(()=>s.times.length>ended);
+  });
+  await until(()=>s.sessions.every(({socket})=>socket.readyState===3));
+  const count=s.times.length;
+  await delay(100);
+  assert.equal(s.times.length,count);
+});
+
+test('语音密钥误用媒体令牌只锁定 AI，通话控制仍可用',{timeout:12000},async t=>{
+  const b=await fakeBridge(t);
+  const f=b.media=await fakeMedia(t);
+  const s=b.seed=await fakeSeed(t);
+  s.key=f.config.token;
+  b.state.call={...b.incoming,phase:'connected'};
+  const timer=setInterval(()=>f.capture(),20);
+  t.after(()=>clearInterval(timer));
+  await withHost(t,b,async base=>{
+    const {act,wait}=speechPanel(base);
+    const ready=await wait(v=>v.audio?.phase==='ready');
+    assert.equal(ready.audio.voice.phase,'invalid');
+    assert.ok(ready.actions.includes('hangup'));
+    assert.equal((await act('voiceStart',ready.revision)).status,409);
+    assert.equal(s.sessions.length,0);
+  });
+});
+
+if (process.env.WHALECALL_PLAYWRIGHT) test('Chrome 小屏核对语音授权、手动打断和停止上传，保留 QQ 连接',{timeout:24000},async t=>{
+  const b=await fakeBridge(t);
+  const f=b.media=await fakeMedia(t);
+  const s=b.seed=await fakeSeed(t);
+  b.state.call={...b.incoming,phase:'connected'};
+  const {chromium}=await import(pathToFileURL(process.env.WHALECALL_PLAYWRIGHT).href);
+  await withHost(t,b,async base=>{
+    const browser=await chromium.launch({channel:'chrome',headless:true});
+    const timer=setInterval(()=>f.capture(),20);
+    try {
+      const page=await browser.newPage({viewport:{width:365,height:760}});
+      const errors=[];
+      page.on('pageerror',e=>errors.push(e.message));
+      page.setDefaultTimeout(5000);
+      await page.route('**/*',route=>route.request().url().startsWith(base)?route.continue():route.abort());
+      await page.goto(base+'settings');
+      const click=id=>page.locator('#'+id).click();
+      await click('voiceStart');
+      await page.getByText('请先征得对方同意',{exact:false}).waitFor();
+      await click('voiceCancel');
+      assert.equal(s.sessions.length,0);
+      await click('voiceStart');
+      await click('voiceConfirm');
+      await page.getByText('正在聆听',{exact:true}).waitFor();
+      assert.ok(await page.locator('#tone').isHidden());
+      s.output('started',1);
+      s.output('delta',1,{delta:sample(5000,960*55)});
+      await click('voiceInterrupt');
+      await until(()=>s.events('response.cancel').length===1);
+      s.send('response.canceled');
+      await page.getByText('打断 1 次',{exact:false}).waitFor();
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+      assert.ok(!(await page.content()).includes(s.key));
+      await click('voiceStop');
+      await page.getByText('已结束',{exact:true}).waitFor();
+      await until(()=>s.events('session.close').length===1);
+      const count=s.times.length;
+      await delay(140);
+      assert.ok(count>0);
+      assert.equal(s.times.length,count);
+      assert.equal(b.commands.length,0);
+      assert.ok(await page.getByText('通话中',{exact:true}).isVisible());
+      assert.deepEqual(errors,[]);
     } finally {
       clearInterval(timer);
       await browser.close();

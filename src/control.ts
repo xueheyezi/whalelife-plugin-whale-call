@@ -27,6 +27,8 @@ export function parseBinding(value: unknown): Binding | null {
 }
 
 type Observation = Awaited<ReturnType<typeof inspect>>;
+export const audioActions=['tone','clear','voiceStart','voiceStop'] as const;
+export type AudioAction=typeof audioActions[number];
 type Pending = { action: Action; key: string };
 type Host = {
   media?: Media;
@@ -173,7 +175,7 @@ export class CallControl {
         this.mediaKey=undefined;
       }
     }
-    const signature = JSON.stringify([key, call.phase, call.actions, this.pending]);
+    const signature = JSON.stringify([key, call.phase, call.actions, this.pending, this.mediaKey]);
     if (signature !== this.signature) this.revision = randomUUID();
     this.signature = signature;
     const message = this.pending ? this.submitted
@@ -246,14 +248,26 @@ export class CallControl {
     });
   }
 
-  async audioAction(action: 'tone'|'clear', revision: string, request: AbortSignal) {
+  async audioAction(action: AudioAction, revision: string, request: AbortSignal) {
+    // Local mute and cancellation must never wait behind an HTTP status poll.
+    if (action==='voiceStop' || action==='clear') {
+      const media=this.host.media;
+      const allowed=!this.options.signal?.aborted && !request.aborted && revision &&
+        revision===this.view.revision && this.view.phase==='connected';
+      const attempted=!!(media && allowed && (action==='voiceStop' ? media.stopVoice() : media.interrupt()));
+      if (attempted && action==='voiceStop') this.view.revision=this.revision=randomUUID();
+      return {attempted,view:this.status()};
+    }
     let attempted = false;
     if (this.running) await this.running;
     await this.run(async () => {
       if (!this.host.media || request.aborted || !revision || revision!==this.view.revision) return;
-      if (action==='tone') await this.observe();
+      if (action==='voiceStart' && !await this.host.validateBinding()) throw new IdentityError('绑定失效');
+      await this.observe();
+      this.options.signal!.throwIfAborted();
       if (request.aborted || revision!==this.view.revision || this.view.phase!=='connected') return;
-      attempted = action==='tone' ? this.host.media.testTone() : this.host.media.clear();
+      attempted = action==='tone' ? this.host.media.testTone() : this.host.media.startVoice();
+      if (attempted && action==='voiceStart') this.view.revision=this.revision=randomUUID();
     });
     return { attempted, view:this.status() };
   }

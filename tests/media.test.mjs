@@ -9,11 +9,13 @@ import {Media, checkRoutes, mediaOptions} from '../src/media.ts';
 import {bytes, createEchoFilter, probeFrame, rmsDb} from '../src/pcm.ts';
 import {measureEcho} from './synthetic.ts';
 import {fakeMedia, pa, virtual, until} from './fake-media.mjs';
+import {fakeSeed, asr, sample} from './fake-seed.mjs';
 
 async function connect(t,opts={}) {
   const f=await fakeMedia(t,opts);
   const captured=[];
-  const media=new Media(mediaOptions(f.config,f.config.token,6110),f.account.selfId,'10000002',pcm=>captured.push(pcm));
+  const media=new Media(mediaOptions(f.config,f.config.token,6110),f.account.selfId,'10000002',
+    pcm=>captured.push(pcm),opts.voice);
   t.after(()=>media.close());
   media.sync(f.target);
   const status=()=>media.status();
@@ -180,4 +182,70 @@ test('同一媒体实例换通话后拒绝旧 ID 的帧',async t=>{
   f.capture({callId:'boot-a:0:incoming-a',data:probeFrame(9)});
   await until(()=>f.status().phase==='blocked');
   assert.equal(f.captured.length,clean);
+});
+
+test('插话后模型先恢复，桥端清空较慢时等待其确认，旧回执无法污染新播放',async t=>{
+  const s=await fakeSeed(t);
+  const ack=Promise.withResolvers();
+  const f=await connect(t,{builtin:true,voice:s.options,hold:true,beforeClearAck:()=>ack.promise});
+  await f.ready();
+  assert.ok(f.media.startVoice());
+  await until(()=>f.status().voice.phase==='listening');
+  s.output('started',1);
+  s.output('delta',1,{delta:sample(9000,960*18)});
+  await until(()=>f.writes.length===5);
+  assert.equal(f.status().pendingMs,100);
+  s.send(asr+'started');
+  await until(()=>f.clears()===1 && s.events('response.cancel').length===1);
+  s.send('response.canceled');
+  s.output('started',2);
+  s.output('delta',2,{delta:sample(-6000)});
+  s.output('done',2);
+  await until(()=>f.status().voice.bufferedMs===40);
+  for (const old of f.writes) f.playback(old.id);
+  await delay(60);
+  assert.equal(f.writes.length,5);
+  assert.equal(f.status().played,0);
+  assert.equal(f.status().pendingMs,0);
+  ack.resolve();
+  await until(()=>f.writes.length===7);
+  assert.ok(f.writes.slice(5).every(w=>w.data.readInt16LE(144)<-5500));
+  assert.equal(f.status().pendingMs,40);
+});
+
+test('挂断时停止双向音频，再次接通不沿用同意状态或前次音频',async t=>{
+  const s=await fakeSeed(t);
+  const f=await connect(t,{builtin:true,voice:s.options});
+  assert.equal(f.media.startVoice(),false);
+  await f.ready();
+  assert.ok(f.media.startVoice());
+  await until(()=>f.status().voice.phase==='listening');
+  f.capture({data:probeFrame(2)});
+  s.output('started',1);
+  s.output('delta',1,{delta:sample(5000,960*50)});
+  await until(()=>s.times.length>0 && f.writes.length>0);
+  f.call.state='ended';
+  f.control.emit('call',f.call);
+  f.capture({data:probeFrame(8)});
+  await until(()=>f.status().phase==='blocked' && s.events('session.close').length===1);
+  await until(()=>f.clears()===1);
+  const prev=f.writes.length;
+  assert.equal(s.times.length,1);
+  f.call.state='connected';
+  f.call.id='boot-a:0:incoming-b';
+  f.media.sync({...f.target,call:'incoming-b'});
+  await until(()=>f.opened()===2);
+  await f.ready();
+  assert.equal(f.status().voice.phase,'idle');
+  await delay(50);
+  assert.equal(f.writes.length,prev);
+  assert.equal(s.sessions.length,1);
+  assert.equal(s.times.length,1);
+  assert.ok(f.media.startVoice());
+  await until(()=>f.status().voice.phase==='listening');
+  s.output('started',1);
+  s.output('delta',1,{delta:sample(-5000)});
+  s.output('done',1);
+  await until(()=>f.writes.length===prev+2);
+  assert.ok(f.writes.slice(prev).every(w=>w.data.readInt16LE(144)<-4500));
 });

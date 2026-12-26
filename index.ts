@@ -5,15 +5,30 @@
 import type { Context } from 'whalelife';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { actions, type Action } from './src/bridge.ts';
-import { CallControl, parseBinding, restorePending, type View } from './src/control.ts';
+import { CallControl, parseBinding, restorePending, audioActions, type AudioAction, type View } from './src/control.ts';
 import { readFile } from 'node:fs/promises';
 import { Media, mediaOptions } from './src/media.ts';
+import { seedOptions, type SeedOptions } from './src/seed.ts';
 import { diagnose } from './src/diagnostics.ts';
 
 function send(res: ServerResponse, status: number, body: unknown) {
   if (res.destroyed || res.writableEnded) return;
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(body));
+}
+
+async function voiceConfig(ctx:Context, tokens:string[]):Promise<SeedOptions|'invalid'|undefined> {
+  try {
+    const config=await ctx.config.read('realtime.json') as {enabled?:boolean}|null;
+    if (config?.enabled!==true) return;
+    const key=(await readFile(new URL('./data/realtime.key',import.meta.url),
+      {encoding:'utf8',signal:ctx.signal})).trim();
+    if (tokens.includes(key)) return 'invalid';
+    return seedOptions(config,key);
+  } catch {
+    ctx.signal.throwIfAborted();
+    return 'invalid';
+  }
 }
 
 async function start(ctx: Context): Promise<CallControl | null> {
@@ -33,7 +48,8 @@ async function start(ctx: Context): Promise<CallControl | null> {
     const secret = (await readFile(new URL('./data/media.token', import.meta.url),
       {encoding:'utf8',signal:ctx.signal})).trim();
     if (secret===token) throw Error('请使用独立的媒体令牌');
-    media=new Media(mediaOptions(config, secret, binding.port),binding.selfId,binding.peerId);
+    media=new Media(mediaOptions(config, secret, binding.port),binding.selfId,binding.peerId,undefined,
+      await voiceConfig(ctx,[token,secret]));
   }
   const control = new CallControl(binding, token, ctx.signal, {
     media,
@@ -70,10 +86,12 @@ async function readAction(req: IncomingMessage) {
     chunks.push(chunk);
   }
   const input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  if (!input || Object.keys(input).length !== 2 || ![...actions,'tone','clear'].includes(input.action) ||
+  if (!input || Object.keys(input).length !== 2 || ![...actions,...audioActions].includes(input.action) ||
       typeof input.revision !== 'string' || !/^[0-9a-f-]{36}$/.test(input.revision)) return null;
-  return input as {action: Action|'tone'|'clear'; revision: string};
+  return input as {action: Action|AudioAction; revision: string};
 }
+
+function isAudio(action:string):action is AudioAction { return audioActions.some(a=>a===action); }
 
 export async function apply(ctx: Context) {
   const html = await readFile(new URL('./page.html', import.meta.url), { signal: ctx.signal });
@@ -93,7 +111,7 @@ export async function apply(ctx: Context) {
     const input = await readAction(req).catch(() => null);
     if (!input) return send(res, 400, { error: '操作格式无效。' });
     if (signal.aborted || ctx.signal.aborted) return;
-    const result = input.action==='tone' || input.action==='clear'
+    const result = isAudio(input.action)
       ? await control.audioAction(input.action, input.revision, signal)
       : await control.act(input.action, input.revision, signal);
     if (!signal.aborted) send(res, result.attempted ? 200 : 409, result.view);

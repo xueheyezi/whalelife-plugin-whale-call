@@ -1,7 +1,7 @@
 id: whale-call
 name: 鲸语 · WhaleCall
-version: 0.2.0
-description: 管理绑定好友的 QQ 语音电话，支持独立音频收发、回声消除与手动测试音。通话和音频默认关闭。
+version: 0.3.0
+description: 管理绑定好友的 QQ 语音电话，支持回声消除、全双工 AI 语音与插话打断。通话、音频及云端语音默认关闭。
 apiVersion: "1.0.0"
 depends: [web, sessions, personas]
 sub: []

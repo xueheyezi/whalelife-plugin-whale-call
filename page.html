@@ -36,7 +36,15 @@ h2{font-size:18px;margin:30px 0 4px}
 #audioTitle{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;color:var(--accent)}
 #audio p{margin-top:8px}
 #audio button{font-size:14px;margin:14px 6px 0 0}
-#clear{background:#aa344a}
+#clear,#voiceStop{background:#aa344a}
+#voiceCancel{color:var(--ink);background:var(--line)}
+#voice{border-top:1px solid var(--line);margin-top:18px;padding-top:14px;font-size:14px}
+#voiceTitle{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;color:var(--accent)}
+#voice p{margin:8px 0}
+#voice button{font-size:14px;margin:6px 6px 0 0}
+#voiceStats{font-variant-numeric:tabular-nums}
+#voice[data-active=true] #voiceState::before{content:"";display:inline-block;width:.6em;height:.6em;margin-right:.45em;border-radius:50%;background:currentColor}
+#voiceConsent{color:var(--wait)}
 meter{display:block;width:100%;height:14px;accent-color:var(--accent)}
 #levels{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
 #stats{font-variant-numeric:tabular-nums}
@@ -50,7 +58,7 @@ button:disabled{cursor:default}
 <main>
 <header><svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="12" fill="#006e70"/><path d="M7 16v4m5-9v14m6-18v22m6-16v10m5-7v4" stroke="white" stroke-width="2.8" stroke-linecap="round"/></svg>鲸语 · WhaleCall</header>
 <h1>QQ 语音通话</h1>
-<p>仅限绑定好友的语音通话。可以检查收音、发送测试音，AI 对话尚未启用。</p>
+<p>仅限绑定好友的私聊语音。接通后可检查线路，或为本次通话开启 AI 对话。</p>
 <section id="call" aria-label="通话控制">
 <div id="contact">私聊语音</div>
 <div role="status">
@@ -76,6 +84,17 @@ button:disabled{cursor:default}
 <p id="stats" hidden></p>
 <button id="tone" type="button" hidden>给对方发送 0.4 秒测试音</button>
 <button id="clear" type="button" hidden>停止播放</button>
+</div>
+<div id="voice">
+<div id="voiceTitle"><strong>AI 实时对话</strong><span id="voiceState" role="status">未启用</span></div>
+<p id="voiceNote">云端语音默认关闭。配置后仍需每通电话手动开启。</p>
+<p id="voiceStats" hidden></p>
+<p id="voiceConsent" hidden>开启后会持续向火山引擎发送对方语音，可能产生 API 费用。请先征得对方同意。关闭本页不会结束 AI 对话。</p>
+<button type="button" id="voiceStart" hidden>开启 AI 对话</button>
+<button type="button" id="voiceConfirm" hidden>双方已同意，确认开启</button>
+<button type="button" id="voiceCancel" hidden>取消</button>
+<button type="button" id="voiceInterrupt" hidden>打断回复</button>
+<button type="button" id="voiceStop" hidden>结束 AI 对话</button>
 </div>
 </section>
 <h2>检查通话环境</h2>
@@ -130,9 +149,34 @@ const labels = {
 };
 const byId = id => document.getElementById(id);
 const controls = [...document.querySelectorAll('[data-op]')];
-let view, confirming = false, sending = false, timer, sequence = 0;
+let view, confirming = false, voiceConfirming = false, sending = false, timer, sequence = 0;
+function renderVoice(a) {
+  const v=a?.voice;
+  const on=!!v?.active;
+  const playing=v?.phase==='responding' || v?.bufferedMs>0 || (on && a.pendingMs>0);
+  const available=a?.phase==='ready' && v && !on && v.phase!=='invalid' && !a.testing && !a.pendingMs;
+  if (!available) voiceConfirming=false;
+  const labels={invalid:'配置待核对',idle:'等待开启',connecting:'正在连接',listening:playing?'正在回复':'正在聆听',
+    responding:'正在回复',interrupting:'已停播，等待确认',stopped:'已结束',failed:'已中断'};
+  byId('voice').dataset.active=String(on);
+  byId('voiceState').textContent=labels[v?.phase] || '未启用';
+  byId('voiceNote').textContent=!v ? '云端语音默认关闭。配置后仍需每通电话手动开启。'
+    : v.phase==='invalid' ? '请核对实时语音配置和独立 API 密钥，再重新加载插件。'
+    : v.phase==='failed' ? ({network:'模型连接中断。',service:'模型服务结束了会话，请核对授权和额度。',
+      protocol:'回复格式异常。',backlog:'音频积压过多。',timeout:'连接或取消确认超时。'})[v.issue]+' 已停止上传，不会自动重连。'
+    : on ? '豆包全双工 · 开启期间会发送对方语音。可以直接插话，结束 AI 对话会保留 QQ 通话。'
+    : '豆包全双工 · 仅本次通话有效。当前使用通用对话，不读取人格记忆。';
+  byId('voiceStats').hidden=!v || !(on || v.uploaded);
+  if (v) byId('voiceStats').textContent='上行 '+v.uploaded+' 帧 · 丢弃 '+v.dropped+' 帧 · AI 待播 '+v.bufferedMs+
+    ' ms · 打断 '+v.interruptions+' 次'+(v.firstPacketMs==null?'':' · 识别结束到首包 '+v.firstPacketMs+' ms');
+  byId('voiceStart').hidden=!available || voiceConfirming;
+  byId('voiceConsent').hidden=byId('voiceConfirm').hidden=byId('voiceCancel').hidden=!voiceConfirming;
+  byId('voiceInterrupt').hidden=!on || !playing || v.phase==='interrupting';
+  byId('voiceStop').hidden=!on;
+  for (const el of byId('voice').querySelectorAll('button')) el.disabled=sending;
+}
 function render(next) {
-  if (next.revision !== view?.revision) confirming = false;
+  if (next.revision !== view?.revision) confirming = voiceConfirming = false;
   view = next;
   byId('contact').textContent = view.peer ? '绑定好友 ' + view.peer + ' · 自动接听' + (view.autoAnswer ? '已启用' : '已关闭') : '私聊语音';
   byId('phase').textContent = labels[view.phase] || '状态未知';
@@ -148,8 +192,10 @@ function render(next) {
     offline:'请检查媒体桥和令牌。恢复后重新接通电话。'
   })[a?.phase] || '音频默认关闭，通话控制可独立使用。';
   const active=a?.phase==='ready';
+  renderVoice(a);
   for (const name of ['levels','stats','tone','clear']) byId(name).hidden=!active;
   if (active) {
+    byId('tone').hidden=byId('clear').hidden=!!a.voice?.active || voiceConfirming;
     byId('receive').value=a.inputDb;
     byId('send').value=a.outputDb;
     byId('stats').textContent='接收 '+a.received+' 帧 · 已播 '+a.played+' 帧 · 缺失 '+a.gaps+' 帧 · 待播 '+a.pendingMs+' ms';
@@ -170,7 +216,7 @@ async function update(action) {
   if (action) {
     options.headers = {'Content-Type':'application/json','X-Whale-Call':'control'};
     options.body = JSON.stringify({action, revision:view.revision});
-    confirming = false;
+    confirming = voiceConfirming = false;
     sending = true;
     byId('feedback').textContent = '正在核对，请稍候…';
     render(view);
@@ -198,6 +244,11 @@ for (const el of controls) el.onclick = () => {
 };
 byId('tone').onclick = () => update('tone');
 byId('clear').onclick = () => update('clear');
+byId('voiceStart').onclick = () => { voiceConfirming=true; render(view); };
+byId('voiceCancel').onclick = () => { voiceConfirming=false; render(view); };
+byId('voiceConfirm').onclick = () => { if (voiceConfirming) update('voiceStart'); };
+byId('voiceStop').onclick = () => update('voiceStop');
+byId('voiceInterrupt').onclick = () => update('clear');
 byId('cancelDial').onclick = () => { confirming = false; render(view); };
 byId('confirmDial').onclick = () => { if (confirming) update('dial'); };
 update();
