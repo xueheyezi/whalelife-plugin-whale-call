@@ -12,8 +12,18 @@ export interface Context {
     save<T>(file: string, value: T): Promise<void>;
   };
   effect<T extends () => void>(setup: () => T): T;
-  personas: { list(): { id: string }[] };
-  sessions: { list(): Promise<{ id: string }[]> };
+  personas: { list(): { id: string; name: string }[] };
+  sessions: {
+    list(): Promise<{ id: string }[]>;
+    context(id:string, persona:string):Promise<{id:string;persona:string;policy:{history_enabled:boolean};available_messages:number}>;
+  };
+  memory: {
+    readSession(id:string,limit?:number):Promise<Record<string,unknown>[]>;
+    readDocument<T=unknown>(id:string,key:string):Promise<{revision:string|null;data:T|null}>;
+    saveDocument<T=unknown>(id:string,input:{key:string;revision:string|null;data:T}):Promise<{revision:string|null;data:T|null}>;
+    recordExperience(id:string,input:{event_id:string;outcome:'succeeded';text:string;occurred_at:string;
+      origin:{platform:string;action:string}}):Promise<unknown>;
+  };
   web: {
     page(path: string, handler: Handler, entry?: { title: string; settings?: boolean }): () => void;
     api(path: string, handler: Handler): () => void;
