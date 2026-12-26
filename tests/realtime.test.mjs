@@ -214,3 +214,21 @@ test('连续播放 2 秒长句并同时收音，按音频时间轴播放且没�
   assert.equal(f.status().bufferedMs,0);
   assert.equal(f.status().phase,'listening');
 });
+
+test('定时器迟到时先发已到期的队首，仍然限制每次唤醒最多一帧',async t=>{
+  const f=await connected(t);
+  let now=100;
+  const timer=t.mock.method(performance,'now',()=>now);
+  try {
+    for (let i=0;i<4;i++) f.voice.capture(Buffer.alloc(bytes));
+    assert.equal(f.status().uploaded,1);
+    assert.equal(f.status().dropped,0);
+    for (const [at,sent] of [[145,2],[156,3],[166,4],[178,5]]) {
+      now=at;
+      f.voice.capture(Buffer.alloc(bytes));
+      assert.equal(f.status().uploaded,sent);
+      assert.equal(f.status().dropped,0);
+    }
+    f.voice.stop();
+  } finally { timer.mock.restore(); }
+});

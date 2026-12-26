@@ -39,6 +39,8 @@ export class PlayedTurns {
     const d=this.draft;
     if (!d) return;
     const text=excerpt(value);
+    // Synthesis may skip parenthetical directions. Their audibility is unknown.
+    if (/[()（）]/u.test(text)) return this.discard();
     if (!d.user || !text || !question || !response || d.answer) return this.discard();
     d.answer={question,response,text};
     this.finish(d);

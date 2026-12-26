@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import {setTimeout as delay} from 'node:timers/promises';
 import {Media} from '../src/media.ts';
+import {defaults} from '../src/delivery.ts';
 import {frameMs,probeFrame} from '../src/pcm.ts';
 import {fakeMedia,until} from '../tests/fake-media.mjs';
 import {fakeSeed,sample,asr} from '../tests/fake-seed.mjs';
@@ -16,6 +17,8 @@ const t={after:fn=>cleanup.push(fn)};
 const writes=[],clears=[],captured=[];
 const bridge=await fakeMedia(t,{onWrite:at=>writes.push(at),onClear:at=>clears.push(at)});
 const model=await fakeSeed(t);
+const balanced=process.argv.includes('--balanced');
+if (balanced) model.options.delivery={...defaults,interruption:'balanced'};
 const media=new Media(bridge.config,bridge.account.selfId,bridge.call.targetId,undefined,model.options);
 const first=[],stop=[];
 const rounds=100;
@@ -57,10 +60,18 @@ try {
     model.output('delta',turn,{delta});
     await until(()=>writes.length>before);
     first.push(writes[before]-sent);
+    if (balanced) {
+      const item_id='back'+turn;
+      model.send(asr+'started',{item_id});
+      model.send(asr+'delta',{item_id,delta:'嗯'});
+      model.send(asr+'completed',{item_id,transcript:'嗯嗯'});
+    }
     model.output('delta',turn,{delta});
     await until(()=>writes.length>=before+2);
     const cut=performance.now();
     model.send(asr+'started',{item_id:'i'+(turn+1)});
+    // No artificial ASR delay: this measures handling of immediately available evidence.
+    if (balanced) model.send(asr+'delta',{item_id:'i'+(turn+1),delta:'等一下'});
     await until(()=>clears.length===turn && model.events('response.cancel').length===turn);
     stop.push(clears[turn-1]-cut);
     assert.ok(bridge.writes.slice(before).every(w=>sign*w.data.readInt16LE(160)>3500));
@@ -73,12 +84,14 @@ try {
   await until(()=>model.times.length+media.status().voice.dropped===captured.length);
   const state=media.status();
   assert.equal(state.voice.interruptions,rounds);
+  if (balanced) assert.equal(state.voice.acknowledgments,rounds);
   assert.equal(remembered,0);
   assert.equal(state.voice.bufferedMs,0);
   assert.equal(state.gaps,0);
   const upload=model.times.map((time,i)=>time-captured[i]);
   console.log(JSON.stringify({
     durationMs:Math.round(performance.now()-started),rounds,uploaded:state.voice.uploaded,
+    mode:state.voice.delivery.interruption,acknowledgments:state.voice.acknowledgments??0,
     dropped:state.voice.dropped,played:state.played,remembered,
     captureToModel:state.voice.dropped ? null : summary(upload),
     first40msChunkToWrite:summary(first),speechStartedToClear:summary(stop),

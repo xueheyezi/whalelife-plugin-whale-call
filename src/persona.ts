@@ -9,7 +9,7 @@ import {record} from './bridge.ts';
 
 export type Pair={user:string;assistant:string};
 type Note=Pair & {id:string;at:string};
-type Profile={style:string;background:string;recentPairs:number;rememberCalls:boolean;shareWithChat:boolean};
+type Profile={style:string;background:string;recentPairs:number;rememberCalls:boolean;shareWithChat:boolean;matchName?:string};
 export type Prepared={instructions:string;remember?:(pair:Pair)=>void};
 type Row=Record<string,unknown>;
 export type PersonaState={
@@ -44,11 +44,14 @@ export function parsePersona(raw:unknown,b:Binding):Profile|undefined {
   if (data.enabled===undefined || data.enabled===false) return;
   const {style,background,recentPairs=0,rememberCalls=false,shareWithChat=false}=data;
   const keys=['selfId','peerId','sessionId','personaId'] as const;
-  const allowed=['enabled',...keys,'style','background','recentPairs','rememberCalls','shareWithChat'];
+  const allowed=['enabled',...keys,'style','background','recentPairs','rememberCalls','shareWithChat','matchName'];
+  const matchName=setting(data.matchName,80);
+  if (data.matchName!==undefined && !matchName) throw Error();
   if (data.enabled!==true || Object.keys(data).some(k=>!allowed.includes(k)) || keys.some(k=>data[k]!==b[k]) ||
       typeof recentPairs!=='number' || !Number.isInteger(recentPairs) || recentPairs<0 || recentPairs>5 ||
       typeof rememberCalls!=='boolean' || typeof shareWithChat!=='boolean' || (shareWithChat && !rememberCalls)) throw Error();
-  return {style:setting(style,480),background:setting(background,480),recentPairs,rememberCalls,shareWithChat};
+  return {style:setting(style,480),background:setting(background,480),recentPairs,rememberCalls,shareWithChat,
+    ...(matchName ? {matchName} : {})};
 }
 
 function matchesRoute(r:Row,b:Binding) {
@@ -146,7 +149,7 @@ export class PersonaPlan {
       const p=this.profile;
       const ctx=this.ctx;
       const name=setting((await ctx.personas.list()).find(v=>v.id===personaId)?.name,80);
-      if (!name) throw Error();
+      if (!name || (p.matchName && p.matchName!==name)) throw Error();
       let chats:Pair[]=[],calls:Note[]=[];
       if (p.recentPairs || p.rememberCalls) {
         signal.throwIfAborted();

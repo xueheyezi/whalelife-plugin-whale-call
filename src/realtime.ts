@@ -7,6 +7,7 @@ import { record } from './bridge.ts';
 import { frameMs } from './pcm.ts';
 import { Microphone, Speaker } from './resample.ts';
 import { PlayedTurns, type Receipt } from './played.ts';
+import { Overlap, defaults, type Delivery } from './delivery.ts';
 import type { Prepared } from './persona.ts';
 import { createSession, decodeAudio, disconnect, type SeedOptions } from './seed.ts';
 
@@ -16,6 +17,7 @@ type Phase='idle'|'invalid'|'connecting'|'listening'|'responding'|'interrupting'
 export type VoiceState={
   phase:Phase; active:boolean; uploaded:number; dropped:number; bufferedMs:number;
   interruptions:number; firstPacketMs:number|null; issue?:'timeout'|'network'|'service'|'protocol'|'backlog';
+  delivery?:Delivery; evaluating?:boolean; acknowledgments?:number;
 };
 export const voiceState=(phase:Phase):VoiceState=>({
   phase, active:false, uploaded:0, dropped:0, bufferedMs:0, interruptions:0, firstPacketMs:null,
@@ -36,7 +38,7 @@ class Pacer {
       clearTimeout(this.timer);
       this.timer=undefined;
       this.earliest=now+frameMs/2;
-      this.due=now-this.due>3*frameMs ? now+frameMs : Math.max(now,this.due+frameMs);
+      this.due=!this.due || now-this.due>3*frameMs ? now+frameMs : this.due+frameMs;
       if (!send()) return;
     }
     if (this.timer) return;
@@ -76,9 +78,11 @@ export class Realtime {
   private output:{pcm:Buffer;ack?:Receipt}[]=[];
   private instructions?:string;
   private played?:PlayedTurns;
+  private overlap?:Overlap;
   private sendClock=new Pacer();
   private playClock=new Pacer();
   private turn?:Turn;
+  private draining?:Reply;
   private canceling?:Reply;
   private retired=new Set<string>();
   private endOfSpeech?:number;
@@ -88,10 +92,18 @@ export class Realtime {
     this.out=output;
     this.instructions=prepared?.instructions;
     if (prepared?.remember) this.played=new PlayedTurns(prepared.remember);
+    if (config.delivery?.interruption==='balanced') {
+      this.overlap=new Overlap(item=>{
+        if (!this.state.active) return;
+        this.interrupt();
+        this.played?.start(item);
+      });
+    }
   }
 
   status():VoiceState {
-    return {...this.state,bufferedMs:this.output.length*frameMs};
+    return {...this.state,bufferedMs:this.output.length*frameMs,
+      delivery:{...(this.config.delivery??defaults)},...this.overlap?.stats()};
   }
 
   start() {
@@ -104,7 +116,7 @@ export class Realtime {
       ws.on('error',()=>this.stop('network'));
       ws.on('close',()=>this.stop('network'));
       ws.on('open',()=>{
-        this.send(createSession(this.config.voice,this.instructions));
+        this.send(createSession(this.config.voice,this.instructions,this.config.delivery));
         this.instructions=undefined;
       });
       ws.on('message',(data,binary)=>{
@@ -135,7 +147,6 @@ export class Realtime {
 
   capture(data:Buffer) {
     if (!this.state.active || this.state.phase==='connecting') return;
-    if (this.input.length===3) { this.input.shift(); this.state.dropped++; }
     this.input.push({data,at:performance.now()});
     this.sendClock.pump(()=>{
       while (this.input.length && performance.now()-this.input[0].at>75) {
@@ -148,6 +159,9 @@ export class Realtime {
       if (this.send({type:'input_audio_buffer.append',audio})) this.state.uploaded++;
       return !!this.input.length;
     },5); // Accept a live capture slightly early instead of waiting one Windows tick.
+    // The same wake can bring both a new frame and an overdue send. Drop
+    // only if three frames are still queued ahead of the new one after pumping.
+    if (this.input.length>3) { this.input.shift(); this.state.dropped++; }
   }
 
   private play(frames:Buffer[]) {
@@ -157,7 +171,8 @@ export class Realtime {
     this.playClock.pump(()=>{
       if (!this.output.length || !this.state.active) return false;
       const {pcm,ack}=this.output[0];
-      if (this.out.write(pcm,ack)) this.output.shift();
+      const sent=this.overlap ? this.overlap.write(pcm,data=>this.out.write(data,ack)) : this.out.write(pcm,ack);
+      if (sent) this.output.shift();
       return !!this.output.length;
     });
   }
@@ -176,6 +191,8 @@ export class Realtime {
   }
 
   private flush() {
+    this.draining=undefined;
+    this.overlap?.clear(true);
     this.played?.discard();
     this.playClock.reset();
     this.output.length=0;
@@ -184,6 +201,7 @@ export class Realtime {
 
   interrupt(remote=false) {
     if (!this.state.active || this.state.phase==='connecting') return false;
+    this.overlap?.clear(true);
     if (this.state.phase==='interrupting') {
       if (remote) {
         clearTimeout(this.deadline);
@@ -219,16 +237,26 @@ export class Realtime {
     }
     if (msg.type==='conversation.item.input_audio_transcription.started') {
       this.endOfSpeech=undefined;
+      if (this.overlap && (this.turn || this.output.length || this.out.pending())) {
+        this.overlap.begin(id(msg.item_id));
+        return;
+      }
       this.interrupt();
       this.played?.start(id(msg.item_id));
       return;
     }
+    if (msg.type==='conversation.item.input_audio_transcription.delta') {
+      this.overlap?.delta(id(msg.item_id),msg.delta);
+      return;
+    }
     if (msg.type==='conversation.item.input_audio_transcription.completed') {
+      if (this.overlap?.completed(id(msg.item_id),msg.transcript ?? msg.text)) return;
       this.endOfSpeech=performance.now();
       this.played?.transcribed(id(msg.item_id),msg.transcript ?? msg.text);
       return;
     }
     if (msg.type==='conversation.item.input_audio_transcription.failed') {
+      if (this.overlap?.failed(id(msg.item_id))) return;
       this.played?.discard();
       return;
     }
@@ -243,9 +271,10 @@ export class Realtime {
     if (msg.type==='response.canceled') {
       const event=id(msg.event_id);
       const reply={question:id(msg.question_id),response:id(msg.response_id)};
-      const expected=this.canceling ?? this.turn;
+      const tail=!this.turn && (this.output.length || this.out.pending()) ? this.draining : undefined;
+      const expected=this.canceling ?? this.turn ?? tail;
       if (this.retired.has('e:'+event) || (expected && conflicts(expected,reply))) return;
-      if (!this.canceling && (this.retired.has('r:'+reply.response) || this.retired.has('q:'+reply.question))) return;
+      if (!this.canceling && !tail && (this.retired.has('r:'+reply.response) || this.retired.has('q:'+reply.question))) return;
       this.remember(reply,event);
       this.interrupt(true);
       return;
@@ -266,7 +295,8 @@ export class Realtime {
     }
     if (this.state.phase==='interrupting') return;
     if (msg.type==='response.output_audio.started') {
-      if (this.turn && conflicts(this.turn,reply)) {
+      if ((this.turn && conflicts(this.turn,reply)) || (!this.turn && this.overlap?.stats().evaluating)) {
+        // A new server turn supersedes the old overlap timer and queued tail.
         this.retire();
         if (!this.state.active) return;
         this.flush();
@@ -291,6 +321,7 @@ export class Realtime {
     } else if (msg.type==='response.output_audio.done') {
       if (msg.error || (msg.status_code!==undefined && msg.status_code!==0)) this.played?.discard();
       const frames=turn.speaker.push(Buffer.alloc(0),true);
+      this.draining={question:turn.question,response:turn.response};
       this.retire();
       if (!this.state.active) return;
       this.state.phase='listening';
