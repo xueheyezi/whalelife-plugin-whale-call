@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { CallControl, parseBinding, restorePending } from '../src/control.ts';
 import { fakeBridge } from './fake-bridge.mjs';
-import { fakeMedia, until } from './fake-media.mjs';
+import { fakeMedia, until, pa } from './fake-media.mjs';
 import { Media } from '../src/media.ts';
 
 async function setup(t, patch = {}) {
@@ -192,8 +192,14 @@ test('原生报告就绪仍校验设备明细，接听前线路改变只保留�
 test('控制先接通、媒体稍后同步，仍能接收首帧，通话指令只发一次',async t=>{
   const b=await setup(t);
   b.state.call={...b.incoming};
-  const f=await fakeMedia(t,{bridge:b,call:{state:'ringing'}});
-  const media=b.host.media=new Media(f.config,b.binding.selfId,b.binding.peerId);
+  b.state.host.audioRouting.selection={
+    input:{id:12,name:'CABLE-B Output (VB-Audio Cable B)'},
+    output:{id:34,name:'CABLE-A Input (VB-Audio Cable A)'},
+  };
+  const routes={inputDevice:pa('CABLE-A Output (VB-Audio Cable A)'),outputDevice:pa('CABLE-B Input (VB-Audio Cable B)')};
+  const f=await fakeMedia(t,{bridge:b,call:{state:'ringing'},routes});
+  const config={...f.config,receiveLine:'CABLE-A',sendLine:'CABLE-B'};
+  const media=b.host.media=new Media(config,b.binding.selfId,b.binding.peerId);
   t.after(()=>media.close());
   await b.control.poll();
   assert.equal((await b.act('accept')).attempted,true);

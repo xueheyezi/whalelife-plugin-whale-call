@@ -96,6 +96,7 @@ button:disabled{cursor:default}
 <label>送出的声音<meter id="send" min="-70" max="0" value="-70"></meter></label>
 </div>
 <p id="stats" hidden></p>
+<p id="localTimes" hidden></p>
 <button id="tone" type="button" hidden>给对方发送 0.4 秒测试音</button>
 <button id="clear" type="button" hidden>停止播放</button>
 </div>
@@ -298,12 +299,15 @@ function render(next) {
   })[a?.phase] || '音频默认关闭，通话控制可独立使用。';
   const active=a?.phase==='ready';
   renderVoice(a);
-  for (const name of ['levels','stats','tone','clear']) byId(name).hidden=!active;
+  for (const name of ['levels','stats','tone','clear','localTimes']) byId(name).hidden=!active;
   if (active) {
     byId('tone').hidden=byId('clear').hidden=!!a.voice?.active || voiceConfirming;
     byId('receive').value=a.inputDb;
     byId('send').value=a.outputDb;
     byId('stats').textContent='接收 '+a.received+' 帧 · 已播 '+a.played+' 帧 · 缺失 '+a.gaps+' 帧 · 待播 '+a.pendingMs+' ms';
+    const time=ms=>ms==null?'待测':ms+' ms';
+    byId('localTimes').textContent='本机播放回执 P95（最近 '+Math.min(250,a.played)+' 帧）'+time(a.playbackP95Ms)+
+      ' · 上次清空回执 '+time(a.clearAckMs)+'。不含手机端延迟。';
     byId('tone').disabled=sending || a.testing || a.pendingMs>0;
     byId('clear').disabled=sending || (!a.testing && !a.pendingMs);
   }

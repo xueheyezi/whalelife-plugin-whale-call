@@ -1,0 +1,207 @@
+<!doctype html>
+<!--
+ Copyright (c) 2026 xueheyezi and WhaleCall contributors.
+ SPDX-License-Identifier: AGPL-3.0-only
+ Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+-->
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>鲸语 · 手机端通话延迟</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#edf5f5;color:#132e40;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{width:min(920px,94%);margin:clamp(16px,5vw,60px) auto}
+header,.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+header{justify-content:space-between}
+h1{font-size:clamp(21px,3vw,30px);margin:4px 0}
+small{font-weight:700;letter-spacing:.09em;color:#17645c}
+p{color:#405e6a;margin:8px 0 16px}
+section{border:1px solid #d3e3e3;border-radius:20px;background:white;padding:clamp(14px,3.6vw,30px)}
+button,input,select,.open{border:1px solid #c6d9dc;border-radius:10px;padding:9px 14px;color:inherit;font:inherit;background:#fff}
+select,button,.open{cursor:pointer}
+button:hover:not(:disabled),.open:hover{border-color:#0a847b}
+button:disabled{opacity:.42;cursor:default}
+.primary,.open{background:#076a66;color:white;border-color:#076a66;font-weight:600}
+input[type=file]{position:absolute;width:1px;height:1px;opacity:0}
+.open:focus-within,:focus-visible{outline:3px solid #ffb54b;outline-offset:2px}
+#note{min-height:24px;margin:0 0 14px;font-size:14px}
+#mode{margin-left:auto}
+canvas{display:block;width:100%;height:210px;cursor:crosshair;border-radius:12px;background:#112d3c;touch-action:manipulation}
+#axis{justify-content:space-between;font-size:13px;color:#516575;margin:4px 0 14px}
+.marks{display:grid;grid-template-columns:1fr 1fr 1fr;gap:14px;align-items:end;margin:20px 0}
+.marks b{display:block;font-size:14px}
+.marks label:first-child b{color:#067368}
+.marks label:nth-child(2) b{color:#9b460b}
+.marks input{width:100%;margin-top:6px;font-variant-numeric:tabular-nums}
+#gap{font-size:26px;font-weight:700;line-height:1.8;color:#054c51}
+#summary{border-top:1px solid #dde9ec;padding-top:14px;margin:18px 0 0;overflow-wrap:anywhere}
+footer{margin:16px 6px;font-size:13px;color:#476470}
+@media(max-width:580px){#mode{margin-left:0;width:100%}.marks{grid-template-columns:1fr 1fr}.marks div{grid-column:span 2}canvas{height:158px}button,.open,select{font-size:14px;padding:9px 11px}}
+</style>
+<main>
+<header><div><small>鲸语 &nbsp; / &nbsp; 本地测量</small><h1>手机端通话延迟</h1></div><button id="reset">清除全部</button></header>
+<p>双方同意后，用同一台独立设备在通话手机旁收下双方声音。选择一段不超过 60 秒、8 MB 的短录音，依次点选波形上的两个位置。</p>
+<section>
+<div class="row">
+<label class="open">选择录音<input id="file" type="file" accept="audio/*"></label>
+<button id="demo">试用示例</button>
+<select id="mode" aria-label="测量类型"><option value="reply">说完到听见回复</option><option value="stop">插话到听见停声</option></select>
+</div>
+<p id="help"></p>
+<p id="note" role="status">等待选择录音。只在本页处理，不会播放、录音或上传。</p>
+<canvas id="wave" aria-label="音量波形。也可在下面输入 A、B 的毫秒数。"></canvas>
+<div class="row" id="axis"><span id="left"></span><span id="right"></span></div>
+<div class="row">
+<button id="zoom" disabled>放大标记区</button><button id="all" disabled>显示全段</button><button id="again" disabled>重新标记</button>
+</div>
+<div class="marks">
+<label><b id="labelA"></b><input id="a" type="number" min="0" step="1" disabled></label>
+<label><b id="labelB"></b><input id="b" type="number" min="0" step="1" disabled></label>
+<div><b>间隔</b><output id="gap" aria-live="polite">—</output></div>
+</div>
+<div class="row"><button id="save" class="primary" disabled>记下本次</button><button id="undo" disabled>撤销上次</button></div>
+<p id="summary" role="status"></p>
+</section>
+<footer>同一录音内的时间差包含 QQ 传输、设备缓冲和语音服务的影响。两人叠声时波形很难区分来源，辨不清就跳过。请勿用不同设备的时钟相减。只在内存保留波形和测量数字，关闭页面即清除。</footer>
+</main>
+<script>
+'use strict';
+const el=id=>document.getElementById(id);
+const canvas=el('wave'), a=el('a'), b=el('b'), mode=el('mode');
+let envelope=null, duration=0, start=0, end=0, serial=0, demo=false;
+const samples={reply:[],stop:[]};
+function mark(input){
+  return input.value!=='' && input.validity.valid ? input.valueAsNumber : null;
+}
+function draw(){
+  const width=canvas.clientWidth,height=canvas.clientHeight,scale=window.devicePixelRatio||1;
+  canvas.width=Math.round(width*scale);
+  canvas.height=Math.round(height*scale);
+  const ctx=canvas.getContext('2d');
+  ctx.scale(scale,scale);
+  ctx.fillStyle='#264858';
+  for(let i=1;i<8;i++)ctx.fillRect(Math.round(width*i/8),0,1,height);
+  ctx.fillRect(0,height/2,width,1);
+  if(!duration)return;
+  const step=(end-start)/width;
+  const x=t=>(t-start)/step;
+  const A=mark(a),B=mark(b);
+  if(A!==null && B>A){
+    ctx.fillStyle='#255260';
+    ctx.fillRect(x(A),0,x(B)-x(A),height);
+  }
+  ctx.fillStyle='#a2cee2';
+  for(let i=0;i<width;i++){
+    let peak=0;
+    for(let k=Math.floor(start+i*step);k<Math.min(end,start+(i+1)*step);k++)peak=Math.max(peak,envelope[k]);
+    const h=Math.max(1,peak*(height-54));
+    ctx.fillRect(i,(height-h)/2,1,h);
+  }
+  for(const [time,label,color] of [[A,'A','#54efc9'],[B,'B','#ffba70']]){
+    if(time===null || time<start || time>end)continue;
+    const pos=Math.min(width-2,x(time));
+    ctx.fillStyle=color;ctx.fillRect(pos,0,2,height);ctx.font='bold 14px system-ui';
+    ctx.fillText(label,pos+(pos>width-20?-14:5),19);
+  }
+}
+function refresh(){
+  const A=mark(a),B=mark(b),valid=A!==null && B!==null && B>A;
+  const list=samples[mode.value];
+  const sorted=list.map(row=>row.ms).sort((x,y)=>x-y), n=sorted.length;
+  const duplicate=list.some(row=>row.file===serial && row.a===A && row.b===B);
+  el('gap').textContent=valid?(B-A)+' ms':a.value && b.value?'请核对标记':'—';
+  el('left').textContent=start+' ms';
+  el('right').textContent=end+' ms';
+  el('zoom').disabled=!valid;el('all').disabled=!duration;el('again').disabled=!duration;
+  el('save').disabled=!valid || duplicate || demo || n>=100;
+  el('undo').disabled=!n;
+  const median=n?(sorted[Math.floor((n-1)/2)]+sorted[Math.floor(n/2)])/2:0;
+  el('summary').textContent=mode.selectedOptions[0].text+' · '+n+' 次'+
+    (n?' · 中位数 '+median+' ms'+(n>=20?' · P95 '+sorted[Math.ceil(n*.95)-1]+' ms':''):'')+
+    (n===100?' · 已满 100 次':'');
+  draw();
+}
+function clearMarks(){a.value=b.value='';refresh()}
+function show(data,isDemo=false){
+  envelope=data;demo=isDemo;
+  duration=end=data?.length||0;start=0;
+  for(const input of [a,b]){input.disabled=!duration;input.max=String(duration)}
+  clearMarks();
+}
+function selectMode(){
+  const reply=mode.value==='reply';
+  el('labelA').textContent=reply?'A · 用户说完 (ms)':'A · 用户插话 (ms)';
+  el('labelB').textContent=reply?'B · 回复开始 (ms)':'B · 回复停声 (ms)';
+  el('help').textContent=reply?'选用户尾音结束处，再选听到回复的起点。':'选插话首音，再选对方停声处。仅记录能够分辨两段声音的样本。';
+  clearMarks();
+}
+mode.onchange=selectMode;
+el('file').onchange=async event=>{
+  const file=event.target.files[0];event.target.value='';
+  if(!file)return;
+  const current=++serial;
+  show(null);
+  el('note').textContent='正在本地读取…';
+  try{
+    if(!file.size || file.size>8*1024*1024)throw Error();
+    const bytes=await file.arrayBuffer();
+    if(serial!==current)return;
+    const data=await new OfflineAudioContext(1,1,16000).decodeAudioData(bytes);
+    if(serial!==current)return;
+    if(data.duration>60 || data.duration<.05 || data.numberOfChannels>2)throw Error();
+    const peaks=new Float32Array(Math.ceil(data.length/16));
+    let max=0;
+    for(let j=0;j<data.numberOfChannels;j++){
+      const ch=data.getChannelData(j);
+      for(let i=0;i<ch.length;i++){
+        const k=Math.floor(i/16);
+        peaks[k]=Math.max(peaks[k],Math.abs(ch[i]));
+        max=Math.max(max,peaks[k]);
+      }
+    }
+    if(!Number.isFinite(max)||!max)throw Error();
+    show(peaks.map(v=>v/max));
+    el('note').textContent='已读取 '+duration+' ms。标记后可放大并输入毫秒数微调。';
+  }catch{
+    if(serial===current)el('note').textContent='未能读取。请用有声音的短录音，建议 WAV 文件，最多双声道。';
+  }
+};
+el('demo').onclick=()=>{
+  serial++;
+  mode.value='reply';selectMode();
+  const peaks=new Float32Array(2400);
+  for(let i=0;i<peaks.length;i++){
+    if((i>=100&&i<700)||(i>=1250&&i<2220))peaks[i]=.15+.77*Math.abs(Math.sin(i*.017)*Math.sin(i*.003));
+  }
+  show(peaks,true);
+  a.value='700';b.value='1250';refresh();
+  el('note').textContent='示例波形 · 两段相隔 550 ms，仅演示操作，不计入结果。';
+};
+canvas.onclick=e=>{
+  if(!duration)return;
+  const t=Math.round(start+(end-start)*e.offsetX/canvas.clientWidth);
+  if(mark(a)===null || mark(b)!==null){a.value=t;b.value=''}else b.value=t;
+  refresh();
+};
+el('zoom').onclick=()=>{
+  const pad=Math.max(50,Math.round((mark(b)-mark(a))*.25));
+  start=Math.max(0,mark(a)-pad);end=Math.min(duration,mark(b)+pad);refresh();
+};
+el('all').onclick=()=>{start=0;end=duration;refresh()};
+a.oninput=b.oninput=refresh;
+el('again').onclick=clearMarks;
+el('save').onclick=()=>{
+  samples[mode.value].push({file:serial,a:mark(a),b:mark(b),ms:mark(b)-mark(a)});
+  refresh();
+};
+el('undo').onclick=()=>{samples[mode.value].pop();refresh()};
+el('reset').onclick=()=>{
+  serial++;samples.reply.length=samples.stop.length=0;show(null);
+  el('note').textContent='波形和测量数字已清除。';
+};
+new ResizeObserver(draw).observe(canvas);
+selectMode();
+</script>
+</html>

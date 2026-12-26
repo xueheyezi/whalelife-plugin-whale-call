@@ -297,6 +297,7 @@ if (process.env.WHALECALL_PLAYWRIGHT) test('Chrome 音频面板显示接收进�
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
       await page.locator('#tone').click({timeout:3000});
       await page.getByText('已播 20 帧',{exact:false}).waitFor({timeout:4500});
+      assert.match(await page.locator('#localTimes').textContent(),/P95（最近 20 帧）\d+ ms/);
       assert.equal(f.writes.length,20);
       assert.ok(!JSON.stringify(await page.content()).includes(f.config.token));
     } finally {

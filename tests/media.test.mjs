@@ -68,6 +68,30 @@ test('双向传输独立，收到音频不会自动回放，按播放回执计�
   assert.ok(!JSON.stringify(f.status()).includes(f.config.token));
 });
 
+test('回执计时只采纳完整播放，迟到帧、清空和切换通话互不污染',async t=>{
+  const f=await connect(t,{hold:true,builtin:true,beforeClearAck:()=>delay(30)});
+  await f.ready();
+  assert.equal(f.status().playbackP95Ms,null);
+  assert.ok(f.media.write(probeFrame(1)));
+  await until(()=>f.writes.length===1);
+  await delay(30);
+  f.playback(f.writes[0].id);
+  await until(()=>f.status().played===1);
+  const playback=f.status().playbackP95Ms;
+  assert.ok(playback>=20);
+  assert.ok(f.media.write(probeFrame(2)));
+  await until(()=>f.writes.length===2);
+  assert.ok(f.media.clear());
+  assert.equal(f.status().clearAckMs,null);
+  f.playback(f.writes[1].id);
+  await until(()=>f.status().clearAckMs!==null);
+  assert.ok(f.status().clearAckMs>=20);
+  assert.equal(f.status().playbackP95Ms,playback);
+  f.media.sync(null);
+  assert.equal(f.status().playbackP95Ms,null);
+  assert.equal(f.status().clearAckMs,null);
+});
+
 test('积压到 100 ms 暂停写入，清空播放后忽略旧回执',async t=>{
   const f=await connect(t,{hold:true});
   await f.ready();
@@ -93,6 +117,17 @@ test('预检遇到错号、错通话、群通话、静音或未接通时不建�
     assert.equal(f.opened(),0);
     assert.equal(f.media.testTone(),false);
   }
+});
+
+test('媒体桥鉴权失败报告离线，不泄露凭据或连接流',async t=>{
+  const f=await fakeMedia(t);
+  const token='bad-key-'.repeat(6);
+  const media=new Media({...f.config,token},f.account.selfId,'10000002');
+  t.after(()=>media.close());
+  media.sync(f.target);
+  await until(()=>media.status().phase==='offline');
+  assert.equal(f.opened(),0);
+  assert.ok(!JSON.stringify(media.status()).includes(token));
 });
 
 test('等媒体同步时挂断或桥更换连接序号，绝不补开旧流',async t=>{

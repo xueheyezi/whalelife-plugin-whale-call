@@ -22,11 +22,12 @@ export type AudioState = {
   phase: 'waiting' | 'checking' | 'ready' | 'blocked' | 'offline';
   received: number; sent: number; played: number; gaps: number;
   inputDb: number; outputDb: number; pendingMs: number; testing: boolean;
+  playbackP95Ms:number|null; clearAckMs:number|null;
   voice?: VoiceState;
   delivery?:Delivery;
 };
 const initial = (): AudioState => ({ phase:'waiting', received:0, sent:0, played:0, gaps:0,
-  inputDb:-90, outputDb:-90, pendingMs:0, testing:false });
+  inputDb:-90, outputDb:-90, pendingMs:0, testing:false, playbackP95Ms:null, clearAckMs:null });
 export function mediaOptions(raw: unknown, token: string, controlPort: number): MediaOptions {
   const { port = 6120, receiveLine, sendLine } = record(raw);
   if (typeof port !== 'number' || !Number.isInteger(port) || port < 1024 || port > 65535 || port===controlPort ||
@@ -54,6 +55,8 @@ function validFormat(value: unknown) {
   return f.encoding === format.encoding && f.sampleRate === format.sampleRate && f.channels === format.channels;
 }
 
+class MediaUnavailable extends Error {}
+
 async function preflight(options: MediaOptions, signal: AbortSignal) {
   const req = get({hostname:'127.0.0.1',port:options.port,path:'/v1/status',agent:false,
     headers:{ Authorization:'Bearer '+options.token },signal:AbortSignal.any([signal,AbortSignal.timeout(1800)])});
@@ -77,6 +80,7 @@ type Session = {
   target: Target; abort: AbortController; socket?: WebSocket; filter?: EchoFilter;
   callId: string; hello: boolean; routes: boolean; lastSeq: number; lastReceive: number;
   requests: Map<string, { op: string; created: number }>; frames: Map<string,PendingFrame>;
+  playbackTimes:number[];
   reference: Buffer[]; clearing: boolean; monitor?: NodeJS.Timeout; tone?: NodeJS.Timeout;
 };
 
@@ -102,6 +106,10 @@ export class Media {
 
   status(): AudioState {
     const copy={...this.stats};
+    const times=this.session?.playbackTimes;
+    if (times?.length) {
+      copy.playbackP95Ms=Math.round([...times].sort((a,b)=>a-b)[Math.ceil(times.length*.95)-1]);
+    }
     if (this.voiceOptions && this.voiceOptions!=='invalid') copy.delivery={...(this.voiceOptions.delivery??defaults)};
     if (this.voiceOptions) copy.voice=this.voice?.status() ?? voiceState(this.voiceOptions==='invalid'?'invalid':'idle');
     return copy;
@@ -137,7 +145,7 @@ export class Media {
     this.session=undefined;
     this.stats=initial();
     if (!target) return;
-    const s: Session = { target, abort:new AbortController(), callId:'', hello:false, routes:false,
+    const s: Session = { target, abort:new AbortController(), callId:'', hello:false, routes:false,playbackTimes:[],
       lastSeq:-1, lastReceive:performance.now(), requests:new Map(), frames:new Map(), reference:[], clearing:false };
     this.session=s;
     this.stats.phase='checking';
@@ -207,7 +215,8 @@ export class Media {
     const active=AbortSignal.any([signal,AbortSignal.timeout(1500)]);
     let seen:string|undefined;
     for (let n=0;n<=10;n++) {
-      const calls=this.checkStatus(await preflight(this.options,active));
+      const status=await preflight(this.options,active).catch(()=>{throw new MediaUnavailable()});
+      const calls=this.checkStatus(status);
       const live=calls.filter(c=>c.state!=='ended' && c.state!=='failed');
       if (live.length>1 || calls.some(c=>this.sameCall(c,target) && (c.state==='ended' || c.state==='failed'))) break;
       const c=live[0];
@@ -235,7 +244,10 @@ export class Media {
   private async open(s: Session) {
     try {
       s.callId=await this.waitForCall(s.abort.signal,s.target,'connected');
-    } catch { this.stop(s,'blocked'); return; }
+    } catch (error) {
+      this.stop(s,error instanceof MediaUnavailable?'offline':'blocked');
+      return;
+    }
     if (s.abort.signal.aborted) return;
     const filter=await createEchoFilter();
     if (s.abort.signal.aborted) { filter.close(); return; }
@@ -299,6 +311,7 @@ export class Media {
         s.routes=true;
       } else if (job.op==='audio.clear') {
         if (record(msg.data).cleared!==true) throw Error();
+        this.stats.clearAckMs=Math.round(performance.now()-job.created);
         s.clearing=false;
       } else this.receipt(s,record(msg.data));
       return;
@@ -334,7 +347,11 @@ export class Media {
     }
     if (receipt.state==='played' || receipt.state==='cancelled') {
       const played=receipt.state==='played' && receipt.playedBytes===bytes;
-      if (played) this.stats.played++;
+      if (played) {
+        this.stats.played++;
+        if (s.playbackTimes.length>=250) s.playbackTimes.shift();
+        s.playbackTimes.push(performance.now()-item.created);
+      }
       s.frames.delete(receipt.id);
       item.ack?.(played);
       this.stats.pendingMs=s.frames.size*frameMs;
@@ -348,10 +365,11 @@ export class Media {
     if (!s || this.stats.phase!=='ready' || s.clearing || s.frames.size>=5 || pcm.length!==bytes) return false;
     const playbackId=randomUUID();
     try {
+      const created=performance.now();
       this.request(s,'audio.write',{ playbackId, callId:s.callId, frame:{
         ...format, callId:s.callId, timestamp:Date.now(), sequence:this.stats.sent, data:pcm.toString('base64'),
       } });
-      s.frames.set(playbackId,{ pcm:Buffer.from(pcm), referenced:false, created:performance.now(), ack });
+      s.frames.set(playbackId,{ pcm:Buffer.from(pcm), referenced:false, created, ack });
       this.stats.sent++;
       this.stats.outputDb=rmsDb(pcm);
       this.stats.pendingMs=s.frames.size*frameMs;
@@ -366,6 +384,7 @@ export class Media {
     Object.assign(this.stats,{testing:false,pendingMs:0,outputDb:-90});
     s.frames.clear();
     s.reference.length=0;
+    this.stats.clearAckMs=null;
     s.clearing=true;
     try { this.request(s,'audio.clear',{callId:s.callId}); return true; }
     catch { this.stop(s,'offline'); return false; }
