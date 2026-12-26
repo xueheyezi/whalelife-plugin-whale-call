@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>鲸语 · 通话环境</title>
+<style>
+:root{color-scheme:light dark;--bg:#f3f8fa;--ink:#143246;--muted:#516879;--card:#fff;--line:#d8e6ea;--accent:#006e70;--wait:#985301}
+@media(prefers-color-scheme:dark){:root{--bg:#0c1c27;--ink:#eaf6fc;--muted:#adc0ce;--card:#122936;--line:#294450;--accent:#64dfcd;--wait:#ffbc70}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:740px;margin:auto;padding:clamp(20px,6vw,56px) 20px}
+header,article{display:flex;align-items:center;gap:14px}
+header{color:var(--accent);font-weight:700;letter-spacing:.06em}
+h1{font-size:26px;margin:22px 0 6px}
+p{color:var(--muted);margin:0}
+section{background:var(--card);border:1px solid var(--line);border-radius:18px;margin:24px 0}
+article{padding:18px 20px;justify-content:space-between}
+article+article{border-top:1px solid var(--line)}
+strong{font-size:16px}
+small{white-space:nowrap;font-weight:600;color:var(--muted)}
+button{background:#006e70;color:white;border:0;padding:11px 22px;font:inherit;font-weight:600;border-radius:12px;cursor:pointer}
+button:disabled{opacity:.6;cursor:wait}
+footer{font-size:13px;color:var(--muted);margin-top:16px}
+#notice{margin-top:10px}
+</style>
+</head>
+<body>
+<main>
+<header><svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="12" fill="#006e70"/><path d="M7 16v4m5-9v14m6-18v22m6-16v10m5-7v4" stroke="white" stroke-width="2.8" stroke-linecap="round"/></svg>鲸语 · WhaleCall</header>
+<h1>检查通话环境</h1>
+<p>请在运行 WhaleLife 的 Windows 电脑上打开 QQ。检查只读取组件校验值和虚拟音频设备信息。</p>
+<section>
+<article><div><strong>QQ 音视频组件</strong><p>核对客户端版本和 AVSDK 文件</p></div><small>待检查</small></article>
+<article><div><strong>虚拟音频线路</strong><p>检查收音和发声的独立线路</p></div><small>待检查</small></article>
+</section>
+<button type="button">开始检查</button>
+<p role="status" id="notice"></p>
+<footer>当前版本仅供诊断，不接听、不拨号，也不会打开麦克风。设备检查通过后仍需验证真实通话。</footer>
+</main>
+<script>
+const button = document.querySelector('button');
+const notice = document.querySelector('#notice');
+const rows = [...document.querySelectorAll('article')];
+button.onclick = async () => {
+  button.disabled = true;
+  notice.textContent = '正在检查本机环境…';
+  rows.forEach(row => {
+    row.querySelector('p').textContent = '';
+    row.querySelector('small').textContent = '检查中';
+    row.querySelector('small').style.color = '';
+  });
+  try {
+    const response = await fetch('/plugins/whale-call/diagnose', {method:'POST', signal:AbortSignal.timeout(16000)});
+    const report = await response.json();
+    if (!response.ok) throw new Error(report.error);
+    rows.forEach((row,i) => {
+      const check = report.checks[i];
+      row.querySelector('p').textContent = check.detail;
+      const state = row.querySelector('small');
+      state.textContent = check.ok ? '通过' : '待核对';
+      state.style.color = check.ok ? 'var(--accent)' : 'var(--wait)';
+    });
+    notice.textContent = '本机检查完成。';
+  } catch {
+    rows.forEach(row => row.querySelector('small').textContent = '未完成');
+    notice.textContent = '检查未完成，请核对 Windows x64 环境和设备查询权限后重试。';
+  } finally {
+    button.disabled = false;
+    button.textContent = '重新检查';
+  }
+};
+</script>
+</body>
+</html>
