@@ -1,0 +1,220 @@
+/*! Copyright (c) 2026 xueheyezi and WhaleCall contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+import { createHash, randomUUID } from 'node:crypto';
+import { IdentityError, inspect, record, submit, type Action, type Options } from './bridge.ts';
+
+export type Binding = {
+  selfId: string; peerId: string; sessionId: string; personaId: string;
+  port: number; allowDial: boolean; autoAnswer: boolean;
+};
+
+export function parseBinding(value: unknown): Binding | null {
+  const data = record(value);
+  if (data.enabled !== true) return null;
+  const { selfId, peerId, sessionId, personaId, port = 6110 } = data;
+  if (typeof selfId !== 'string' || typeof peerId !== 'string' || selfId === peerId ||
+      ![selfId, peerId].every(id => /^[1-9]\d{4,15}$/.test(id)) ||
+      typeof sessionId !== 'string' || typeof personaId !== 'string' ||
+      ![sessionId, personaId].every(id => id.trim() && id === id.trim() && id.length <= 128) ||
+      typeof port !== 'number' || !Number.isInteger(port) || port < 1024 || port > 65535) {
+    throw Error('通话绑定无效');
+  }
+  return { selfId, peerId, sessionId, personaId, port, allowDial: data.allowDial === true, autoAnswer: data.autoAnswer === true };
+}
+
+type Observation = Awaited<ReturnType<typeof inspect>>;
+type Pending = { action: Action; key: string };
+type Host = {
+  validateBinding: () => Promise<boolean>;
+  persist: (pending: Pending | null) => Promise<void>;
+};
+export type View = {
+  phase: string; revision: string; actions: Action[]; message: string;
+  peer?: string; autoAnswer?: boolean;
+};
+type Current = { id: string; phase: string; actions: Action[]; authorized: boolean };
+const incoming = ['ringing','accepting','accepted'];
+const outgoing = ['dialing','calling'];
+const shared = ['connected','ending','rejecting','error'];
+
+function current({ state, supported }: Observation, binding: Binding): Current {
+  const blocked = { id: '', phase: 'unmanaged', actions: [], authorized: false };
+  const idle = (id: string, phase: string): Current => ({
+    id, phase, authorized: false, actions: binding.allowDial && supported.includes('dial') ? ['dial'] : [],
+  });
+  if (state.call === null) return idle('', 'idle');
+  const c = record(state.call);
+  if (typeof c.id !== 'string' || !c.id || c.id.length > 128 || typeof c.phase !== 'string') throw Error('通话状态不完整');
+  const { id, phase } = c;
+  const uncertain = c.nativeTeardownUnknown === true || c.nativeAckTimedOut === true;
+  if (phase === 'ended' && !uncertain) return idle(id, phase);
+  const inbound = c.direction === 'incoming';
+  if (c.kind !== 'private' || c.media !== 'audio' || (!inbound && c.direction !== 'outgoing') ||
+      c.peerUin !== binding.peerId || (inbound && c.callerUin !== binding.peerId) ||
+      c.peerIdentitySource !== (inbound ? 'native-invite' : 'verified-dial') ||
+      !(shared.includes(phase) || (inbound ? incoming : outgoing).includes(phase))) {
+    return { ...blocked, id };
+  }
+  const allowed: Action[] = [];
+  if (!uncertain && phase === 'ringing' && c.acceptReady === true) allowed.push('accept', 'reject');
+  if (['connected','accepted','calling'].includes(phase) || uncertain) allowed.push('hangup');
+  return { id, phase: uncertain ? 'uncertain' : phase, authorized: true, actions: allowed.filter(a => supported.includes(a)) };
+}
+
+export function restorePending(value: unknown): Pending | null {
+  const data = record(value);
+  if (!Object.keys(data).length) return null;
+  if (typeof data.key !== 'string' || !/^[a-f0-9]{64}$/.test(data.key) ||
+      !['dial','hangup','accept','reject'].includes(String(data.action)) || typeof data.action !== 'string') {
+    throw Error('上次操作待核对');
+  }
+  return { action: data.action as Action, key: data.key };
+}
+
+function digest(...parts: string[]) {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+// Single owner for the bridge. UI sees a rotating revision, never call IDs, token or full account IDs.
+export class CallControl {
+  private binding: Binding;
+  private options: Options;
+  private host: Host;
+  private boot?: string;
+  private hostBoot?: string;
+  private seq = -1;
+  private signature = '';
+  private revision: string = randomUUID();
+  private pending: Pending | null;
+  private submitted = false;
+  private locked = false;
+  private running?: Promise<void>;
+  private firstCall?: string;
+  private view: View = { phase: 'starting', revision: '', actions: [], message: '正在核对控制桥。' };
+
+  constructor(binding: Binding, token: string, signal: AbortSignal, host: Host, pending: Pending | null = null) {
+    this.binding = binding;
+    this.options = { token, port: binding.port, selfId: binding.selfId, signal };
+    this.host = host;
+    this.pending = pending;
+  }
+
+  status(): View {
+    if (this.options.signal?.aborted) return {phase:'stopped', revision:'', actions:[], message:'插件已停用。'};
+    return structuredClone(this.view);
+  }
+
+  private fail(phase: string, message: string) {
+    this.signature = '';
+    this.view = { phase, message, actions: [], revision: '' };
+  }
+
+  private async observe() {
+    const obs = await inspect(this.options, true);
+    const { eventSeq, host } = obs.state;
+    const hostId = host && record(host).bootId;
+    if (!Number.isSafeInteger(eventSeq) || Number(eventSeq) < 0) throw Error('缺少事件序号');
+    if ((this.boot && this.boot !== obs.boot) || (this.hostBoot && hostId && this.hostBoot !== hostId) ||
+        Number(eventSeq) < this.seq) throw new IdentityError('桥接实例改变');
+    this.boot = obs.boot;
+    if (typeof hostId === 'string' && hostId) this.hostBoot = hostId;
+    this.seq = Number(eventSeq);
+    const call = current(obs, this.binding);
+    // Never auto-answer a call already present when monitoring started or resumed.
+    this.firstCall ??= call.id;
+    const key = digest(obs.boot, call.id);
+    if (this.pending) {
+      const { action, key: last } = this.pending;
+      const completed = action === 'dial'
+        ? key !== last && call.authorized && record(obs.state.call).direction === 'outgoing'
+        : key === last && (call.phase === 'ended' ||
+          (action === 'accept' && ['accepted','connected'].includes(call.phase)));
+      if (completed) {
+        await this.save(null);
+      } else if (call.phase === 'ended' && action === 'dial' && key !== last &&
+          record(obs.state.call).peerUin === this.binding.peerId && record(obs.state.call).direction === 'outgoing') {
+        await this.save(null);
+      }
+    }
+    if (this.pending) {
+      call.actions = call.actions.filter(a => a === 'hangup' && this.pending?.action !== 'hangup');
+    }
+    const signature = JSON.stringify([key, call.phase, call.actions, this.pending]);
+    if (signature !== this.signature) this.revision = randomUUID();
+    this.signature = signature;
+    const message = this.pending ? this.submitted
+      ? '指令已提交，等待 QQ 确认。' : '上次操作结果待核对，已暂停重复操作。请查看 QQ 客户端。'
+      : call.phase === 'unmanaged' ? '未确认是绑定好友的私聊语音，保持旁路。'
+      : call.phase === 'uncertain' ? 'QQ 尚未确认连接或结束，请核对客户端。'
+      : !call.actions.length && ['idle','ended','ringing'].includes(call.phase)
+        ? '暂无可用操作，请核对授权开关、音频路由和控制桥能力。' : '';
+    this.view = { phase: call.phase, actions: call.actions, revision: this.revision, message,
+      peer: '••••' + this.binding.peerId.slice(-4), autoAnswer: this.binding.autoAnswer };
+    return { call, key };
+  }
+
+  private async save(pending: Pending | null) {
+    try { await this.host.persist(pending); }
+    catch { throw new IdentityError('无法保存控制状态'); }
+    this.pending = pending;
+    this.submitted = false;
+  }
+
+  private async execute(action: Action, revision: string, request?: AbortSignal) {
+    const signal = this.options.signal!;
+    if (request?.aborted || !revision || revision !== this.view.revision || !this.view.actions.includes(action)) return false;
+    if ((action === 'accept' || action === 'dial') && !await this.host.validateBinding()) {
+      throw new IdentityError('会话或人格已不可用');
+    }
+    const { call, key } = await this.observe();
+    if (request?.aborted || revision !== this.view.revision || !call.actions.includes(action)) return false;
+    signal.throwIfAborted();
+    const requestId = action === 'dial' ? randomUUID() : digest(key, action);
+    const target = action === 'dial' ? this.binding.peerId : call.id;
+    // Write the guard first. A crash or timeout must never trigger automatic redial.
+    await this.save({ action, key });
+    signal.throwIfAborted();
+    if (request?.aborted) {
+      await this.save(null);
+      return false;
+    }
+    this.fail('submitting', '正在提交，请勿重复操作。');
+    this.submitted = await submit(this.options, { action, requestId, target }) === 'submitted';
+    signal.throwIfAborted();
+    await this.observe();
+    return true;
+  }
+
+  private async run(work: () => Promise<void>) {
+    if (this.locked || this.options.signal?.aborted) return;
+    if (this.running) return this.running;
+    this.running = work().catch(error => {
+      if (error instanceof IdentityError) {
+        this.locked = true;
+        this.fail('locked', '账号、实例、绑定或本地状态异常。请核对并重新加载插件。');
+      } else {
+        this.firstCall = undefined;
+        this.fail('offline', '控制桥不可用，正在等待恢复。请核对本机服务和令牌。');
+      }
+    }).finally(() => { this.running = undefined; });
+    return this.running;
+  }
+
+  poll() {
+    return this.run(async () => {
+      const { call } = await this.observe();
+      if (this.binding.autoAnswer && call.id !== this.firstCall && call.actions.includes('accept')) {
+        await this.execute('accept', this.view.revision);
+      }
+    });
+  }
+
+  async act(action: Action, revision: string, request?: AbortSignal) {
+    if (this.running) await this.running;
+    let attempted = false;
+    await this.run(async () => { attempted = await this.execute(action, revision, request); });
+    return { attempted, view: this.status() };
+  }
+}
