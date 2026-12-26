@@ -19,25 +19,32 @@ export const voiceState=(phase:Phase):VoiceState=>({
   phase, active:false, uploaded:0, dropped:0, bufferedMs:0, interruptions:0, firstPacketMs:null,
 });
 
-// A late scheduler tick must never blast a backlog of input or output into a socket.
+// Windows timers may wake on a ~16 ms tick. Keep an absolute audio clock:
+// scheduling every frame relative to the last wake would drift to ~32 ms/frame.
 class Pacer {
   private due=0;
+  private earliest=0;
   private timer?:NodeJS.Timeout;
 
-  pump(send:()=>boolean) {
-    if (this.timer) return;
+  pump(send:()=>boolean, arrivalSlack=1) {
     const now=performance.now();
-    if (now>=this.due-1) {
-      this.due=Math.max(this.due+frameMs,now+frameMs-1);
+    if (now>=this.due-arrivalSlack && now>=this.earliest) {
+      // A packet arrival may precede the timer. Send at most one frame per wake,
+      // cap catch-up to half a frame, and re-anchor after a long stall.
+      clearTimeout(this.timer);
+      this.timer=undefined;
+      this.earliest=now+frameMs/2;
+      this.due=now-this.due>3*frameMs ? now+frameMs : Math.max(now,this.due+frameMs);
       if (!send()) return;
     }
+    if (this.timer) return;
     this.timer=setTimeout(()=>{
       this.timer=undefined;
       this.pump(send);
-    },Math.max(1,Math.round(this.due-performance.now())));
+    },Math.max(1,Math.floor(Math.max(this.due,this.earliest)-performance.now())));
   }
 
-  reset() { clearTimeout(this.timer); this.timer=undefined; this.due=0; }
+  reset() { clearTimeout(this.timer); this.timer=undefined; this.due=this.earliest=0; }
 }
 
 function id(value:unknown) {
@@ -46,7 +53,12 @@ function id(value:unknown) {
   return value;
 }
 
-type Turn = { question:string; response:string; speaker:Speaker; received:boolean };
+type Reply = { question:string; response:string };
+type Turn = Reply & { speaker:Speaker; received:boolean };
+function conflicts(a:Reply,b:Reply) {
+  return !!((a.question && b.question && a.question!==b.question) ||
+    (a.response && b.response && a.response!==b.response));
+}
 const maxFrames=200;
 
 // One instance owns exactly one cloud session. No retry, history or audio crosses this boundary.
@@ -63,6 +75,7 @@ export class Realtime {
   private sendClock=new Pacer();
   private playClock=new Pacer();
   private turn?:Turn;
+  private canceling?:Reply;
   private retired=new Set<string>();
   private endOfSpeech?:number;
 
@@ -125,7 +138,7 @@ export class Realtime {
       const audio=this.mic.convert(frame.data).toString('base64');
       if (this.send({type:'input_audio_buffer.append',audio})) this.state.uploaded++;
       return !!this.input.length;
-    });
+    },5); // Accept a live capture slightly early instead of waiting one Windows tick.
   }
 
   private play(frames:Buffer[]) {
@@ -139,13 +152,16 @@ export class Realtime {
     });
   }
 
-  private retire() {
-    if (!this.turn) return;
-    const {response,question}=this.turn;
+  private remember({response,question}:Reply, event='') {
     if (response) this.retired.add('r:'+response);
     if (question) this.retired.add('q:'+question);
+    if (event) this.retired.add('e:'+event);
     // Never forget an interrupted ID during a session.
     if (this.retired.size>8192) this.stop('backlog');
+  }
+
+  private retire() {
+    if (this.turn) this.remember(this.turn);
     this.turn=undefined;
   }
 
@@ -160,6 +176,7 @@ export class Realtime {
     if (this.state.phase==='interrupting') {
       if (remote) {
         clearTimeout(this.deadline);
+        this.canceling=undefined;
         this.state.phase='listening';
       }
       return false;
@@ -167,6 +184,7 @@ export class Realtime {
     const generating=!!this.turn;
     if (!generating && !this.output.length && !this.out.pending()) return false;
     this.state.interruptions++;
+    if (this.turn && !remote) this.canceling={question:this.turn.question,response:this.turn.response};
     this.retire();
     if (!this.state.active) return true;
     this.flush();
@@ -198,19 +216,32 @@ export class Realtime {
       return;
     }
     if (msg.type==='response.canceled') {
-      const response=id(msg.response_id);
-      if (this.state.phase!=='interrupting' && response && this.retired.has('r:'+response)) return;
+      const event=id(msg.event_id);
+      const reply={question:id(msg.question_id),response:id(msg.response_id)};
+      const expected=this.canceling ?? this.turn;
+      if (this.retired.has('e:'+event) || (expected && conflicts(expected,reply))) return;
+      if (!this.canceling && (this.retired.has('r:'+reply.response) || this.retired.has('q:'+reply.question))) return;
+      this.remember(reply,event);
       this.interrupt(true);
       return;
     }
     // response.done carries usage and can arrive after the next utterance.
     if (!['response.output_audio.started','response.output_audio.delta','response.output_audio.done'].includes(msg.type)) return;
-    if (this.state.phase==='interrupting') return;
     const question=id(msg.question_id), response=id(msg.response_id);
-    if (this.retired.has('r:'+response) || this.retired.has('q:'+question)) return;
+    const reply={question,response};
+    // The start may only carry a question ID. Learn the corresponding response
+    // from a late chunk even while muted, so an ID-only replay cannot leak.
+    if (this.retired.has('r:'+response) || this.retired.has('q:'+question)) {
+      this.remember(reply);
+      if (this.canceling && !conflicts(this.canceling,reply)) {
+        this.canceling.question||=question;
+        this.canceling.response||=response;
+      }
+      return;
+    }
+    if (this.state.phase==='interrupting') return;
     if (msg.type==='response.output_audio.started') {
-      if (this.turn && ((question && this.turn.question && question!==this.turn.question) ||
-                        (response && this.turn.response && response!==this.turn.response))) {
+      if (this.turn && conflicts(this.turn,reply)) {
         this.retire();
         if (!this.state.active) return;
         this.flush();
@@ -221,8 +252,7 @@ export class Realtime {
     }
     // Require a fresh synthesis start and bind its first non-empty IDs.
     const turn=this.turn;
-    if (!turn || (turn.question && question && question!==turn.question) ||
-        (turn.response && response && response!==turn.response)) return;
+    if (!turn || conflicts(turn,reply)) return;
     turn.response||=response;
     turn.question||=question;
     if (msg.type==='response.output_audio.delta') {
@@ -252,6 +282,7 @@ export class Realtime {
     this.input.length=0;
     this.mic=new Microphone();
     this.turn=undefined;
+    this.canceling=undefined;
     this.retired.clear();
     this.flush();
     if (this.ws) disconnect(this.ws);

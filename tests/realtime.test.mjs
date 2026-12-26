@@ -169,3 +169,48 @@ for (const [label,issue,attack] of [
   assert.ok(!JSON.stringify(f.status()).includes('private-text'));
   assert.equal(f.sessions.length,1);
 });
+
+test('回复编号稍后才可用时，旧片段、重复确认和过期确认都不能影响新一轮',async t=>{
+  const f=await connected(t);
+  f.output('started',1,{response_id:''});
+  f.send(asr+'started');
+  await until(()=>f.events('response.cancel').length===1);
+  f.output('delta',1,{delta:sample()});
+  f.send('response.canceled',{event_id:'ack-1'});
+  f.output('started',2,{response_id:''});
+  f.send(tts+'delta',{response_id:'r1',delta:sample()});
+  f.output('delta',2,{delta:sample(-6000)});
+  f.send('response.canceled',{event_id:'ack-1'});
+  await until(()=>f.outputFrames.length>0);
+  await delay(40);
+  assert.equal(f.outputFrames.length,1);
+  assert.ok(f.outputFrames[0].readInt16LE(160)<-5500);
+  assert.equal(f.status().phase,'responding');
+  f.send(asr+'started');
+  await until(()=>f.events('response.cancel').length===2);
+  f.send('response.canceled',{response_id:'r1',event_id:'late-1'});
+  await delay(40);
+  assert.equal(f.status().phase,'interrupting');
+  f.send('response.canceled',{response_id:'r2',event_id:'ack-2'});
+  await until(()=>f.status().phase==='listening');
+  assert.equal(f.clears(),2);
+});
+
+test('连续播放 2 秒长句并同时收音，按音频时间轴播放且没有丢帧或积压',async t=>{
+  const f=await connected(t);
+  const begin=performance.now();
+  f.output('started',1);
+  f.output('delta',1,{delta:sample(3500,960*100)});
+  f.output('done',1);
+  for (let i=0;i<100;i++) {
+    const wait=begin+i*20-performance.now();
+    if (wait>0) await delay(wait);
+    f.voice.capture(probeFrame(i%20));
+  }
+  await until(()=>f.outputFrames.length===100 && f.status().uploaded+f.status().dropped===100);
+  const elapsed=performance.now()-begin;
+  assert.ok(elapsed>1850 && elapsed<2450,'实际用时 '+elapsed+' ms');
+  assert.equal(f.status().dropped,0);
+  assert.equal(f.status().bufferedMs,0);
+  assert.equal(f.status().phase,'listening');
+});
