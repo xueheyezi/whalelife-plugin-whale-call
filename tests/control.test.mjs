@@ -164,3 +164,61 @@ test('停用和写入失败均阻止发出指令',async t => {
     assert.equal(control.status().phase,cancelled?'stopped':'locked');
   }
 });
+
+test('音频未就绪时不接听不外拨，未知版本禁止控制',async t => {
+  const {state,control,incoming,commands,act}=await setup(t,{autoAnswer:true});
+  state.host.routeReady=false;
+  await control.poll();
+  assert.deepEqual(control.status().actions,[]);
+  state.call={...incoming};
+  await control.poll();
+  assert.deepEqual(control.status().actions,['reject']);
+  await act('accept');
+  state.host.routeReady=true;
+  state.host.nativeProfile.id='unverified';
+  await control.poll();
+  assert.deepEqual(control.status().actions,[]);
+  assert.deepEqual(commands,[]);
+});
+
+test('桥已接收拨号但网络中断，不盲目重试，确认拨出后可以挂断',async t => {
+  const {control,commands,act,controller,state,outgoing,disconnect}=await setup(t);
+  const original=controller.control;
+  controller.control=(op,body)=>{
+    const result=original(op,body);
+    disconnect();
+    return result;
+  };
+  await control.poll();
+  await act('dial');
+  assert.match(control.status().message,/待核对/);
+  await act('dial');
+  await control.poll();
+  assert.equal(commands.length,1);
+  state.call={...outgoing,phase:'calling'};
+  await control.poll();
+  assert.deepEqual(control.status().actions,['hangup']);
+});
+
+test('通话失败后只有 QQ 确认清理完毕才允许重新拨号',async t => {
+  const {control,state,outgoing,act}=await setup(t);
+  await control.poll();
+  await act('dial');
+  state.call={...outgoing,phase:'error',nativeTeardownUnknown:true};
+  await control.poll();
+  assert.deepEqual(control.status().actions,['hangup']);
+  state.call.nativeTeardownUnknown=false;
+  await control.poll();
+  assert.deepEqual(control.status().actions,['dial']);
+});
+
+test('网页取消在途请求后不会继续提交',async t => {
+  const {control,commands,host,journal}=await setup(t);
+  const page=new AbortController();
+  const save=host.persist;
+  host.persist=async value=>{await save(value);page.abort();};
+  await control.poll();
+  await control.act('dial',control.status().revision,page.signal);
+  assert.deepEqual(commands,[]);
+  assert.equal(journal(),null);
+});

@@ -143,6 +143,26 @@ test('插件子进程在模拟桥接收来电，拒接、接听、挂断和主�
   });
 });
 
+test('设置页未打开时后台自动接听新来电且停用后停止监听', {timeout:15000}, async t => {
+  const bridge = await fakeBridge(t);
+  bridge.binding.autoAnswer = true;
+  let checks = 0;
+  const status = bridge.controller.status;
+  bridge.controller.status = () => { checks++; return status(); };
+  await withHost(t,bridge, async () => {
+    for (let i=0; !checks && i<50; i++) await delay(50);
+    assert.ok(checks > 0);
+    bridge.state.call = {...bridge.incoming};
+    for (let i=0; !bridge.commands.length && i<70; i++) await delay(50);
+    assert.deepEqual(bridge.commands.map(c=>c.operation),['accept']);
+    await delay(850);
+    assert.equal(bridge.commands.length,1);
+  });
+  const before = checks;
+  await delay(850);
+  assert.equal(checks,before);
+});
+
 if (process.env.WHALECALL_PLAYWRIGHT) test('Chrome 小屏通话面板二次确认和取消拨号', {timeout:30000}, async t => {
   const bridge = await fakeBridge(t);
   const {chromium} = await import(pathToFileURL(process.env.WHALECALL_PLAYWRIGHT).href);

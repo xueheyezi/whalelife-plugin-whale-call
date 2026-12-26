@@ -11,7 +11,9 @@ export async function fakeBridge(t) {
   const token = randomBytes(32).toString('hex');
   const binding = { enabled:true, selfId:'10000001', peerId:'10000002', personaId:'demo-persona',
     sessionId:'demo-session', autoAnswer:false, allowDial:true };
-  const state = { bootId:'boot-a', selfId:binding.selfId, eventSeq:1, host:{ bootId:'av-a' }, call:null };
+  const state = { bootId:'boot-a', selfId:binding.selfId, eventSeq:1, host:{
+    bootId:'av-a', ready:true, routeReady:true, nativeProfile:{id:'qq-win32-9.9.36-53644-x64'},
+  }, call:null };
   const capabilities = Object.fromEntries(['accept','reject','hangup','dial'].map(action =>
     ['private.' + action, {status:'supported'}]));
   const commands = [];
@@ -45,7 +47,7 @@ export async function fakeBridge(t) {
     server.closeAllConnections();
     await closed;
   });
-  return { binding:{...binding,port:server.address().port}, token, state, capabilities, commands, controller,
+  return { disconnect: () => server.closeAllConnections(), binding:{...binding,port:server.address().port}, token, state, capabilities, commands, controller,
     incoming: { id:'incoming-a', kind:'private', media:'audio', direction:'incoming', phase:'ringing',
       callerUin:binding.peerId, peerUin:binding.peerId, peerIdentitySource:'native-invite', acceptReady:true },
     outgoing: { id:'outgoing-a', kind:'private', media:'audio', direction:'outgoing', phase:'dialing',

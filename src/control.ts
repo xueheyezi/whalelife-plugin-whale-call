@@ -3,6 +3,7 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import { createHash, randomUUID } from 'node:crypto';
+import { profile } from './diagnostics.ts';
 import { IdentityError, inspect, record, submit, type Action, type Options } from './bridge.ts';
 
 export type Binding = {
@@ -49,7 +50,7 @@ function current({ state, supported }: Observation, binding: Binding): Current {
   if (typeof c.id !== 'string' || !c.id || c.id.length > 128 || typeof c.phase !== 'string') throw Error('通话状态不完整');
   const { id, phase } = c;
   const uncertain = c.nativeTeardownUnknown === true || c.nativeAckTimedOut === true;
-  if (phase === 'ended' && !uncertain) return idle(id, phase);
+  if ((phase === 'ended' || phase === 'error') && !uncertain) return idle(id, phase);
   const inbound = c.direction === 'incoming';
   if (c.kind !== 'private' || c.media !== 'audio' || (!inbound && c.direction !== 'outgoing') ||
       c.peerUin !== binding.peerId || (inbound && c.callerUin !== binding.peerId) ||
@@ -114,7 +115,14 @@ export class CallControl {
   private async observe() {
     const obs = await inspect(this.options, true);
     const { eventSeq, host } = obs.state;
-    const hostId = host && record(host).bootId;
+    const media = host ? record(host) : null;
+    const hostId = media?.bootId;
+    const ready = media?.ready === true && typeof hostId === 'string' && hostId.length > 0 &&
+      media.nativeProfile && record(media.nativeProfile).id === `qq-win32-${profile.version}-x64`;
+    const routeReady = ready && (media?.routeReady === true ||
+      (media?.audioRouting && record(media.audioRouting).ready === true));
+    if (!ready) obs.supported = [];
+    else if (!routeReady) obs.supported = obs.supported.filter(a => a !== 'accept' && a !== 'dial');
     if (!Number.isSafeInteger(eventSeq) || Number(eventSeq) < 0) throw Error('缺少事件序号');
     if ((this.boot && this.boot !== obs.boot) || (this.hostBoot && hostId && this.hostBoot !== hostId) ||
         Number(eventSeq) < this.seq) throw new IdentityError('桥接实例改变');
@@ -125,29 +133,32 @@ export class CallControl {
     // Never auto-answer a call already present when monitoring started or resumed.
     this.firstCall ??= call.id;
     const key = digest(obs.boot, call.id);
+    const terminal = call.phase === 'ended' || call.phase === 'error';
     if (this.pending) {
       const { action, key: last } = this.pending;
       const completed = action === 'dial'
         ? key !== last && call.authorized && record(obs.state.call).direction === 'outgoing'
-        : key === last && (call.phase === 'ended' ||
+        : key === last && (terminal ||
           (action === 'accept' && ['accepted','connected'].includes(call.phase)));
       if (completed) {
         await this.save(null);
-      } else if (call.phase === 'ended' && action === 'dial' && key !== last &&
+      } else if (terminal && action === 'dial' && key !== last &&
           record(obs.state.call).peerUin === this.binding.peerId && record(obs.state.call).direction === 'outgoing') {
         await this.save(null);
       }
     }
     if (this.pending) {
-      call.actions = call.actions.filter(a => a === 'hangup' && this.pending?.action !== 'hangup');
+      call.actions = call.actions.filter(a => a === 'hangup' && this.pending?.action !== 'hangup' && this.pending?.key === key);
     }
     const signature = JSON.stringify([key, call.phase, call.actions, this.pending]);
     if (signature !== this.signature) this.revision = randomUUID();
     this.signature = signature;
     const message = this.pending ? this.submitted
       ? '指令已提交，等待 QQ 确认。' : '上次操作结果待核对，已暂停重复操作。请查看 QQ 客户端。'
-      : call.phase === 'unmanaged' ? '未确认是绑定好友的私聊语音，保持旁路。'
+      : !ready ? '等待已核对版本的 Windows QQ 音视频服务就绪。'
+      : call.phase === 'unmanaged' ? '未确认是绑定好友的私聊语音，不会操作。'
       : call.phase === 'uncertain' ? 'QQ 尚未确认连接或结束，请核对客户端。'
+      : !routeReady ? '音频路由未确认，暂停拨号和接听。'
       : !call.actions.length && ['idle','ended','ringing'].includes(call.phase)
         ? '暂无可用操作，请核对授权开关、音频路由和控制桥能力。' : '';
     this.view = { phase: call.phase, actions: call.actions, revision: this.revision, message,
@@ -174,10 +185,11 @@ export class CallControl {
     const requestId = action === 'dial' ? randomUUID() : digest(key, action);
     const target = action === 'dial' ? this.binding.peerId : call.id;
     // Write the guard first. A crash or timeout must never trigger automatic redial.
+    const previous = this.pending;
     await this.save({ action, key });
     signal.throwIfAborted();
     if (request?.aborted) {
-      await this.save(null);
+      await this.save(previous);
       return false;
     }
     this.fail('submitting', '正在提交，请勿重复操作。');
