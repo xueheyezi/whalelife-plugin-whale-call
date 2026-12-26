@@ -14,6 +14,7 @@
     "bench:realtime": "node scripts/realtime-benchmark.mjs",
     "bench:audio": "node scripts/audio-benchmark.ts",
     "doctor": "node scripts/doctor.ts",
+    "field": "node scripts/doctor.ts --wasapi",
     "check:bridge": "node scripts/check-bridge.ts",
     "test:host": "node --test tests/host.integration.mjs",
     "build": "node scripts/build.mjs"

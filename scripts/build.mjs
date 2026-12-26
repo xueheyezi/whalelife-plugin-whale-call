@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const files = ['index.ts', 'plugin.yaml', 'page.html', 'src/diagnostics.ts',
-  'src/control.ts', 'src/bridge.ts', 'src/media.ts', 'src/pcm.ts',
+  'src/control.ts', 'src/bridge.ts', 'src/media.ts', 'src/pcm.ts', 'src/routes.ts',
   'src/resample.ts', 'src/realtime.ts', 'src/seed.ts',
   'src/persona.ts', 'src/played.ts', 'src/delivery.ts',
   ...['package.json','LICENSE','index.js','wrapper.mjs','browser.js',

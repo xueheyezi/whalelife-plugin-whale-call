@@ -13,12 +13,17 @@ export async function fakeBridge(t) {
     sessionId:'demo-session', autoAnswer:false, allowDial:true };
   const state = { bootId:'boot-a', selfId:binding.selfId, eventSeq:1, host:{
     bootId:'av-a', ready:true, routeReady:true, nativeProfile:{id:'qq-win32-9.9.36-53644-x64'},
+    audioRouting:{ready:true,selection:{
+      input:{id:12,name:'CABLE-A Output (VB-Audio Cable A)'},
+      output:{id:34,name:'CABLE Input (VB-Audio Virtual Cable)'},
+    }},
   }, call:null };
   const capabilities = Object.fromEntries(['accept','reject','hangup','dial'].map(action =>
     ['private.' + action, {status:'supported'}]));
   const commands = [];
   const controller = {
     status: () => state,
+    getEvents: () => ({bootId:state.bootId,nextSeq:state.eventSeq,events:[]}),
     probe: () => ({ bootId:state.bootId, selfId:state.selfId, capabilities }),
     control(operation, body) {
       commands.push({operation, ...body});
@@ -32,6 +37,7 @@ export async function fakeBridge(t) {
       const respond = (data, code = 200) => res.writeHead(code,{'Content-Type':'application/json'})
         .end(JSON.stringify({ ok:true, protocolVersion:1, data }));
       if (req.method === 'GET' && req.url === '/v1/status') return respond(controller.status());
+      if (req.method === 'GET' && req.url.startsWith('/v1/events?')) return respond(controller.getEvents());
       if (req.method === 'GET' && req.url === '/v1/capabilities') return respond(controller.probe());
       const match = /^\/v1\/calls\/(dial|accept|hangup|reject)$/.exec(req.url);
       if (!match || req.method !== 'POST') return res.writeHead(404).end();

@@ -7,6 +7,7 @@ import type { Media, AudioState } from './media.ts';
 import type { Delivery } from './delivery.ts';
 import type { PersonaPlan, PersonaState, Prepared } from './persona.ts';
 import { profile } from './diagnostics.ts';
+import { nativeRoutes } from './routes.ts';
 import { IdentityError, inspect, record, submit, type Action, type Options } from './bridge.ts';
 
 export type Binding = {
@@ -103,6 +104,8 @@ export class CallControl {
   private running?: Promise<void>;
   private mediaKey?: string;
   private firstCall?: string;
+  private incoming?: {boot:string;call:string;direction:'incoming'};
+  private missedCheck?: string;
   private view: View = { phase: 'starting', revision: '', actions: [], message: '正在核对控制桥。' };
 
   constructor(binding: Binding, token: string, signal: AbortSignal, host: Host, pending: Pending | null = null) {
@@ -134,8 +137,9 @@ export class CallControl {
     const hostId = media?.bootId;
     const ready = media?.ready === true && typeof hostId === 'string' && hostId.length > 0 &&
       media.nativeProfile && record(media.nativeProfile).id === `qq-win32-${profile.version}-x64`;
-    const routeReady = ready && (media?.routeReady === true ||
-      (media?.audioRouting && record(media.audioRouting).ready === true));
+    const lines=nativeRoutes(media?.audioRouting);
+    const routeReady=ready && media?.routeReady===true && lines &&
+      (!this.host.media || this.host.media.matches(lines));
     if (!ready) obs.supported = [];
     else if (!routeReady) obs.supported = obs.supported.filter(a => a !== 'accept' && a !== 'dial');
     if (!Number.isSafeInteger(eventSeq) || Number(eventSeq) < 0) throw Error('缺少事件序号');
@@ -148,6 +152,8 @@ export class CallControl {
     // Never auto-answer a call already present when monitoring started or resumed.
     this.firstCall ??= call.id;
     const key = digest(obs.boot, call.id);
+    this.incoming=call.authorized && call.phase==='ringing'
+      ? {boot:obs.boot,call:call.id,direction:'incoming'} : undefined;
     const terminal = call.phase === 'ended' || call.phase === 'error';
     if (this.pending) {
       const { action, key: last } = this.pending;
@@ -183,12 +189,14 @@ export class CallControl {
     const signature = JSON.stringify([key, call.phase, call.actions, this.pending, this.mediaKey]);
     if (signature !== this.signature) this.revision = randomUUID();
     this.signature = signature;
+    if (this.revision!==this.missedCheck) this.missedCheck=undefined;
     const message = this.pending ? this.submitted
       ? '指令已提交，等待 QQ 确认。' : '上次操作结果待核对，已暂停重复操作。请查看 QQ 客户端。'
       : !ready ? '等待已核对版本的 Windows QQ 音视频服务就绪。'
       : call.phase === 'unmanaged' ? '未确认是绑定好友的私聊语音，不会操作。'
       : call.phase === 'uncertain' ? 'QQ 尚未确认连接或结束，请核对客户端。'
-      : !routeReady ? '音频路由未确认，暂停拨号和接听。'
+      : !routeReady ? '请核对 QQ 音视频服务的两条虚拟线路及收发方向。已暂停拨号和接听。'
+      : this.missedCheck ? '媒体桥未确认账号、通话或音频能力。请核对后手动重试。'
       : !call.actions.length && ['idle','ended','ringing'].includes(call.phase)
         ? '暂无可用操作，请核对授权开关、音频路由和控制桥能力。' : '';
     this.view = { phase: call.phase, actions: call.actions, revision: this.revision, message,
@@ -208,6 +216,19 @@ export class CallControl {
     if (request?.aborted || !revision || revision !== this.view.revision || !this.view.actions.includes(action)) return false;
     if ((action === 'accept' || action === 'dial') && !await this.host.validateBinding()) {
       throw new IdentityError('会话或人格已不可用');
+    }
+    if (this.host.media && (action==='accept' || action==='dial')) {
+      const incoming=action==='accept' ? this.incoming : undefined;
+      const active=request ? AbortSignal.any([request,signal]) : signal;
+      if ((action==='accept' && !incoming) || !await this.host.media.available(active,incoming)) {
+        if (!active.aborted) {
+          this.missedCheck=revision;
+          this.view.message='媒体桥未确认账号、通话或音频能力。请核对后手动重试。';
+          if (incoming) this.firstCall=incoming.call;
+        }
+        return false;
+      }
+      this.missedCheck=undefined;
     }
     const { call, key } = await this.observe();
     if (request?.aborted || revision !== this.view.revision || !call.actions.includes(action)) return false;

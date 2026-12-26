@@ -95,6 +95,20 @@ test('预检遇到错号、错通话、群通话、静音或未接通时不建�
   }
 });
 
+test('等媒体同步时挂断或桥更换连接序号，绝不补开旧流',async t=>{
+  for (const hangup of [true,false]) {
+    const f=await connect(t,{builtin:true,call:{state:'connecting'}});
+    await delay(100);
+    assert.equal(f.status().phase,'checking');
+    if (hangup) f.media.sync(null);
+    else f.call.id='boot-a:1:incoming-a';
+    f.call.state='connected';
+    await delay(175);
+    assert.equal(f.status().phase,hangup?'waiting':'blocked');
+    assert.equal(f.opened(),0);
+  }
+});
+
 test('线路配置与预期不一致时丢弃音频并关闭连接',async t=>{
   const f=await connect(t,{routes:{inputDevice:pa('物理麦克风')}});
   await until(()=>f.status().phase==='blocked');

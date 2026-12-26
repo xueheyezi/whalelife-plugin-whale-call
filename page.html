@@ -131,10 +131,13 @@ button:disabled{cursor:default}
 </div>
 </section>
 <h2>检查通话环境</h2>
-<p>请在运行 WhaleLife 的 Windows 电脑上打开 QQ。检查只读取组件校验值和虚拟音频设备信息。</p>
+<p>检查当前 QQ 组件、虚拟线路和三个默认端口。只读本机状态，不连接端口。使用自定义端口时请另行核对。</p>
 <section>
 <article><div><strong>QQ 音视频组件</strong><p>核对客户端版本和 AVSDK 文件</p></div><small>待检查</small></article>
 <article><div><strong>虚拟音频线路</strong><p>检查收音和发声的独立线路</p></div><small>待检查</small></article>
+<article><div><strong>QQ 控制桥</strong><p>默认端口 6110</p></div><small>待检查</small></article>
+<article><div><strong>QQ 音视频服务</strong><p>默认端口 6111</p></div><small>待检查</small></article>
+<article><div><strong>媒体桥</strong><p>默认端口 6120</p></div><small>待检查</small></article>
 </section>
 <button id="diagnose" type="button">开始检查</button>
 <p role="status" id="notice"></p>
@@ -163,7 +166,8 @@ button.onclick = async () => {
       state.textContent = check.ok ? '通过' : '待核对';
       state.style.color = check.ok ? 'var(--accent)' : 'var(--wait)';
     });
-    notice.textContent = '本机检查完成。';
+    const count=report.checks.filter(item=>!item.ok).length;
+    notice.textContent=(count?'还有 '+count+' 项待核对。':'基础检查通过。')+' 端口监听情况不能证明账号、设备或通话已就绪。';
   } catch {
     rows.forEach(row => row.querySelector('small').textContent = '未完成');
     notice.textContent = '检查未完成，请核对 Windows x64 环境和设备查询权限后重试。';

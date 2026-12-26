@@ -5,8 +5,10 @@
 import { randomUUID } from 'node:crypto';
 import { get } from 'node:http';
 import { once } from 'node:events';
+import { setTimeout as wait } from 'node:timers/promises';
 import WebSocket from 'ws';
 import { record } from './bridge.ts';
+import { endpoint, lineNames, type Lines } from './routes.ts';
 import { Realtime, voiceState, type VoiceState } from './realtime.ts';
 import type { SeedOptions } from './seed.ts';
 import type { Prepared } from './persona.ts';
@@ -25,12 +27,11 @@ export type AudioState = {
 };
 const initial = (): AudioState => ({ phase:'waiting', received:0, sent:0, played:0, gaps:0,
   inputDb:-90, outputDb:-90, pendingMs:0, testing:false });
-const routes = /^(CABLE(?:-[A-D])?|HI-FI CABLE)$/;
 export function mediaOptions(raw: unknown, token: string, controlPort: number): MediaOptions {
   const { port = 6120, receiveLine, sendLine } = record(raw);
   if (typeof port !== 'number' || !Number.isInteger(port) || port < 1024 || port > 65535 || port===controlPort ||
       typeof receiveLine !== 'string' || typeof sendLine !== 'string' || receiveLine === sendLine ||
-      !routes.test(receiveLine) || !routes.test(sendLine) || !/^[\x21-\x7e]{32,512}$/.test(token)) {
+      !lineNames.test(receiveLine) || !lineNames.test(sendLine) || !/^[\x21-\x7e]{32,512}$/.test(token)) {
     throw Error('媒体桥端口、令牌或收发线路无效');
   }
   return { port, receiveLine, sendLine, token };
@@ -43,8 +44,7 @@ export function checkRoutes(data: unknown, options: MediaOptions) {
     if (typeof id !== 'string' || !/^pa:[\w-]{1,1024}$/.test(id)) return null;
     const pair = JSON.parse(Buffer.from(id.slice(3),'base64url').toString('utf8'));
     if (!Array.isArray(pair) || pair.length !== 2 || pair[0] !== 'Windows WASAPI' || typeof pair[1] !== 'string') return null;
-    const m = /^(CABLE(?:[- ][A-D])?|HI-FI CABLE) (INPUT|OUTPUT) \(VB-AUDIO[^)]*\)$/i.exec(pair[1]);
-    return m && m[2].toUpperCase() === side ? m[1].toUpperCase().replace(/^CABLE /,'CABLE-') : null;
+    return endpoint(pair[1],side);
   }
   return line(inputDevice,'OUTPUT') === options.receiveLine && line(outputDevice,'INPUT') === options.sendLine;
 }
@@ -169,28 +169,74 @@ export class Media {
     if (this.session===s) Object.assign(this.stats,{phase,testing:false,pendingMs:0,inputDb:-90,outputDb:-90});
   }
 
-  private verify(s: Session, msg: Packet) {
+  matches(lines:Lines) {
+    return this.options.receiveLine===lines.receiveLine && this.options.sendLine===lines.sendLine;
+  }
+
+  // Read-only. Do not claim the stream or start a device while the phone is ringing.
+  async available(signal:AbortSignal, incoming?:Target) {
+    try {
+      if (incoming) {
+        await this.waitForCall(signal,incoming,'ringing');
+        return true;
+      }
+      return this.checkStatus(await preflight(this.options,signal))
+        .every(c=>c.state==='ended' || c.state==='failed');
+    } catch { return false; }
+  }
+
+  private checkStatus(msg:Packet) {
     const account=record(msg.account), caps=record(msg.capabilities);
     if (msg.version!==1 || account.platform!=='onebot' || account.selfId!==this.selfId ||
         !validFormat(msg.audioFormat) || !Array.isArray(msg.calls) ||
         record(caps.receiveAudio).supported!==true || record(caps.sendAudio).supported!==true) throw Error();
-    const live=msg.calls.map(record).filter(c=>c.state==='connected');
+    return msg.calls.map(record);
+  }
+
+  private sameCall(call:Packet, target:Target) {
+    if (typeof call.id!=='string' || call.kind!=='direct' || call.targetId!==this.peerId ||
+        call.direction!==target.direction || call.mediaTransition) return false;
+    const prefix=target.boot+':', suffix=':'+target.call;
+    return call.id.startsWith(prefix) && call.id.endsWith(suffix) &&
+      /^\d+$/.test(call.id.slice(prefix.length,-suffix.length));
+  }
+
+  // KoishiRTC reconciles native call state on a separate 400 ms poll.
+  // Wait only for missing/earlier phases, never across an identity or epoch change.
+  private async waitForCall(signal:AbortSignal,target:Target,expected:'ringing'|'connected') {
+    const active=AbortSignal.any([signal,AbortSignal.timeout(1500)]);
+    let seen:string|undefined;
+    for (let n=0;n<=10;n++) {
+      const calls=this.checkStatus(await preflight(this.options,active));
+      const live=calls.filter(c=>c.state!=='ended' && c.state!=='failed');
+      if (live.length>1 || calls.some(c=>this.sameCall(c,target) && (c.state==='ended' || c.state==='failed'))) break;
+      const c=live[0];
+      if (c) {
+        if (!this.sameCall(c,target) || typeof c.id!=='string' || (seen && c.id!==seen) || c.muted!==false) break;
+        if (c.state===expected) return c.id;
+        if (expected==='ringing' || !(c.state==='connecting' ||
+            c.state===(target.direction==='incoming'?'ringing':'dialing'))) break;
+        seen=c.id;
+      } else if (seen) break;
+      if (n<10) await wait(90,undefined,{signal:active});
+    }
+    throw Error('媒体桥通话未匹配');
+  }
+
+  private verify(s: Session, msg: Packet) {
+    const live=this.checkStatus(msg).filter(c=>c.state!=='ended' && c.state!=='failed');
     if (live.length!==1) throw Error();
     const call=live[0];
-    if (typeof call.id!=='string' || call.kind!=='direct' || call.targetId!==this.peerId ||
-        call.direction!==s.target.direction || call.muted!==false || call.mediaTransition ||
+    if (call.state!=='connected' || !this.sameCall(call,s.target) || call.muted!==false || typeof call.id!=='string' ||
         (s.callId && s.callId!==call.id)) throw Error();
-    const prefix=s.target.boot+':';
-    const suffix=':'+s.target.call;
-    if (!call.id.startsWith(prefix) || !call.id.endsWith(suffix) ||
-        !/^\d+$/.test(call.id.slice(prefix.length,-suffix.length))) throw Error();
     s.callId=call.id;
   }
 
   private async open(s: Session) {
-    const status=await preflight(this.options,s.abort.signal);
+    try {
+      s.callId=await this.waitForCall(s.abort.signal,s.target,'connected');
+    } catch { this.stop(s,'blocked'); return; }
     if (s.abort.signal.aborted) return;
-    try { this.verify(s,status); } catch { this.stop(s,'blocked'); return; }
     const filter=await createEchoFilter();
     if (s.abort.signal.aborted) { filter.close(); return; }
     s.filter=filter;

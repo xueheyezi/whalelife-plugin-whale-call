@@ -56,11 +56,14 @@ export async function fakeMedia(t,options={}) {
   let port;
   if (process.env.WHALECALL_MEDIA_MODULE && !options.builtin) {
     const {createDaemon}=await import(pathToFileURL(process.env.WHALECALL_MEDIA_MODULE).href);
-    const daemon=await createDaemon({port:0,token,account,audio:{...routes,...format}},{audio,control});
+    const bridge=options.bridge;
+    const qq=bridge ? {url:'http://127.0.0.1:'+bridge.binding.port,token:bridge.token} : undefined;
+    const daemon=await createDaemon({port:0,token,account,qq,audio:{...routes,...format}},
+      {audio,control:bridge?undefined:control});
     port=(await daemon.start()).port;
     t.after(()=>daemon.stop());
   } else {
-    const status=type=>({type,version:1,account,audioFormat:format,calls:[call],
+    const status=type=>({type,version:1,account,audioFormat:format,calls:[...control.calls.values()],
       capabilities:{sendAudio:{supported:true},receiveAudio:{supported:true}}});
     const authorized=req=>req.headers.authorization==='Bearer '+token;
     const server=createServer((req,res)=>{

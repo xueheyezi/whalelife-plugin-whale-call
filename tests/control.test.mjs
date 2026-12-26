@@ -6,6 +6,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { CallControl, parseBinding, restorePending } from '../src/control.ts';
 import { fakeBridge } from './fake-bridge.mjs';
+import { fakeMedia, until } from './fake-media.mjs';
+import { Media } from '../src/media.ts';
 
 async function setup(t, patch = {}) {
   const f = await fakeBridge(t);
@@ -163,6 +165,102 @@ test('停用和写入失败均阻止发出指令',async t => {
     assert.deepEqual(commands,[]);
     assert.equal(control.status().phase,cancelled?'stopped':'locked');
   }
+});
+
+test('原生报告就绪仍校验设备明细，接听前线路改变只保留拒接，通话中仍能挂断',async t=>{
+  const {state,control,incoming,commands,act}=await setup(t);
+  const audio=state.host.audioRouting, selection=audio.selection;
+  state.call={...incoming};
+  for (const input of [null,{...selection.input,id:0},{...selection.input,name:'Microphone (Realtek)'},
+    {...selection.input,name:'CABLE Output (VB-Audio Virtual Cable)'},selection.output]) {
+    audio.selection=selection;
+    await control.poll();
+    assert.ok(control.status().actions.includes('accept'));
+    audio.selection={...selection,input};
+    assert.equal((await act('accept')).attempted,false);
+    assert.deepEqual(control.status().actions,['reject']);
+    assert.ok(!JSON.stringify(control.status()).includes('Realtek'));
+  }
+  delete state.host.audioRouting;
+  state.call.phase='connected';
+  await control.poll();
+  assert.deepEqual(control.status().actions,['hangup']);
+  assert.equal(commands.length,0);
+  assert.equal((await act('hangup')).attempted,true);
+});
+
+test('控制先接通、媒体稍后同步，仍能接收首帧，通话指令只发一次',async t=>{
+  const b=await setup(t);
+  b.state.call={...b.incoming};
+  const f=await fakeMedia(t,{bridge:b,call:{state:'ringing'}});
+  const media=b.host.media=new Media(f.config,b.binding.selfId,b.binding.peerId);
+  t.after(()=>media.close());
+  await b.control.poll();
+  assert.equal((await b.act('accept')).attempted,true);
+  assert.equal(f.opened(),0);
+  b.state.call.phase='connected';
+  await b.control.poll();
+  const delay=setTimeout(()=>{f.call.state='connected';},250);
+  const capture=setInterval(()=>f.capture(),20);
+  t.after(()=>{clearTimeout(delay);clearInterval(capture);});
+  await until(()=>['ready','blocked','offline'].includes(media.status().phase));
+  assert.equal(media.status().phase,'ready');
+  assert.equal(f.opened(),1);
+  assert.equal(b.commands.length,1);
+  b.state.host.audioRouting.selection.input.name='Microphone (Realtek)';
+  await b.control.poll();
+  assert.equal(media.status().phase,'waiting');
+  assert.deepEqual(b.control.status().actions,['hangup']);
+});
+
+test('呼叫前只读媒体桥，换号或已有通话时不拨号，不打开设备',async t=>{
+  const {control,host,binding,commands,act}=await setup(t);
+  const f=await fakeMedia(t,{builtin:true});
+  const media=host.media=new Media(f.config,binding.selfId,binding.peerId);
+  t.after(()=>media.close());
+  await control.poll();
+  assert.equal((await act('dial')).attempted,false);
+  f.control.calls.clear();
+  f.account.selfId='10000009';
+  assert.equal((await act('dial')).attempted,false);
+  assert.equal(commands.length,0);
+  f.account.selfId=binding.selfId;
+  assert.equal((await act('dial')).attempted,true);
+  assert.equal(f.opened(),0);
+  assert.equal(commands.length,1);
+});
+
+test('媒体桥必须确认同一次来电，错配后不自动补接，人工复核后可接听',async t=>{
+  const {state,control,incoming,commands,act,host,binding}=await setup(t,{autoAnswer:true});
+  const f=await fakeMedia(t,{call:{state:'ringing',targetId:'10000009'}});
+  const media=host.media=new Media(f.config,binding.selfId,binding.peerId);
+  t.after(()=>media.close());
+  await control.poll();
+  state.call={...incoming};
+  await control.poll();
+  assert.match(control.status().message,/媒体桥/);
+  f.call.targetId=binding.peerId;
+  await control.poll();
+  assert.equal(commands.length,0);
+  f.call.id='old-boot:0:incoming-a';
+  assert.equal((await act('accept')).attempted,false);
+  f.call.id='boot-a:0:incoming-a';
+  assert.equal((await act('accept')).attempted,true);
+  assert.equal(f.opened(),0);
+  assert.equal(commands.length,1);
+});
+
+test('原生路由与媒体桥配置不相符时禁止拨号和接听',async t=>{
+  const {control,state,incoming,host,binding}=await setup(t);
+  const f=await fakeMedia(t);
+  const media=host.media=new Media({...f.config,sendLine:'CABLE-B'},binding.selfId,binding.peerId);
+  t.after(()=>media.close());
+  await control.poll();
+  assert.deepEqual(control.status().actions,[]);
+  state.call={...incoming};
+  await control.poll();
+  assert.deepEqual(control.status().actions,['reject']);
+  assert.equal(f.opened(),0);
 });
 
 test('音频未就绪时不接听不外拨，未知版本禁止控制',async t => {

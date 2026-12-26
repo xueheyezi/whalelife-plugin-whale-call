@@ -5,6 +5,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { join } from 'node:path';
+import { endpoint } from './routes.ts';
 
 // Matching this profile establishes file compatibility only. See THIRD_PARTY_NOTICES.md.
 export const profile = {
@@ -13,29 +14,41 @@ export const profile = {
 } as const;
 
 export type Inventory = {
+  listeners?: {port:number; local:boolean}[] | null;
   versions: string[];
   hash: string | null;
   endpoints: { direction: 'render' | 'capture'; name: string }[] | null;
 };
 
-function countPairs(endpoints: NonNullable<Inventory['endpoints']>) {
+function findPairs(endpoints: NonNullable<Inventory['endpoints']>) {
   const lines = new Map<string, Set<string>>();
   for (const { name, direction } of endpoints) {
     // Explicit VB-CABLE names only. Extra channel endpoints are not separate lines.
-    const match = /^(cable(?:[- ][a-d])?|hi-fi cable) (input|output)\s*\(/i.exec(name.trim());
-    if (!match || (match[2].toLowerCase() === 'input' ? 'render' : 'capture') !== direction) continue;
-    const key = match[1].toLowerCase().replace(' ', '-');
+    const key = endpoint(name,direction==='render'?'INPUT':'OUTPUT');
+    if (!key) continue;
     if (!lines.has(key)) lines.set(key, new Set());
     lines.get(key)!.add(direction);
   }
-  return [...lines.values()].filter(sides => sides.size === 2).length;
+  return [...lines].filter(([,sides]) => sides.size === 2).map(([name])=>name).sort();
+}
+
+function serviceChecks(listeners:Inventory['listeners']) {
+  return (['QQ 控制桥','QQ 音视频服务','媒体桥'] as const).map((name,i)=>{
+    const port=[6110,6111,6120][i];
+    const matches=listeners?.filter(l=>l.port===port);
+    const ok=!!matches?.length && matches.every(l=>l.local);
+    const message=!matches?'无法查询监听状态。':!matches.length?'未监听。'
+      :ok?'仅本机监听，服务身份待核实。':'存在非 127.0.0.1 监听，请核对。';
+    return {name,ok,detail:'默认端口 '+port+' · '+message};
+  });
 }
 
 export function assess(inv: Inventory) {
   const matches = inv.versions.length === 1 && inv.versions[0] === profile.version;
   const component = !inv.versions.length ? 'unknown' : !matches ? 'version-mismatch'
     : !inv.hash ? 'missing' : inv.hash.toLowerCase() === profile.hash ? 'matched' : 'hash-mismatch';
-  const pairs = inv.endpoints === null ? null : countPairs(inv.endpoints);
+  const lines = inv.endpoints === null ? null : findPairs(inv.endpoints);
+  const pairs = lines?.length ?? null;
   return {
     component, pairs,
     checks: [
@@ -48,7 +61,8 @@ export function assess(inv: Inventory) {
       }[component] },
       { name: '虚拟音频线路', ok: pairs !== null && pairs >= 2,
         detail: pairs === null ? '无法枚举声音设备，请在系统中核对。'
-          : `识别出 ${pairs} 组完整线路。${pairs < 2 ? '参考方案需要两组独立线路。' : '收发隔离仍需实测。'}` },
+          : `识别出 ${pairs} 组完整线路${lines?.length?'（'+lines.join('、')+'）':''}。${pairs < 2 ? '需要两组独立线路。' : '收发隔离仍需实测。'}` },
+      ...serviceChecks(inv.listeners),
     ],
     callVerified: false,
   };
@@ -84,7 +98,12 @@ try {
       }
     })
 } catch { $audio = $null }
-@{ versions = $versions; hash = $hash; endpoints = $audio } | ConvertTo-Json -Compress -Depth 4
+try {
+  $listeners = @([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
+    Where-Object { $_.Port -in @(6110,6111,6120) } |
+    ForEach-Object { @{ port = $_.Port; local = ($_.Address.ToString() -eq '127.0.0.1') } })
+} catch { $listeners = $null }
+@{ versions = $versions; hash = $hash; endpoints = $audio; listeners = $listeners } | ConvertTo-Json -Compress -Depth 4
 `;
 
 export async function diagnose(signal: AbortSignal) {

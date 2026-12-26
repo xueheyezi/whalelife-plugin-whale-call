@@ -31,9 +31,20 @@ test('虚拟线按同名配对，去重并过滤残缺、反向及无关设备',
   assert.equal(assess(base).pairs, 0);
   const result = assess({ ...base, endpoints: [...endpoints, ...two] });
   assert.equal(result.pairs, 2);
-  assert.ok(result.checks.every(check => check.ok));
+  assert.ok(result.checks.slice(0,2).every(check => check.ok));
   assert.equal(result.callVerified, false);
   assert.doesNotMatch(JSON.stringify(result), /私人设备|VB-Audio/);
+});
+
+test('按默认端口分开报告，只接受独占本机的监听，不推断通话已验证',()=>{
+  const listeners=[6110,6111,6120].map(port=>({port,local:true}));
+  const good=assess({...base,listeners});
+  assert.deepEqual(good.checks.slice(2).map(c=>c.ok),[true,true,true]);
+  assert.equal(good.callVerified,false);
+  const bad=assess({...base,listeners:[listeners[0],{port:6110,local:false},listeners[2]]});
+  assert.deepEqual(bad.checks.slice(2).map(c=>c.ok),[false,false,true]);
+  assert.ok(assess({...base,listeners:null}).checks.slice(2).every(c=>!c.ok));
+  assert.equal(assess({...base,endpoints:line('CABLE').map(e=>({...e,name:e.name.replace('VB-Audio','Other')}))}).pairs,0);
 });
 
 test('宿主取消检查后不再调起系统程序', async () => {

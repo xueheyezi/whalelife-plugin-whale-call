@@ -136,7 +136,7 @@ test('临时宿主通过 loadPath 加载插件，检查设置页、请求边界�
     if (result.ok) {
       const json = await result.json();
       assert.equal(json.callVerified, false);
-      assert.equal(json.checks.length, 2);
+      assert.equal(json.checks.length, 5);
       assert.deepEqual(Object.keys(json).sort(), ['callVerified','checks','component','pairs']);
     }
   });
