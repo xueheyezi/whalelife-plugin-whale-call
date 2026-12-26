@@ -1,0 +1,7 @@
+id: whale-call
+name: 鲸语 · WhaleCall
+version: 0.0.1
+description: 检查本机 QQ 通话环境和虚拟音频线路。当前版本仅诊断，不接听或拨号。
+apiVersion: "1.0.0"
+depends: [web]
+sub: []
