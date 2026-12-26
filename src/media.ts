@@ -11,6 +11,7 @@ import { Realtime, voiceState, type VoiceState } from './realtime.ts';
 import type { SeedOptions } from './seed.ts';
 import type { Prepared } from './persona.ts';
 import type { Receipt } from './played.ts';
+import { defaults, type Delivery } from './delivery.ts';
 import { bytes, createEchoFilter, format, frameMs, probeFrame, rmsDb, type EchoFilter } from './pcm.ts';
 
 export type MediaOptions = { port: number; receiveLine: string; sendLine: string; token: string };
@@ -20,6 +21,7 @@ export type AudioState = {
   received: number; sent: number; played: number; gaps: number;
   inputDb: number; outputDb: number; pendingMs: number; testing: boolean;
   voice?: VoiceState;
+  delivery?:Delivery;
 };
 const initial = (): AudioState => ({ phase:'waiting', received:0, sent:0, played:0, gaps:0,
   inputDb:-90, outputDb:-90, pendingMs:0, testing:false });
@@ -100,6 +102,7 @@ export class Media {
 
   status(): AudioState {
     const copy={...this.stats};
+    if (this.voiceOptions && this.voiceOptions!=='invalid') copy.delivery={...(this.voiceOptions.delivery??defaults)};
     if (this.voiceOptions) copy.voice=this.voice?.status() ?? voiceState(this.voiceOptions==='invalid'?'invalid':'idle');
     return copy;
   }
@@ -112,9 +115,10 @@ export class Media {
     return true;
   }
 
-  startVoice(prepared?:Prepared) {
+  startVoice(prepared?:Prepared,delivery?:Delivery) {
     if (!this.canStartVoice() || !this.voiceOptions || this.voiceOptions==='invalid') return false;
-    this.voice=new Realtime(this.voiceOptions,{
+    const options={...this.voiceOptions,delivery:delivery??this.voiceOptions.delivery};
+    this.voice=new Realtime(options,{
       write:(pcm,ack)=>this.write(pcm,ack), clear:()=>this.clear(), pending:()=>this.stats.pendingMs,
     },prepared);
     this.voice.start();

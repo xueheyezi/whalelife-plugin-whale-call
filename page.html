@@ -49,6 +49,16 @@ h2{font-size:18px;margin:30px 0 4px}
 #persona p{margin:3px 0 0}
 #persona b{color:var(--accent)}
 #memoryError{color:var(--wait)}
+#delivery{background:var(--bg);border-radius:12px;padding:12px 14px;margin:12px 0}
+#delivery summary{cursor:pointer;color:var(--accent);font-weight:600}
+#delivery fieldset{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px 20px;border:0;padding:0;margin:14px 0 0;min-width:0}
+#delivery label{font-weight:600;min-width:0}
+#delivery select{display:block;width:100%;padding:8px 6px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);font:inherit;margin-top:5px}
+#delivery output{float:right;color:var(--accent);font-variant-numeric:tabular-nums}
+#delivery input{accent-color:var(--accent)}
+#delivery input[type=range]{display:block;width:100%;height:24px;margin:5px 0 0}
+#deliveryNote,#currentDelivery{font-size:13px}
+#delivery #resetDelivery{background:transparent;color:var(--accent);padding:4px 0}
 meter{display:block;width:100%;height:14px;accent-color:var(--accent)}
 #levels{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
 #stats{font-variant-numeric:tabular-nums}
@@ -92,6 +102,19 @@ button:disabled{cursor:default}
 <div id="voice">
 <div id="voiceTitle"><strong>AI 实时对话</strong><span id="voiceState" role="status">未启用</span></div>
 <p id="voiceNote">云端语音默认关闭。配置后仍需每通电话手动开启。</p>
+<details id="delivery" hidden>
+<summary id="deliveryTitle">本次声音与插话</summary>
+<fieldset id="deliveryFields">
+<label>音色<select id="toneChoice"><option value="configured">沿用配置</option><option value="vivi">Vivi · 灵动</option><option value="xiaohe">小何 · 甜美</option></select></label>
+<label>插话方式<select id="interruption"><option value="instant">立即打断</option><option value="balanced">区分附和</option></select></label>
+<label>语速 <output id="speedValue" for="speed"></output><input type="range" min="-25" max="25" value="0" id="speed"></label>
+<label>回复音量 <output id="loudnessValue" for="loudness"></output><input type="range" min="-25" max="25" value="0" id="loudness"></label>
+<label><input id="normalize" type="checkbox"> 平衡不同句子的响度</label>
+</fieldset>
+<p id="deliveryNote"></p>
+<button type="button" id="resetDelivery">恢复配置值</button>
+</details>
+<p id="currentDelivery" hidden></p>
 <div id="persona" hidden>
 <b>人格与通话记忆</b>
 <p id="personaNote"></p>
@@ -161,6 +184,50 @@ const byId = id => document.getElementById(id);
 const controls = [...document.querySelectorAll('[data-op]')];
 let view, confirming = false, voiceConfirming = false, sending = false, timer, sequence = 0;
 const consent=byId('voiceConsent').textContent;
+let deliveryRevision;
+function selectedDelivery() {
+  return {tone:byId('toneChoice').value,speed:Number(byId('speed').value),loudness:Number(byId('loudness').value),
+    normalize:byId('normalize').checked,interruption:byId('interruption').value};
+}
+function deliveryLabel(d) {
+  return ({configured:'配置音色',vivi:'Vivi',xiaohe:'小何'})[d.tone]+' · '+(100+d.speed)+'% 语速 · '+
+    (d.interruption==='balanced'?'区分附和':'立即打断');
+}
+function describeDelivery() {
+  const d=selectedDelivery();
+  byId('speedValue').textContent=(100+d.speed)+'%';
+  byId('loudnessValue').textContent=(100+d.loudness)+'%';
+  byId('deliveryTitle').textContent='本次声音 · '+deliveryLabel(d);
+  byId('deliveryNote').textContent=d.interruption==='balanced'
+    ? '先降低回复音量。听到“嗯嗯”等短附和时继续说，明确插话时停播。判断需要一点时间。'
+    : '识别到开口就停播。轻声附和也可能打断回复。';
+}
+function setDelivery(d) {
+  byId('toneChoice').value=d.tone;
+  byId('interruption').value=d.interruption;
+  byId('speed').value=d.speed;
+  byId('loudness').value=d.loudness;
+  byId('normalize').checked=d.normalize;
+  describeDelivery();
+}
+byId('deliveryFields').oninput=describeDelivery;
+byId('resetDelivery').onclick=()=>setDelivery(view.audio.delivery);
+function renderDelivery(a,available) {
+  const v=a?.voice;
+  byId('delivery').hidden=!available || !a?.delivery;
+  if (a?.delivery && view.revision!==deliveryRevision) {
+    deliveryRevision=view.revision;
+    setDelivery(a.delivery);
+    byId('delivery').open=false;
+  }
+  byId('deliveryFields').disabled=byId('resetDelivery').disabled=sending;
+  byId('currentDelivery').hidden=!v?.active || !v.delivery;
+  if (v?.active && v.delivery) {
+    const d=v.delivery;
+    byId('currentDelivery').textContent=deliveryLabel(d)+' · 音量 '+(100+d.loudness)+'%'+
+      (d.normalize?' · 响度均衡':'')+(d.interruption==='balanced'?' · 短附和 '+(v.acknowledgments||0)+' 次':'');
+  }
+}
 function renderPersona(p) {
   byId('persona').hidden=!p;
   byId('voiceConsent').textContent=consent;
@@ -189,10 +256,11 @@ function renderVoice(a) {
   const available=a?.phase==='ready' && v && !on && v.phase!=='invalid' && !a.testing && !a.pendingMs &&
     p?.phase!=='invalid' && p?.phase!=='preparing';
   if (!available) voiceConfirming=false;
+  renderDelivery(a,available);
   const labels={invalid:'配置待核对',idle:'等待开启',connecting:'正在连接',listening:playing?'正在回复':'正在聆听',
     responding:'正在回复',interrupting:'已停播，等待确认',stopped:'已结束',failed:'已中断'};
   byId('voice').dataset.active=String(on);
-  byId('voiceState').textContent=labels[v?.phase] || '未启用';
+  byId('voiceState').textContent=v?.evaluating?'正在听你说':labels[v?.phase] || '未启用';
   byId('voiceNote').textContent=!v ? '云端语音默认关闭。配置后仍需每通电话手动开启。'
     : v.phase==='invalid' ? '请核对实时语音配置和独立 API 密钥，再重新加载插件。'
     : v.phase==='failed' ? ({network:'模型连接中断。',service:'模型服务结束了会话，请核对授权和额度。',
@@ -248,7 +316,8 @@ async function update(action) {
   const options = {method:'POST', signal:AbortSignal.timeout(action ? 20000 : 4500)};
   if (action) {
     options.headers = {'Content-Type':'application/json','X-Whale-Call':'control'};
-    options.body = JSON.stringify({action, revision:view.revision});
+    const choose=(action==='voiceStart' || action==='voiceContext') && view.audio?.delivery;
+    options.body = JSON.stringify({action, revision:view.revision,...(choose?{delivery:selectedDelivery()}:{})});
     confirming = voiceConfirming = false;
     sending = true;
     byId('feedback').textContent = '正在核对，请稍候…';

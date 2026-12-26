@@ -4,6 +4,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import type { Media, AudioState } from './media.ts';
+import type { Delivery } from './delivery.ts';
 import type { PersonaPlan, PersonaState, Prepared } from './persona.ts';
 import { profile } from './diagnostics.ts';
 import { IdentityError, inspect, record, submit, type Action, type Options } from './bridge.ts';
@@ -252,7 +253,7 @@ export class CallControl {
     });
   }
 
-  async audioAction(action: AudioAction, revision: string, request: AbortSignal) {
+  async audioAction(action: AudioAction, revision: string, request: AbortSignal, delivery?:Delivery) {
     // Local mute and cancellation must never wait behind an HTTP status poll.
     if (action==='voiceStop' || action==='clear') {
       const media=this.host.media;
@@ -286,7 +287,7 @@ export class CallControl {
       await this.observe();
       this.options.signal!.throwIfAborted();
       if (request.aborted || revision!==this.view.revision || this.view.phase!=='connected') return;
-      attempted = action==='tone' ? this.host.media.testTone() : this.host.media.startVoice(prepared);
+      attempted = action==='tone' ? this.host.media.testTone() : this.host.media.startVoice(prepared,delivery);
       if (attempted && action!=='tone') this.view.revision=this.revision=randomUUID();
     });
     return { attempted, view:this.status() };

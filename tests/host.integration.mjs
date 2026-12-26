@@ -633,3 +633,67 @@ if (process.env.WHALECALL_PLAYWRIGHT) test('Chrome 授权范围展示、取消�
     } finally {await browser.close();}
   });
 });
+
+if (process.env.WHALECALL_PLAYWRIGHT) test('Chrome 小屏调整本次声音，服务端只接受允许参数，下次开启恢复默认',{timeout:26000},async t=>{
+  const b=await profileBridge(t,{matchName:'小潮',rememberCalls:false,shareWithChat:false,recentPairs:0});
+  const model=b.seed;
+  const {chromium}=await import(pathToFileURL(process.env.WHALECALL_PLAYWRIGHT).href);
+  await withHost(t,b,async base=>{
+    const {wait,act}=speechPanel(base);
+    const ready=await wait(v=>v.audio?.phase==='ready');
+    const valid=ready.audio.delivery;
+    assert.equal(valid.interruption,'instant');
+    for (const bad of [{...valid,speed:26},{...valid,tone:'custom'},{...valid,voice:'x'},
+                       {...valid,endpoint:'invalid'},null,{},'test']) {
+      assert.equal((await act('voiceContext',ready.revision,{delivery:bad})).status,400);
+    }
+    assert.equal((await act('tone',ready.revision,{delivery:valid})).status,400);
+    assert.equal(model.sessions.length,0);
+    const browser=await chromium.launch({channel:'chrome',headless:true});
+    try {
+      const page=await browser.newPage({viewport:{width:365,height:780}});
+      page.setDefaultTimeout(5000);
+      const errors=[];
+      page.on('pageerror',e=>errors.push(e.message));
+      await page.route('**/*',route=>route.request().url().startsWith(base)?route.continue():route.abort());
+      await page.goto(base+'settings');
+      const click=id=>page.locator('#'+id).click();
+      await click('deliveryTitle');
+      await page.selectOption('#toneChoice','vivi');
+      await click('resetDelivery');
+      assert.equal(await page.inputValue('#toneChoice'),'configured');
+      await page.selectOption('#toneChoice','xiaohe');
+      await page.selectOption('#interruption','balanced');
+      await page.fill('#speed','-6');
+      await page.fill('#loudness','4');
+      await page.check('#normalize');
+      await delay(350);
+      assert.equal(await page.inputValue('#speed'),'-6');
+      assert.equal(await page.locator('#speedValue').innerText(),'94%');
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+      await click('voiceStart');
+      assert.equal(model.sessions.length,0);
+      await click('voiceConfirm');
+      await page.getByText('正在聆听',{exact:true}).waitFor();
+      const init=model.events('session.create')[0];
+      const output=init.session.audio.output;
+      assert.equal(output.voice,'zh_female_xiaohe_jupiter_bigtts');
+      assert.equal(output.speed,-6);
+      assert.equal(output.loudness,4);
+      assert.equal(init.extension.dialog.extra.enable_loudness_norm,true);
+      assert.ok((await page.locator('#currentDelivery').innerText()).includes('小何'));
+      assert.ok(await page.locator('#delivery').isHidden());
+      await click('voiceStop');
+      await page.getByText('已结束',{exact:true}).waitFor();
+      assert.equal(await page.inputValue('#toneChoice'),'configured');
+      assert.equal(await page.inputValue('#interruption'),'instant');
+      assert.equal(await page.inputValue('#speed'),'0');
+      await click('voiceStart');
+      await click('voiceConfirm');
+      await until(()=>model.events('session.create').length===2);
+      assert.equal(model.events('session.create')[1].session.audio.output.speed,0);
+      assert.equal(model.events('session.create')[1].session.audio.output.voice,'zh_female_vv_jupiter_bigtts');
+      assert.deepEqual(errors,[]);
+    } finally { await browser.close(); }
+  });
+});

@@ -10,6 +10,7 @@ import { readFile } from 'node:fs/promises';
 import { Media, mediaOptions } from './src/media.ts';
 import { seedOptions, type SeedOptions } from './src/seed.ts';
 import { parsePersona, PersonaPlan } from './src/persona.ts';
+import { delivery } from './src/delivery.ts';
 import { diagnose } from './src/diagnostics.ts';
 
 function send(res: ServerResponse, status: number, body: unknown) {
@@ -97,9 +98,12 @@ async function readAction(req: IncomingMessage) {
     chunks.push(chunk);
   }
   const input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  if (!input || Object.keys(input).length !== 2 || ![...actions,...audioActions].includes(input.action) ||
+  const custom=input && Object.hasOwn(input,'delivery');
+  if (!input || Object.keys(input).length !== (custom?3:2) || ![...actions,...audioActions].includes(input.action) ||
+      (custom && input.action!=='voiceStart' && input.action!=='voiceContext') ||
       typeof input.revision !== 'string' || !/^[0-9a-f-]{36}$/.test(input.revision)) return null;
-  return input as {action: Action|AudioAction; revision: string};
+  return {action:input.action as Action|AudioAction,revision:input.revision as string,
+    delivery:custom?delivery(input.delivery):undefined};
 }
 
 function isAudio(action:string):action is AudioAction { return audioActions.some(a=>a===action); }
@@ -123,7 +127,7 @@ export async function apply(ctx: Context) {
     if (!input) return send(res, 400, { error: '操作格式无效。' });
     if (signal.aborted || ctx.signal.aborted) return;
     const result = isAudio(input.action)
-      ? await control.audioAction(input.action, input.revision, signal)
+      ? await control.audioAction(input.action, input.revision, signal,input.delivery)
       : await control.act(input.action, input.revision, signal);
     if (!signal.aborted) send(res, result.attempted ? 200 : 409, result.view);
   });
