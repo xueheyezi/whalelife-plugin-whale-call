@@ -66,7 +66,39 @@ export function receiveProbe(i) {
   return pcm;
 }
 
-async function exercise(createDaemon,createAudioBackend,routes) {
+// For a single manually answered test call. The user confirms the peer and
+// routing outside the program. These counters cannot establish remote delivery.
+export async function manualProbe(media,raw,clean,clock={now:()=>performance.now(),wait}) {
+  const status=()=>{
+    const s=media.status();
+    if(s.phase!=='ready' || s.gaps!==0) throw Error('音频中断，停止测试');
+    return s;
+  };
+  const end=clock.now()+15000;
+  while(clock.now()<end) {
+    const state=status();
+    if(state.sent!==0 || state.played!==0) throw Error('测试需要全新的空闲音频会话');
+    const a=assessWindow(raw,true), b=assessWindow(clean,true);
+    if(a.ok && b.ok) {
+      for(const target of [20,40]){
+        if(target===40) await clock.wait(450);
+        status();
+        if(!media.testTone()) throw Error('发声端不可用');
+        const until=clock.now()+1600;
+        while(clock.now()<until && status().played<target) await clock.wait(20);
+        const s=status();
+        if(s.sent!==target || s.played!==target || s.testing) throw Error('播放回执不完整');
+      }
+      const {received,sent,played,gaps,playbackP95Ms}=status();
+      return {receivedSignalMs:b.signalFrames*frameMs,rawPeakDb:a.peakDb,
+        cleanPeakDb:b.peakDb,received,sent,played,gaps,playbackP95Ms};
+    }
+    await clock.wait(50);
+  }
+  throw Error('A 线未收到足够的持续信号，未发声。请核对手机麦克风、QQ 扬声器和通话状态');
+}
+
+async function exercise(createDaemon,createAudioBackend,routes,manual=false,signal) {
   const token=randomBytes(32).toString('hex');
   const account={platform:'onebot',selfId:'10000001'};
   const call={id:'lab:0:probe',kind:'direct',state:'connected',muted:false,direction:'incoming',targetId:'10000002'};
@@ -74,16 +106,19 @@ async function exercise(createDaemon,createAudioBackend,routes) {
     start:async()=>{},stop:async()=>{}});
   const audio=createAudioBackend(routes.bridge);
   const daemon=await createDaemon({host:'127.0.0.1',port:0,token,account,audio:routes.bridge},{control,audio});
-  const peer=createAudioBackend(routes.peer);
+  const peer=manual?null:createAudioBackend(routes.peer);
   let media,failed=false,serial=0,start=0,stalls=0,maxWait=0;
   const a=[],b=[],raw=[];
   const sample=(list,pcm)=>{
+    if (manual && list.length>=50) list.shift();
     if (list.length<120) list.push({ms:Math.round(performance.now()-start),db:rmsDb(pcm)});
   };
+  const stop=()=>media?.close();
+  signal?.addEventListener('abort',stop,{once:true});
   audio.on('audio',f=>sample(raw,f.data));
   audio.on('error',()=>{failed=true});
-  peer.on('error',()=>{failed=true});
-  peer.on('audio',f=>sample(b,f.data));
+  peer?.on('error',()=>{failed=true});
+  peer?.on('audio',f=>sample(b,f.data));
   async function test(name,rx,tx) {
     a.length=b.length=raw.length=0;
     start=performance.now();
@@ -114,12 +149,23 @@ async function exercise(createDaemon,createAudioBackend,routes) {
   try {
     const {port}=await daemon.start();
     media=new Media({...lines,token,port},account.selfId,call.targetId,pcm=>sample(a,pcm));
-    await peer.start();
+    await peer?.start();
+    signal?.throwIfAborted();
     media.sync({boot:'lab',call:'probe',direction:'incoming'});
     const until=performance.now()+8000;
     while(media.status().phase==='checking' && performance.now()<until) await wait(25);
     if (media.status().phase!=='ready') throw Error('本机媒体服务未收到第一帧 '+media.status().phase);
     await wait(200);
+    if(manual){
+      raw.length=a.length=0;
+      start=performance.now();
+      console.log('请对着手机正常说话。15 秒内若检测到持续声音，将向 B 发两声轻提示音。');
+      signal?.throwIfAborted();
+      const result=await manualProbe(media,raw,a);
+      if(failed) throw Error('设备错误，请重新核对线路');
+      console.log('仅本机测量，手机是否听到需人工确认',JSON.stringify(result));
+      return;
+    }
     await test('静音基线',false,false);
     await test('只发 A',true,false);
     await test('只发 B',false,true);
@@ -128,16 +174,19 @@ async function exercise(createDaemon,createAudioBackend,routes) {
     console.log('本机帧与播放回执',JSON.stringify({received,sent,played,gaps,playbackP95Ms,stalls,maxWait}));
     if (sent!==40 || played!==40 || gaps!==0) throw Error('播放回执或连续性异常');
   } finally {
+    signal?.removeEventListener('abort',stop);
     media?.close();
-    await Promise.allSettled([peer.stop(),daemon.stop()]);
+    await Promise.allSettled([peer?.stop(),daemon.stop()]);
   }
 }
 
 async function main() {
   const mode=process.argv[2];
   const path=process.env.WHALECALL_MEDIA_MODULE;
-  if (!path || process.platform!=='win32' || !['--check','--test-ab'].includes(mode))
-    throw Error('在 Windows 上指定已核实的 WHALECALL_MEDIA_MODULE，再选 --check 或 --test-ab。');
+  if (!path || process.platform!=='win32' || !['--check','--test-ab','--manual-call'].includes(mode))
+    throw Error('在 Windows 上指定已核实的 WHALECALL_MEDIA_MODULE，再选 --check、--test-ab 或 --manual-call。');
+  if(mode==='--manual-call' && process.argv[3]!=='--confirmed-test-peer')
+    throw Error('仅限手动接通并确认测试对象、A/B 路由后使用。');
   const module=pathToFileURL(path);
   const {createAudioBackend}=await import(new URL('./audio/index.mjs',module));
   const source=createAudioBackend({backend:'portaudio',python});
@@ -145,9 +194,20 @@ async function main() {
   await promisify(execFile)(python,['-I','-c',verify],{windowsHide:true,timeout:8000})
     .catch(()=>{throw Error('请核对 A/B 的默认设备分配与 48 kHz 单声道支持。')});
   console.log('A/B 已通过设备、方向及 48 kHz 单声道检查。');
-  if(mode==='--test-ab'){
+  if(mode==='--test-ab' || mode==='--manual-call'){
     const {createDaemon}=await import(module);
-    await exercise(createDaemon,createAudioBackend,routes);
+    const panel=mode==='--manual-call' && process.argv[4]==='--panel';
+    const abort=new AbortController();
+    const stop=()=>abort.abort();
+    if(panel) {
+      process.stdin.once('data',stop);
+      process.stdin.once('end',stop);
+    }
+    try {
+      await exercise(createDaemon,createAudioBackend,routes,mode==='--manual-call',abort.signal);
+    } finally {
+      if(panel) process.stdin.destroy();
+    }
   }
 }
 
