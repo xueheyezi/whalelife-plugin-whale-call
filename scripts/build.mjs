@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const files = ['index.ts', 'plugin.yaml', 'page.html', 'src/diagnostics.ts',
+  'src/control.ts', 'src/bridge.ts',
   'LICENSE', 'LICENSE-ADDITIONAL', 'NOTICE.md', 'THIRD_PARTY_NOTICES.md'];
 const { version } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
 const manifest = await readFile(join(root, 'plugin.yaml'), 'utf8');

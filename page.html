@@ -23,25 +23,56 @@ button{background:#006e70;color:white;border:0;padding:11px 22px;font:inherit;fo
 button:disabled{opacity:.6;cursor:wait}
 footer{font-size:13px;color:var(--muted);margin-top:16px}
 #notice{margin-top:10px}
+h2{font-size:18px;margin:30px 0 4px}
+#call{padding:20px;margin-top:18px;border-top:4px solid var(--accent)}
+#contact{font-size:13px;color:var(--muted)}
+#phase{display:block;margin:4px 0;font-size:23px}
+#actions{display:flex;flex-wrap:wrap;gap:10px}
+#actions:has(button:not([hidden])){margin-top:16px}
+#actions [data-op=reject],#actions [data-op=hangup],#confirmDial{background:#aa344a}
+#cancelDial{color:var(--ink);background:var(--line)}
+#message{font-size:14px}
+#feedback{color:var(--wait);font-size:14px}
+#feedback:not(:empty){margin:10px 0}
+[hidden]{display:none}
+button:disabled{cursor:default}
 </style>
 </head>
 <body>
 <main>
 <header><svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="12" fill="#006e70"/><path d="M7 16v4m5-9v14m6-18v22m6-16v10m5-7v4" stroke="white" stroke-width="2.8" stroke-linecap="round"/></svg>鲸语 · WhaleCall</header>
-<h1>检查通话环境</h1>
+<h1>QQ 语音通话</h1>
+<p>仅控制已绑定好友的电话。当前版本还不会用 AI 听话或回复。</p>
+<section id="call" aria-label="通话控制">
+<div id="contact">私聊语音</div>
+<div role="status">
+<strong id="phase">读取状态中…</strong>
+<p id="message"></p>
+</div>
+<p id="feedback" role="alert"></p>
+<div id="actions">
+<button type="button" data-op="accept" hidden>接听</button>
+<button type="button" data-op="reject" hidden>拒接</button>
+<button type="button" data-op="hangup" hidden>挂断</button>
+<button type="button" data-op="dial" hidden>拨打电话</button>
+<button type="button" id="confirmDial" hidden>确认拨打</button>
+<button type="button" id="cancelDial" hidden>取消</button>
+</div>
+</section>
+<h2>检查通话环境</h2>
 <p>请在运行 WhaleLife 的 Windows 电脑上打开 QQ。检查只读取组件校验值和虚拟音频设备信息。</p>
 <section>
 <article><div><strong>QQ 音视频组件</strong><p>核对客户端版本和 AVSDK 文件</p></div><small>待检查</small></article>
 <article><div><strong>虚拟音频线路</strong><p>检查收音和发声的独立线路</p></div><small>待检查</small></article>
 </section>
-<button type="button">开始检查</button>
+<button id="diagnose" type="button">开始检查</button>
 <p role="status" id="notice"></p>
-<footer>当前版本仅供诊断，不接听、不拨号，也不会打开麦克风。设备检查通过后仍需验证真实通话。</footer>
+<footer>检查本身不会接听、拨号或使用麦克风。接通后 QQ 将使用控制桥配置的音频设备。</footer>
 </main>
 <script>
-const button = document.querySelector('button');
+const button = document.querySelector('#diagnose');
 const notice = document.querySelector('#notice');
-const rows = [...document.querySelectorAll('article')];
+const rows = [...document.querySelectorAll('section > article')];
 button.onclick = async () => {
   button.disabled = true;
   notice.textContent = '正在检查本机环境…';
@@ -70,6 +101,66 @@ button.onclick = async () => {
     button.textContent = '重新检查';
   }
 };
+
+const labels = {
+  disabled:'通话已关闭', locked:'控制已锁定', starting:'正在连接', offline:'控制桥离线',
+  unmanaged:'其他通话或身份待确认', idle:'等待来电', ringing:'好友来电', accepting:'正在接听',
+  accepted:'正在连接语音', dialing:'正在拨号', calling:'等待对方接听', connected:'通话中',
+  rejecting:'正在拒接', ending:'正在挂断', ended:'通话已结束', error:'通话失败',
+  uncertain:'状态待确认', submitting:'等待操作回执', stopped:'插件已停用'
+};
+const byId = id => document.getElementById(id);
+const controls = [...document.querySelectorAll('[data-op]')];
+let view, confirming = false, sending = false, timer, sequence = 0;
+function render(next) {
+  if (next.revision !== view?.revision) confirming = false;
+  view = next;
+  byId('contact').textContent = view.peer ? '绑定好友 ' + view.peer + ' · 自动接听' + (view.autoAnswer ? '已启用' : '已关闭') : '私聊语音';
+  byId('phase').textContent = labels[view.phase] || '状态未知';
+  byId('message').textContent = confirming ? '确认让好友 ' + view.peer + ' 的手机响铃？' : view.message;
+  for (const el of controls) {
+    el.hidden = confirming || !view.actions.includes(el.dataset.op);
+    el.disabled = sending;
+  }
+  byId('confirmDial').hidden = byId('cancelDial').hidden = !confirming;
+}
+async function update(action) {
+  if (sending) return;
+  clearTimeout(timer);
+  const n = ++sequence;
+  const options = {method:'POST', signal:AbortSignal.timeout(action ? 20000 : 4500)};
+  if (action) {
+    options.headers = {'Content-Type':'application/json','X-Whale-Call':'control'};
+    options.body = JSON.stringify({action, revision:view.revision});
+    confirming = false;
+    sending = true;
+    byId('feedback').textContent = '正在核对，请稍候…';
+    render(view);
+  }
+  try {
+    const res = await fetch('/plugins/whale-call/' + (action ? 'action' : 'state'), options);
+    const next = await res.json();
+    if (n !== sequence) return;
+    if (!Array.isArray(next.actions)) throw Error();
+    if (action) byId('feedback').textContent = res.ok ? '' : '状态已变化或操作不可用，请核对最新状态。';
+    sending = false;
+    render(next);
+  } catch {
+    if (n !== sequence) return;
+    sending = false;
+    if (action) byId('feedback').textContent = '未收到结果。请先查看 QQ，避免重复操作。';
+    render({phase:'offline',actions:[],message:'页面暂时无法获取状态。'});
+  } finally {
+    if (n === sequence && !['disabled','locked','stopped'].includes(view?.phase)) timer = setTimeout(() => update(), 750);
+  }
+}
+for (const el of controls) el.onclick = () => {
+  if (el.dataset.op === 'dial') { confirming = true; render(view); }
+  else update(el.dataset.op);
+};
+byId('cancelDial').onclick = () => { confirming = false; render(view); };
+byId('confirmDial').onclick = () => { if (confirming) update('dial'); };
+update();
 </script>
 </body>
 </html>

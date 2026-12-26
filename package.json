@@ -1,6 +1,6 @@
 {
   "name": "whalelife-plugin-whale-call",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "license": "AGPL-3.0-only",
@@ -8,7 +8,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "test": "node --test tests/*.test.ts",
+    "test": "node --test tests/*.test.ts tests/*.test.mjs",
     "check": "tsc --noEmit",
     "doctor": "node scripts/doctor.ts",
     "check:bridge": "node scripts/check-bridge.ts",

@@ -7,6 +7,13 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 type Handler = (req: IncomingMessage, res: ServerResponse, context: { signal: AbortSignal }) => unknown;
 export interface Context {
   readonly signal: AbortSignal;
+  config: {
+    read(file: string): Promise<unknown>;
+    save<T>(file: string, value: T): Promise<void>;
+  };
+  effect<T extends () => void>(setup: () => T): T;
+  personas: { list(): { id: string }[] };
+  sessions: { list(): Promise<{ id: string }[]> };
   web: {
     page(path: string, handler: Handler, entry?: { title: string; settings?: boolean }): () => void;
     api(path: string, handler: Handler): () => void;
