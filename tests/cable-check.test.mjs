@@ -63,6 +63,31 @@ test('手动实测只在两端都有持续信号时发两声，逐次等本机�
   assert.equal(sent,20);
 });
 
+test('语音测试预留停顿，等待每一帧并在退出时停止，不补播旧内容',async()=>{
+  const signal=Array.from({length:30},()=>({db:-29}));
+  const speech=Array.from({length:8},(_,i)=>probeFrame(i));
+  let time=0,ready=true,attempts=0;
+  const writes=[];
+  const clock={now:()=>time,wait:async ms=>{time+=ms}};
+  const media={
+    status:()=>({phase:ready?'ready':'offline',sent:writes.length,played:writes.length,gaps:0}),
+    write:pcm=>{
+      if(++attempts===1) return false;
+      writes.push({time,pcm});
+      return true;
+    }
+  };
+  const result=await manualProbe(media,signal,signal,clock,speech);
+  assert.equal(result.played,speech.length);
+  assert.ok(writes[0].time>=1350);
+  assert.deepEqual(writes.map(w=>w.pcm),speech);
+  assert.equal(writes.at(-1).time,1350+7*20);
+  writes.length=0;
+  clock.wait=async ms=>{time+=ms;ready=false};
+  await assert.rejects(manualProbe(media,signal,signal,clock,speech),/中断/);
+  assert.equal(writes.length,0);
+});
+
 test('手动通话用真实媒体引擎发送两次短扫频，不转发对方声音',{timeout:8000},async t=>{
   const f=await fakeMedia(t);
   const raw=[],clean=[];

@@ -5,6 +5,8 @@
 """An opt-in, single-call Windows panel. Only local measurements reach stdout."""
 import ctypes
 import json
+import math
+import sys
 import os
 import shutil
 import subprocess
@@ -29,6 +31,71 @@ root.resizable(False,False)
 root.attributes('-topmost',True)
 root.after(5500,lambda:root.attributes('-topmost',False))
 proc=None
+watch=sys.argv[1:]==['--check-qq']
+speech=watch or sys.argv[1:]==['--speech']
+monitor=None
+last_state=None
+verified=False
+
+def enable():
+    primary.config(state='normal' if checked.get() and (not watch or verified) else 'disabled')
+
+def check_routes():
+    global monitor,last_state,verified
+    if proc is not None:return
+    if monitor is None:
+        monitor=subprocess.Popen(['pwsh.exe','-NoProfile','-NonInteractive','-File',str(project/'scripts'/'qq-routes.ps1')],
+            cwd=project,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
+        root.after(250,check_routes)
+        return
+    if monitor.poll() is None:
+        root.after(250,check_routes)
+        return
+    try:
+        state=json.loads(monitor.stdout.read().decode('utf-8'))
+    except (ValueError,UnicodeError):
+        state={}
+    monitor=None
+    if state!=last_state:
+        last_state=state
+        log(json.dumps(state))
+    names={'idle':'未检测到','muted':'已静音','other':'使用了其他设备','ready':'已接入','multiple':'多个会话','unsafe':'线路不安全'}
+    a=names.get(state.get('speaker'),'无法检查')
+    b=names.get(state.get('mic'),'无法检查')
+    verified=state=={'speaker':'ready','mic':'ready','otherCapture':False}
+    info='QQ 扬声器    '+a+'      QQ 麦克风    '+b
+    if state.get('otherCapture'):info+='\n还有其他程序正在读取 B 线'
+    indicator.config(text=info,fg='#126668' if verified else '#905013')
+    enable()
+    root.after(650,check_routes)
+meter=None
+levels=[]
+def start_meter():
+    # Monitor just the virtual capture endpoint used as QQ's microphone.
+    import sounddevice as sd
+    api=next(h for h in sd.query_hostapis() if h['name']=='Windows WASAPI')
+    devices=[i for i in api['devices'] if sd.query_devices(i)['name']=='CABLE-B Output (VB-Audio Cable B)']
+    if len(devices)!=1 or devices[0]==api['default_input_device']:
+        raise ValueError("B route")
+    dev=sd.query_devices(devices[0])
+    if dev['default_samplerate']!=48000 or dev['max_input_channels']<1:
+        raise ValueError("B format")
+    def measure(data,frames,timing,status):
+        if frames and len(levels)<2000:
+            values=memoryview(data).cast('h')
+            rms=sum(s*s for s in values)/frames
+            levels.append(round(10*math.log10(max(1e-9,rms/(32768*32768)))))
+    stream=sd.RawInputStream(device=devices[0],channels=1,dtype='int16',samplerate=48000,blocksize=960,callback=measure)
+    stream.start()
+    return stream
+
+def end_meter():
+    global meter
+    if meter is not None:
+        meter.close()
+        meter=None
+        log(json.dumps({'bPeakDb':max(levels,default=-90),'bSignalMs':20*sum(db>=-48 for db in levels)}))
+
 checked=tk.BooleanVar()
 body=tk.Frame(root,bg='#f4f8fc',padx=24,pady=20)
 body.pack()
@@ -43,7 +110,13 @@ label('电脑 QQ 扬声器      CABLE-A Input\n电脑 QQ 麦克风      CABLE-B 
 message=label('接通前请先用硬件静音电脑实体麦克风。\n接通后，在 QQ 通话窗口把鼠标放在麦克风图标上，\n打开音频设置，选好上面两项。手机音量先调低。')
 check=tk.Checkbutton(body,variable=checked,text='已核对通话对象和 A/B 线路，同意发送两声提示音',
     font=('Microsoft YaHei UI',10),bg='#f4f8fc',activebackground='#f4f8fc',fg='#17364c',
-    command=lambda:primary.config(state='normal' if checked.get() else 'disabled'))
+    command=enable)
+if speech:
+    check.config(text='已核对对象和线路，同意发送「鲸语测试，一，二」')
+    message.config(text='先确认 QQ 的虚拟麦克风已打开，手机音量适中。\n点击后稍等两秒，对着手机说一句话，然后停下来听。\n本机只测 A/B 音量，不保存语音。')
+if watch:
+    indicator=label('正在检查 QQ 音频线路…',10,bold=True)
+    root.after(80,check_routes)
 check.pack(anchor='w',pady=10)
 buttons=tk.Frame(body,bg='#f4f8fc')
 buttons.pack(fill='x',pady=7)
@@ -61,19 +134,21 @@ def finish(answer):
         except OSError:pass
         try:proc.wait(2.5)
         except subprocess.TimeoutExpired:proc.terminate()
+    end_meter()
     log(answer)
     root.destroy()
 def done():
     if proc.poll() is None:
         root.after(120,done)
         return
+    end_meter()
     out=proc.stdout.read().decode('utf8','replace')
     result=None
     for line in out.splitlines():
         if '{' not in line:continue
         try:
             obj=json.loads(line[line.index('{'):])
-            if obj.get('played')==40:
+            if obj.get('played')==obj.get('sent') and (obj.get('played',0)>0 if speech else obj.get('played')==40):
                 result={k:v for k,v in obj.items() if k in ('receivedSignalMs','rawPeakDb','cleanPeakDb','received','sent','played','gaps','playbackP95Ms') and type(v) in (int,float)}
         except Exception:pass
     if proc.returncode!=0 or not result:
@@ -87,14 +162,28 @@ def done():
     message.config(text='A 线收到声音，B 线本机已播放两声。\n请先挂断电话，再确认手机端是否听见两声。\n测试结束后请恢复 QQ 的原设备设置。')
     primary.config(text='手机听到两声',state='normal',command=lambda:finish('heard-both'))
     cancel.config(text='没听到或不完整',command=lambda:finish('not-both'))
+    if speech:
+        message.config(text='本机播放结束。请先挂断，再确认手机听感。\n请恢复 QQ 设备设置，完成后再恢复电脑麦克风。')
+        primary.config(text='手机听清了整句话',command=lambda:finish('heard-phrase'))
+        cancel.config(text='没听清或不完整',command=lambda:finish('unclear-phrase'))
 def launch():
-    global proc
-    if not checked.get() or proc is not None:return
+    global proc,meter
+    if not checked.get() or proc is not None or (watch and not verified):return
+    if speech:
+        try:
+            meter=start_meter()
+        except Exception:
+            message.config(text='无法确认 B 线，请先挂断，再核对设备。')
+            log('no-b-route')
+            return
     check.pack_forget()
+    if watch:indicator.pack_forget()
     primary.config(state='disabled',text='正在测量')
     cancel.config(text='停止测试')
     message.config(text='请现在对手机连续说几句话，听听有没有两声提示音。\n等待声音最多 15 秒，不回放你的语音。\n若已挂断，请立即点「停止测试」。')
-    proc=subprocess.Popen([node,'scripts/cable-check.mjs','--manual-call','--confirmed-test-peer','--panel'],
+    if speech:
+        message.config(text='请等两秒，对手机说「你好」，然后停下来听。\n若 A 线收到声音，会播报「鲸语测试，一，二」。\n若已挂断，请立即点「停止测试」。')
+    proc=subprocess.Popen([node,'scripts/cable-check.mjs','--manual-call','--confirmed-test-peer','--panel']+(['--speech'] if speech else []),
         cwd=project,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW)
     log('test-started')
     root.after(120,done)

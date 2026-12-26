@@ -66,9 +66,56 @@ export function receiveProbe(i) {
   return pcm;
 }
 
+// Only this fixed, local test phrase can be synthesized. Nothing goes to the
+// system speakers, a speech provider or a file.
+export async function speechTestFrames() {
+  const command=String.raw`$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Speech
+$voice=[System.Speech.Synthesis.SpeechSynthesizer]::new()
+$buffer=[IO.MemoryStream]::new()
+try {
+ $voice.SelectVoice('Microsoft Huihui Desktop')
+ $format=[System.Speech.AudioFormat.SpeechAudioFormatInfo]::new(48000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+ $voice.SetOutputToAudioStream($buffer,$format)
+ $voice.Speak('鲸语测试。一，二。')
+ $voice.SetOutputToNull()
+ $buffer.WriteTo([Console]::OpenStandardOutput())
+}finally{$buffer.Dispose();$voice.Dispose()}`;
+  const {stdout:pcm}=await promisify(execFile)(process.env.SystemRoot+'\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+    ['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(command,'utf16le').toString('base64')],
+    {encoding:'buffer',windowsHide:true,timeout:8000,maxBuffer:600000});
+  if(pcm.length%2 || pcm.length<bytes*20 || pcm.length>bytes*300) throw Error('本机测试语音长度异常');
+  let peak=0;
+  for(let i=0;i<pcm.length;i+=2) peak=Math.max(peak,Math.abs(pcm.readInt16LE(i)));
+  if(peak<1000) throw Error('本机测试语音无效');
+  const output=Buffer.alloc(Math.ceil(pcm.length/bytes)*bytes);
+  const gain=Math.min(2,9000/peak);
+  for(let i=0;i<pcm.length;i+=2) output.writeInt16LE(Math.round(gain*pcm.readInt16LE(i)),i);
+  return Array.from({length:output.length/bytes},(_,i)=>output.subarray(i*bytes,(i+1)*bytes));
+}
+
+async function speakOnce(media,frames,status,clock) {
+  const start=clock.now();
+  for(let i=0;i<frames.length;i++){
+    const remaining=start+i*frameMs-clock.now();
+    if(remaining>0) await clock.wait(remaining);
+    const timeout=clock.now()+150;
+    status();
+    while(!media.write(frames[i])) {
+      if(clock.now()>=timeout) throw Error('语音发声端持续阻塞');
+      await clock.wait(5);
+      status();
+    }
+  }
+  const until=clock.now()+900;
+  while(clock.now()<until && status().played<frames.length) await clock.wait(20);
+  const s=status();
+  if(s.sent!==frames.length || s.played!==frames.length) throw Error('语音回执不完整');
+}
+
 // For a single manually answered test call. The user confirms the peer and
 // routing outside the program. These counters cannot establish remote delivery.
-export async function manualProbe(media,raw,clean,clock={now:()=>performance.now(),wait}) {
+export async function manualProbe(media,raw,clean,clock={now:()=>performance.now(),wait},speech) {
   const status=()=>{
     const s=media.status();
     if(s.phase!=='ready' || s.gaps!==0) throw Error('音频中断，停止测试');
@@ -80,7 +127,10 @@ export async function manualProbe(media,raw,clean,clock={now:()=>performance.now
     if(state.sent!==0 || state.played!==0) throw Error('测试需要全新的空闲音频会话');
     const a=assessWindow(raw,true), b=assessWindow(clean,true);
     if(a.ok && b.ok) {
-      for(const target of [20,40]){
+      if(speech) {
+        await clock.wait(1350);
+        await speakOnce(media,speech,status,clock);
+      } else for(const target of [20,40]){
         if(target===40) await clock.wait(450);
         status();
         if(!media.testTone()) throw Error('发声端不可用');
@@ -98,7 +148,7 @@ export async function manualProbe(media,raw,clean,clock={now:()=>performance.now
   throw Error('A 线未收到足够的持续信号，未发声。请核对手机麦克风、QQ 扬声器和通话状态');
 }
 
-async function exercise(createDaemon,createAudioBackend,routes,manual=false,signal) {
+async function exercise(createDaemon,createAudioBackend,routes,manual=false,signal,speech) {
   const token=randomBytes(32).toString('hex');
   const account={platform:'onebot',selfId:'10000001'};
   const call={id:'lab:0:probe',kind:'direct',state:'connected',muted:false,direction:'incoming',targetId:'10000002'};
@@ -159,9 +209,9 @@ async function exercise(createDaemon,createAudioBackend,routes,manual=false,sign
     if(manual){
       raw.length=a.length=0;
       start=performance.now();
-      console.log('请对着手机正常说话。15 秒内若检测到持续声音，将向 B 发两声轻提示音。');
+      console.log(speech?'请对手机说一句话，然后停下来听测试语音。':'请对着手机正常说话。15 秒内若检测到持续声音，将向 B 发两声轻提示音。');
       signal?.throwIfAborted();
-      const result=await manualProbe(media,raw,a);
+      const result=await manualProbe(media,raw,a,undefined,speech);
       if(failed) throw Error('设备错误，请重新核对线路');
       console.log('仅本机测量，手机是否听到需人工确认',JSON.stringify(result));
       return;
@@ -204,7 +254,9 @@ async function main() {
       process.stdin.once('end',stop);
     }
     try {
-      await exercise(createDaemon,createAudioBackend,routes,mode==='--manual-call',abort.signal);
+      const speech=panel && process.argv[5]==='--speech'?await speechTestFrames():undefined;
+      abort.signal.throwIfAborted();
+      await exercise(createDaemon,createAudioBackend,routes,mode==='--manual-call',abort.signal,speech);
     } finally {
       if(panel) process.stdin.destroy();
     }
