@@ -1,0 +1,156 @@
+/*! Copyright (c) 2026 xueheyezi and WhaleCall contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+import { EventEmitter } from 'node:events';
+import { randomBytes } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { setTimeout as wait } from 'node:timers/promises';
+import { Media, checkRoutes } from '../src/media.ts';
+import { bytes, format, frameMs, probeFrame, rmsDb } from '../src/pcm.ts';
+
+const python=fileURLToPath(new URL('../.artifacts/field/venv/Scripts/python.exe',import.meta.url));
+const lines={receiveLine:'CABLE-A',sendLine:'CABLE-B'};
+
+export function cables(devices) {
+  function pick(letter,direction) {
+    const side=direction==='input'?'Output':'Input';
+    const name='CABLE-'+letter+' '+side+' (VB-Audio Cable '+letter+')';
+    const id='pa:'+Buffer.from(JSON.stringify(['Windows WASAPI',name])).toString('base64url');
+    const matches=devices.filter(d=>d.id===id);
+    const d=matches[0];
+    if (matches.length!==1 || d.hostApi!=='Windows WASAPI' || d.backend!=='portaudio' ||
+        d.name!==name || d.direction!==direction || d.sampleRate!==48000 || !(d.channels>=1)) {
+      throw Error('缺少唯一且格式匹配的设备 '+name);
+    }
+    return id;
+  }
+  const route=(rx,tx)=>({backend:'portaudio',python,...format,frameMs,maxQueueMs:100,
+    inputDevice:pick(rx,'input'),outputDevice:pick(tx,'output')});
+  const bridge=route('A','B'), peer=route('B','A');
+  if (!checkRoutes(bridge,lines)) throw Error('媒体线路校验失败');
+  return {bridge,peer};
+}
+
+// Independently re-enumerate just before opening. Never fall back to a default device.
+const verify=String.raw`
+import sounddevice as sd
+h=next(h for h in sd.query_hostapis() if h['name']=='Windows WASAPI')
+for letter in 'AB':
+ for side,check in [('Input',sd.check_output_settings),('Output',sd.check_input_settings)]:
+  name='CABLE-'+letter+' '+side+' (VB-Audio Cable '+letter+')'
+  ids=[i for i in h['devices'] if sd.query_devices(i)['name']==name]
+  if len(ids)!=1 or ids[0] in (h['default_input_device'],h['default_output_device']):
+   raise ValueError('Unexpected device or default assignment')
+  check(device=ids[0],channels=1,samplerate=48000,dtype='int16')
+`;
+
+export function assessWindow(frames,expected) {
+  const levels=frames.map(f=>f.db);
+  const peak=Math.max(-90,...levels);
+  const loud=frames.filter(f=>f.db>=-48);
+  return {ok:frames.length>=22 && (expected ? loud.length>=12 && peak > -40 : peak < -60),
+    frames:frames.length,peakDb:peak,signalFrames:loud.length,firstMs:loud[0]?.ms??null};
+}
+
+// The AEC must not mistake double talk for the same sweep played back into the mic.
+export function receiveProbe(i) {
+  const pcm=Buffer.alloc(bytes);
+  for(let j=0;j<pcm.length/2;j++){
+    const t=(i*pcm.length/2+j)/format.sampleRate;
+    const fade=Math.max(0,Math.min(1,t/.025,(.4-t)/.025));
+    pcm.writeInt16LE(Math.round(3000*fade*Math.sin(2*Math.PI*(1930*t-650*t*t))),j*2);
+  }
+  return pcm;
+}
+
+async function exercise(createDaemon,createAudioBackend,routes) {
+  const token=randomBytes(32).toString('hex');
+  const account={platform:'onebot',selfId:'10000001'};
+  const call={id:'lab:0:probe',kind:'direct',state:'connected',muted:false,direction:'incoming',targetId:'10000002'};
+  const control=Object.assign(new EventEmitter(),{caps:{},notices:[],calls:new Map([[call.id,call]]),
+    start:async()=>{},stop:async()=>{}});
+  const audio=createAudioBackend(routes.bridge);
+  const daemon=await createDaemon({host:'127.0.0.1',port:0,token,account,audio:routes.bridge},{control,audio});
+  const peer=createAudioBackend(routes.peer);
+  let media,failed=false,serial=0,start=0,stalls=0,maxWait=0;
+  const a=[],b=[],raw=[];
+  const sample=(list,pcm)=>{
+    if (list.length<120) list.push({ms:Math.round(performance.now()-start),db:rmsDb(pcm)});
+  };
+  audio.on('audio',f=>sample(raw,f.data));
+  audio.on('error',()=>{failed=true});
+  peer.on('error',()=>{failed=true});
+  peer.on('audio',f=>sample(b,f.data));
+  async function test(name,rx,tx) {
+    a.length=b.length=raw.length=0;
+    start=performance.now();
+    let previous=start-frameMs;
+    for(let i=0;i<(rx||tx?20:0);i++){
+      const due=Math.max(previous+frameMs/2,start+i*frameMs);
+      if(performance.now()<due) await wait(due-performance.now());
+      const queued=performance.now();
+      if (tx) {
+        const pcm=probeFrame(i);
+        while(!media.write(pcm)) {
+          if(media.status().phase!=='ready' || performance.now()-queued>100) throw Error('发声端持续阻塞');
+          await wait(2);
+        }
+        const elapsed=performance.now()-queued;
+        if(elapsed>=2) stalls++;
+        maxWait=Math.max(maxWait,Math.round(elapsed));
+      }
+      previous=performance.now();
+      if (rx) await peer.write(receiveProbe(i),'test-'+(++serial));
+    }
+    await wait(Math.max(0,start+750-performance.now()));
+    const A=assessWindow(raw,rx),afterAEC=assessWindow(a,rx),B=assessWindow(b,tx);
+    console.log(name,JSON.stringify({A,afterAEC,B}));
+    if (failed || media.status().phase!=='ready' || !A.ok || !B.ok) throw Error('虚拟线信号或隔离不符合预期');
+    if (!afterAEC.ok) throw Error('回声处理后信号不符合预期');
+  }
+  try {
+    const {port}=await daemon.start();
+    media=new Media({...lines,token,port},account.selfId,call.targetId,pcm=>sample(a,pcm));
+    await peer.start();
+    media.sync({boot:'lab',call:'probe',direction:'incoming'});
+    const until=performance.now()+8000;
+    while(media.status().phase==='checking' && performance.now()<until) await wait(25);
+    if (media.status().phase!=='ready') throw Error('本机媒体服务未收到第一帧 '+media.status().phase);
+    await wait(200);
+    await test('静音基线',false,false);
+    await test('只发 A',true,false);
+    await test('只发 B',false,true);
+    await test('同时收发',true,true);
+    const {received,sent,played,gaps,playbackP95Ms}=media.status();
+    console.log('本机帧与播放回执',JSON.stringify({received,sent,played,gaps,playbackP95Ms,stalls,maxWait}));
+    if (sent!==40 || played!==40 || gaps!==0) throw Error('播放回执或连续性异常');
+  } finally {
+    media?.close();
+    await Promise.allSettled([peer.stop(),daemon.stop()]);
+  }
+}
+
+async function main() {
+  const mode=process.argv[2];
+  const path=process.env.WHALECALL_MEDIA_MODULE;
+  if (!path || process.platform!=='win32' || !['--check','--test-ab'].includes(mode))
+    throw Error('在 Windows 上指定已核实的 WHALECALL_MEDIA_MODULE，再选 --check 或 --test-ab。');
+  const module=pathToFileURL(path);
+  const {createAudioBackend}=await import(new URL('./audio/index.mjs',module));
+  const source=createAudioBackend({backend:'portaudio',python});
+  const routes=cables(await source.listDevices());
+  await promisify(execFile)(python,['-I','-c',verify],{windowsHide:true,timeout:8000})
+    .catch(()=>{throw Error('请核对 A/B 的默认设备分配与 48 kHz 单声道支持。')});
+  console.log('A/B 已通过设备、方向及 48 kHz 单声道检查。');
+  if(mode==='--test-ab'){
+    const {createDaemon}=await import(module);
+    await exercise(createDaemon,createAudioBackend,routes);
+  }
+}
+
+if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
+  main().catch(error=>{console.error('未通过',error.message);process.exitCode=1});
+}
