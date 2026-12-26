@@ -1,0 +1,291 @@
+/*! Copyright (c) 2026 xueheyezi and WhaleCall contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+import { randomUUID } from 'node:crypto';
+import { get } from 'node:http';
+import { once } from 'node:events';
+import WebSocket from 'ws';
+import { record } from './bridge.ts';
+import { bytes, createEchoFilter, format, frameMs, probeFrame, rmsDb, type EchoFilter } from './pcm.ts';
+
+export type MediaOptions = { port: number; receiveLine: string; sendLine: string; token: string };
+export type Target = { boot: string; call: string; direction: 'incoming' | 'outgoing' };
+export type AudioState = {
+  phase: 'waiting' | 'checking' | 'ready' | 'blocked' | 'offline';
+  received: number; sent: number; played: number; gaps: number;
+  inputDb: number; outputDb: number; pendingMs: number; testing: boolean;
+};
+const initial = (): AudioState => ({ phase:'waiting', received:0, sent:0, played:0, gaps:0,
+  inputDb:-90, outputDb:-90, pendingMs:0, testing:false });
+const routes = /^(CABLE(?:-[A-D])?|HI-FI CABLE)$/;
+export function mediaOptions(raw: unknown, token: string, controlPort: number): MediaOptions {
+  const { port = 6120, receiveLine, sendLine } = record(raw);
+  if (typeof port !== 'number' || !Number.isInteger(port) || port < 1024 || port > 65535 || port===controlPort ||
+      typeof receiveLine !== 'string' || typeof sendLine !== 'string' || receiveLine === sendLine ||
+      !routes.test(receiveLine) || !routes.test(sendLine) || !/^[\x21-\x7e]{32,512}$/.test(token)) {
+    throw Error('媒体桥端口、令牌或收发线路无效');
+  }
+  return { port, receiveLine, sendLine, token };
+}
+
+// The Windows worker identifies a device as base64url(JSON([host API, full name])).
+export function checkRoutes(data: unknown, options: MediaOptions) {
+  const {inputDevice,outputDevice} = record(data);
+  function line(id: unknown, side: 'INPUT'|'OUTPUT') {
+    if (typeof id !== 'string' || !/^pa:[\w-]{1,1024}$/.test(id)) return null;
+    const pair = JSON.parse(Buffer.from(id.slice(3),'base64url').toString('utf8'));
+    if (!Array.isArray(pair) || pair.length !== 2 || pair[0] !== 'Windows WASAPI' || typeof pair[1] !== 'string') return null;
+    const m = /^(CABLE(?:[- ][A-D])?|HI-FI CABLE) (INPUT|OUTPUT) \(VB-AUDIO[^)]*\)$/i.exec(pair[1]);
+    return m && m[2].toUpperCase() === side ? m[1].toUpperCase().replace(/^CABLE /,'CABLE-') : null;
+  }
+  return line(inputDevice,'OUTPUT') === options.receiveLine && line(outputDevice,'INPUT') === options.sendLine;
+}
+
+function validFormat(value: unknown) {
+  const f = record(value);
+  return f.encoding === format.encoding && f.sampleRate === format.sampleRate && f.channels === format.channels;
+}
+
+async function preflight(options: MediaOptions, signal: AbortSignal) {
+  const req = get({hostname:'127.0.0.1',port:options.port,path:'/v1/status',agent:false,
+    headers:{ Authorization:'Bearer '+options.token },signal:AbortSignal.any([signal,AbortSignal.timeout(1800)])});
+  try {
+    const [res] = await once(req,'response');
+    if (res.statusCode!==200) throw Error();
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of res) {
+      size+=chunk.length;
+      if (size>256*1024) throw Error();
+      chunks.push(chunk);
+    }
+    return record(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+  } finally { req.destroy(); }
+}
+
+type PendingFrame = { pcm: Buffer; referenced: boolean; created: number };
+type Packet = Record<string, unknown>;
+type Session = {
+  target: Target; abort: AbortController; socket?: WebSocket; filter?: EchoFilter;
+  callId: string; hello: boolean; routes: boolean; lastSeq: number; lastReceive: number;
+  requests: Map<string, { op: string; created: number }>; frames: Map<string,PendingFrame>;
+  reference: Buffer[]; clearing: boolean; monitor?: NodeJS.Timeout; tone?: NodeJS.Timeout;
+};
+
+export class Media {
+  private options: MediaOptions;
+  private selfId: string;
+  private peerId: string;
+  private capture: (clean: Buffer) => void;
+  private session?: Session;
+  private stats = initial();
+  private closed = false;
+
+  constructor(options: MediaOptions, selfId: string, peerId: string, capture: (clean: Buffer) => void = () => {}) {
+    this.options=options;
+    this.selfId=selfId;
+    this.peerId=peerId;
+    this.capture=capture;
+  }
+
+  status() { return {...this.stats}; }
+
+  sync(target: Target | null) {
+    if (this.closed) return;
+    const old = this.session;
+    if (old && target && old.target.boot===target.boot && old.target.call===target.call &&
+        old.target.direction===target.direction) return;
+    if (old) this.stop(old,'waiting');
+    this.session=undefined;
+    this.stats=initial();
+    if (!target) return;
+    const s: Session = { target, abort:new AbortController(), callId:'', hello:false, routes:false,
+      lastSeq:-1, lastReceive:performance.now(), requests:new Map(), frames:new Map(), reference:[], clearing:false };
+    this.session=s;
+    this.stats.phase='checking';
+    void this.open(s).catch(()=>this.stop(s,'offline'));
+  }
+
+  close() { this.sync(null); this.closed=true; }
+
+  private stop(s: Session, phase: AudioState['phase']) {
+    if (s.abort.signal.aborted) return;
+    s.abort.abort();
+    clearInterval(s.monitor);
+    clearInterval(s.tone);
+    s.socket?.terminate();
+    s.filter?.close();
+    s.reference.length=0;
+    s.requests.clear();
+    s.frames.clear();
+    if (this.session===s) Object.assign(this.stats,{phase,testing:false,pendingMs:0,inputDb:-90,outputDb:-90});
+  }
+
+  private verify(s: Session, msg: Packet) {
+    const account=record(msg.account), caps=record(msg.capabilities);
+    if (msg.version!==1 || account.platform!=='onebot' || account.selfId!==this.selfId ||
+        !validFormat(msg.audioFormat) || !Array.isArray(msg.calls) ||
+        record(caps.receiveAudio).supported!==true || record(caps.sendAudio).supported!==true) throw Error();
+    const live=msg.calls.map(record).filter(c=>c.state==='connected');
+    if (live.length!==1) throw Error();
+    const call=live[0];
+    if (typeof call.id!=='string' || call.kind!=='direct' || call.targetId!==this.peerId ||
+        call.direction!==s.target.direction || call.muted!==false || call.mediaTransition ||
+        (s.callId && s.callId!==call.id)) throw Error();
+    const prefix=s.target.boot+':';
+    const suffix=':'+s.target.call;
+    if (!call.id.startsWith(prefix) || !call.id.endsWith(suffix) ||
+        !/^\d+$/.test(call.id.slice(prefix.length,-suffix.length))) throw Error();
+    s.callId=call.id;
+  }
+
+  private async open(s: Session) {
+    const status=await preflight(this.options,s.abort.signal);
+    if (s.abort.signal.aborted) return;
+    try { this.verify(s,status); } catch { this.stop(s,'blocked'); return; }
+    const filter=await createEchoFilter();
+    if (s.abort.signal.aborted) { filter.close(); return; }
+    s.filter=filter;
+    const ws=s.socket=new WebSocket(`ws://127.0.0.1:${this.options.port}/v1/stream`,{
+      headers:{Authorization:'Bearer '+this.options.token}, agent:false, handshakeTimeout:1800,
+      followRedirects:false, perMessageDeflate:false, maxPayload:256*1024,
+    });
+    ws.on('error',()=>this.stop(s,'offline'));
+    ws.on('close',()=>this.stop(s,'offline'));
+    ws.on('message',(data,binary)=>{
+      if (s.abort.signal.aborted) return;
+      try {
+        if (binary) throw Error();
+        this.receive(s,record(JSON.parse(data.toString())));
+      } catch { this.stop(s,'blocked'); }
+    });
+    s.lastReceive=performance.now();
+    s.monitor=setInterval(()=>{
+      const now=performance.now();
+      if (now-s.lastReceive>3000 || [...s.requests.values(),...s.frames.values()].some(p=>now-p.created>1800)) {
+        this.stop(s,'offline');
+      }
+    },250);
+  }
+
+  private request(s: Session, op: string, args: Packet) {
+    const id=randomUUID();
+    if (!s.socket || s.socket.readyState!==WebSocket.OPEN || s.requests.size>=16 ||
+        s.socket.bufferedAmount>16384) throw Error();
+    s.requests.set(id,{ op, created:performance.now() });
+    s.socket.send(JSON.stringify({type:'request',op,args,id}));
+  }
+
+  private receive(s: Session, msg: Packet) {
+    if (msg.type==='hello' || msg.type==='status') {
+      this.verify(s,msg);
+      if (!s.hello) {
+        if (msg.type!=='hello') throw Error();
+        s.hello=true;
+        this.request(s,'audio.routes',{});
+      }
+      return;
+    }
+    if (!s.hello || msg.type==='error') throw Error();
+    if (msg.type==='call') {
+      const c=record(msg.call);
+      if (c.id===s.callId) {
+        if (c.state!=='connected' || c.muted!==false || c.targetId!==this.peerId ||
+          c.kind!=='direct' || c.direction!==s.target.direction || c.mediaTransition) throw Error();
+      } else if (c.state==='connected') throw Error();
+      return;
+    }
+    if (msg.type==='reply') {
+      const id=String(msg.id), job=s.requests.get(id);
+      if (!job) return;
+      s.requests.delete(id);
+      if (msg.ok!==true) throw Error();
+      if (job.op==='audio.routes') {
+        if (!checkRoutes(msg.data,this.options)) throw Error();
+        s.routes=true;
+      } else if (job.op==='audio.clear') {
+        if (record(msg.data).cleared!==true) throw Error();
+        s.clearing=false;
+      } else this.receipt(s,record(msg.data));
+      return;
+    }
+    if (!s.routes) return;
+    if (msg.type==='playback') { this.receipt(s,record(msg.receipt)); return; }
+    if (msg.type!=='audio') return;
+    const f=record(msg.frame);
+    if (f.callId!==s.callId || !validFormat(f) || typeof f.sequence!=='number' ||
+        !Number.isSafeInteger(f.sequence) || f.sequence<0 || !Number.isFinite(f.timestamp) ||
+        typeof f.data!=='string' || f.data.length!==bytes/3*4 || !/^[A-Za-z0-9+/]+$/.test(f.data)) throw Error();
+    if (f.sequence<=s.lastSeq) return;
+    if (s.lastSeq>=0) this.stats.gaps+=f.sequence-s.lastSeq-1;
+    s.lastSeq=f.sequence;
+    s.lastReceive=performance.now();
+    const clean=s.filter!.process(Buffer.from(f.data,'base64'),s.reference.shift());
+    this.stats.phase='ready';
+    this.stats.received++;
+    this.stats.inputDb=rmsDb(clean);
+    this.capture(clean);
+  }
+
+  private receipt(s: Session, receipt: Packet) {
+    if (receipt.callId!==s.callId || typeof receipt.id!=='string') throw Error();
+    const item=s.frames.get(receipt.id);
+    if (!item) return;
+    if (receipt.state==='failed') throw Error();
+    if (!item.referenced && (receipt.state==='playing' || receipt.state==='played')) {
+      item.referenced=true;
+      if (s.reference.length>=5) s.reference.shift();
+      s.reference.push(item.pcm);
+    }
+    if (receipt.state==='played' || receipt.state==='cancelled') {
+      if (receipt.state==='played' && receipt.playedBytes===bytes) this.stats.played++;
+      s.frames.delete(receipt.id);
+      this.stats.pendingMs=s.frames.size*frameMs;
+      if (!s.frames.size) this.stats.outputDb=-90;
+    }
+  }
+
+  // No backlog outside the bridge. The producer must pace, pause or discard its current output.
+  write(pcm: Buffer) {
+    const s=this.session;
+    if (!s || this.stats.phase!=='ready' || s.clearing || s.frames.size>=5 || pcm.length!==bytes) return false;
+    const playbackId=randomUUID();
+    try {
+      this.request(s,'audio.write',{ playbackId, callId:s.callId, frame:{
+        ...format, callId:s.callId, timestamp:Date.now(), sequence:this.stats.sent, data:pcm.toString('base64'),
+      } });
+      s.frames.set(playbackId,{ pcm:Buffer.from(pcm), referenced:false, created:performance.now() });
+      this.stats.sent++;
+      this.stats.outputDb=rmsDb(pcm);
+      this.stats.pendingMs=s.frames.size*frameMs;
+      return true;
+    } catch { this.stop(s,'offline'); return false; }
+  }
+
+  clear() {
+    const s=this.session;
+    if (!s || this.stats.phase!=='ready' || s.clearing) return false;
+    clearInterval(s.tone);
+    Object.assign(this.stats,{testing:false,pendingMs:0,outputDb:-90});
+    s.frames.clear();
+    s.reference.length=0;
+    s.clearing=true;
+    try { this.request(s,'audio.clear',{callId:s.callId}); return true; }
+    catch { this.stop(s,'offline'); return false; }
+  }
+
+  testTone() {
+    const s=this.session;
+    if (!s || this.stats.phase!=='ready' || this.stats.testing || s.frames.size || s.clearing) return false;
+    this.stats.testing=true;
+    let index=0;
+    s.tone=setInterval(()=>{
+      if (!this.write(probeFrame(index++)) || index===20) {
+        clearInterval(s.tone);
+        this.stats.testing=false;
+      }
+    },frameMs);
+    return true;
+  }
+}

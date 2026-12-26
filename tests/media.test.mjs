@@ -1,0 +1,146 @@
+/*! Copyright (c) 2026 xueheyezi and WhaleCall contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {setTimeout as delay} from 'node:timers/promises';
+import {Media, checkRoutes, mediaOptions} from '../src/media.ts';
+import {bytes, createEchoFilter, probeFrame, rmsDb} from '../src/pcm.ts';
+import {measureEcho} from './synthetic.ts';
+import {fakeMedia, pa, virtual, until} from './fake-media.mjs';
+
+async function connect(t,opts={}) {
+  const f=await fakeMedia(t,opts);
+  const captured=[];
+  const media=new Media(mediaOptions(f.config,f.config.token,6110),f.account.selfId,'10000002',pcm=>captured.push(pcm));
+  t.after(()=>media.close());
+  media.sync(f.target);
+  const status=()=>media.status();
+  const ready=async()=>{
+    await until(()=>f.opened()>0);
+    await until(()=>{
+      if (status().phase==='ready') return true;
+      if (status().phase!=='checking') throw Error('连接失败 '+status().phase);
+      f.capture();
+      return false;
+    });
+  };
+  return {...f,media,status,ready,captured};
+}
+
+test('只允许两组方向正确的 WASAPI 虚拟线，拒绝真实麦克风、默认设备和同线回环',()=>{
+  const config={receiveLine:'CABLE',sendLine:'CABLE-A'};
+  assert.ok(checkRoutes(virtual,config));
+  for(const inputDevice of ['default',pa('麦克风 (Realtek)'),pa('CABLE Input (VB-Audio Cable)'),
+      pa('CABLE-A Output (VB-Audio Cable A)'),pa('CABLE Output (VB-Audio Cable)','MME')]){
+    assert.equal(checkRoutes({...virtual,inputDevice},config),false);
+  }
+  assert.throws(()=>mediaOptions({...config,sendLine:'CABLE'},'a'.repeat(32),6110));
+  assert.throws(()=>mediaOptions({...config,port:6110},'a'.repeat(32),6110));
+});
+
+test('AEC3 对合成回声有效，双讲时仍有输出，释放后拒绝处理',async()=>{
+  const bench=await measureEcho();
+  assert.ok(bench.reductionDb>=12 && bench.nearGainDb>-6,JSON.stringify(bench));
+  const echo=await createEchoFilter();
+  assert.throws(()=>echo.process(Buffer.alloc(4)));
+  echo.close();
+  echo.close();
+  assert.throws(()=>echo.process(Buffer.alloc(bytes)));
+  assert.equal(rmsDb(Buffer.alloc(bytes)),-90);
+});
+
+test('双向传输独立，收到音频不会自动回放，按播放回执计数',async t=>{
+  const f=await connect(t);
+  await f.ready();
+  const before=f.captured.length;
+  f.capture({data:probeFrame(1)});
+  await until(()=>f.captured.length>before);
+  assert.equal(f.writes.length,0);
+  assert.equal(f.captured.at(-1).length,bytes);
+  assert.equal(f.media.write(probeFrame(4)),true);
+  await until(()=>f.status().played===1);
+  assert.deepEqual(f.writes[0].data,probeFrame(4));
+  assert.equal(f.status().pendingMs,0);
+  assert.ok(!JSON.stringify(f.status()).includes(f.config.token));
+});
+
+test('超过 100 ms 暂停收稿，清空播放后忽略旧回执',async t=>{
+  const f=await connect(t,{hold:true});
+  await f.ready();
+  for(let i=0;i<5;i++) assert.ok(f.media.write(probeFrame(i)));
+  assert.equal(f.status().pendingMs,100);
+  assert.equal(f.media.write(probeFrame(5)),false);
+  await until(()=>f.writes.length===5);
+  assert.equal(f.media.clear(),true);
+  assert.equal(f.media.write(probeFrame(6)),false);
+  await until(()=>f.clears()===1);
+  f.playback(f.writes[0].id);
+  await delay(40);
+  assert.equal(f.status().played,0);
+  assert.equal(f.status().pendingMs,0);
+  assert.equal(f.media.write(probeFrame(6)),true);
+});
+
+test('预检遇到错号、错通话、群通话、静音或未接通时不建立媒体流',async t=>{
+  for(const call of [{targetId:'10000009'},{id:'other:0:incoming-a'},{id:'boot-a:0:other'},
+      {kind:'group'},{muted:true},{state:'ringing'},{direction:'outgoing'}]) {
+    const f=await connect(t,{call});
+    await until(()=>f.status().phase==='blocked');
+    assert.equal(f.opened(),0);
+    assert.equal(f.media.testTone(),false);
+  }
+});
+
+test('线路配置与预期不一致时丢弃音频并关闭连接',async t=>{
+  const f=await connect(t,{routes:{inputDevice:pa('物理麦克风')}});
+  await until(()=>f.status().phase==='blocked');
+  f.capture();
+  assert.equal(f.captured.length,0);
+  assert.equal(f.media.write(probeFrame(0)),false);
+});
+
+test('乱序重复帧不回放，缺帧计数，错误格式停流',async t=>{
+  const f=await connect(t);
+  await f.ready();
+  const count=f.captured.length;
+  f.capture({sequence:99});
+  f.capture({sequence:99});
+  f.capture({sequence:10});
+  f.capture({sequence:101});
+  await until(()=>f.captured.length===count+2);
+  assert.ok(f.status().gaps>0);
+  f.capture({sequence:102,data:Buffer.alloc(4)});
+  await until(()=>f.status().phase==='blocked');
+  assert.equal(f.captured.length,count+2);
+});
+
+test('挂断立即终止测试音，拒收延迟帧',async t=>{
+  const f=await connect(t);
+  await f.ready();
+  assert.ok(f.media.testTone());
+  assert.equal(f.media.testTone(),false);
+  await until(()=>f.writes.length>0);
+  f.call.state='ended';
+  f.control.emit('call',f.call);
+  await until(()=>f.status().phase!=='ready');
+  const length=f.writes.length;
+  const captures=f.captured.length;
+  await delay(90);
+  assert.equal(f.writes.length,length);
+  assert.ok(length<20);
+  assert.equal(f.captured.length,captures);
+  assert.equal(f.media.write(probeFrame(2)),false);
+});
+
+test('断开重置统计，不复用旧通话的消息或音频',async t=>{
+  const f=await connect(t);
+  await f.ready();
+  f.media.sync(null);
+  assert.equal(f.status().received,0);
+  assert.equal(f.status().phase,'waiting');
+  f.media.close();
+  f.media.sync(f.target);
+  assert.equal(f.media.testTone(),false);
+});
