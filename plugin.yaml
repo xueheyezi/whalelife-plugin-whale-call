@@ -1,7 +1,7 @@
 id: whale-call
 name: 鲸语 · WhaleCall
-version: 0.1.0
-description: 通过本机 KoishiRTC 控制桥管理指定好友的 QQ 语音电话。默认关闭，尚未接入 AI 音频。
+version: 0.2.0
+description: 管理绑定好友的 QQ 语音电话，支持独立音频收发、回声消除与手动测试音。通话和音频默认关闭。
 apiVersion: "1.0.0"
 depends: [web, sessions, personas]
 sub: []

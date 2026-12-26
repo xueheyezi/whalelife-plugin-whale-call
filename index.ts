@@ -7,6 +7,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { actions, type Action } from './src/bridge.ts';
 import { CallControl, parseBinding, restorePending, type View } from './src/control.ts';
 import { readFile } from 'node:fs/promises';
+import { Media, mediaOptions } from './src/media.ts';
 import { diagnose } from './src/diagnostics.ts';
 
 function send(res: ServerResponse, status: number, body: unknown) {
@@ -26,7 +27,16 @@ async function start(ctx: Context): Promise<CallControl | null> {
       if (error.code !== 'ENOENT') throw error;
       return '{}';
     });
+  const config = await ctx.config.read('media.json') as {enabled?:boolean} | null;
+  let media: Media | undefined;
+  if (config?.enabled===true) {
+    const secret = (await readFile(new URL('./data/media.token', import.meta.url),
+      {encoding:'utf8',signal:ctx.signal})).trim();
+    if (secret===token) throw Error('请使用独立的媒体令牌');
+    media=new Media(mediaOptions(config, secret, binding.port),binding.selfId,binding.peerId);
+  }
   const control = new CallControl(binding, token, ctx.signal, {
+    media,
     validateBinding: async () => {
       const [sessions, personas] = await Promise.all([ctx.sessions.list(), ctx.personas.list()]);
       return sessions.some(s => s.id === binding.sessionId) && personas.some(p => p.id === binding.personaId);
@@ -45,7 +55,7 @@ async function start(ctx: Context): Promise<CallControl | null> {
       }
     };
     timer = setTimeout(tick, 0);
-    return () => { stopped = true; clearTimeout(timer); };
+    return () => { stopped = true; clearTimeout(timer); media?.close(); };
   });
   return control;
 }
@@ -60,9 +70,9 @@ async function readAction(req: IncomingMessage) {
     chunks.push(chunk);
   }
   const input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  if (!input || Object.keys(input).length !== 2 || !actions.includes(input.action) ||
+  if (!input || Object.keys(input).length !== 2 || ![...actions,'tone','clear'].includes(input.action) ||
       typeof input.revision !== 'string' || !/^[0-9a-f-]{36}$/.test(input.revision)) return null;
-  return input as {action: Action; revision: string};
+  return input as {action: Action|'tone'|'clear'; revision: string};
 }
 
 export async function apply(ctx: Context) {
@@ -83,7 +93,9 @@ export async function apply(ctx: Context) {
     const input = await readAction(req).catch(() => null);
     if (!input) return send(res, 400, { error: '操作格式无效。' });
     if (signal.aborted || ctx.signal.aborted) return;
-    const result = await control.act(input.action, input.revision, signal);
+    const result = input.action==='tone' || input.action==='clear'
+      ? await control.audioAction(input.action, input.revision, signal)
+      : await control.act(input.action, input.revision, signal);
     if (!signal.aborted) send(res, result.attempted ? 200 : 409, result.view);
   });
   ctx.web.page(base + 'settings', (_req, res) => {

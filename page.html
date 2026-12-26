@@ -32,9 +32,17 @@ h2{font-size:18px;margin:30px 0 4px}
 #actions [data-op=reject],#actions [data-op=hangup],#confirmDial{background:#aa344a}
 #cancelDial{color:var(--ink);background:var(--line)}
 #message{font-size:14px}
+#audio{border-top:1px solid var(--line);margin-top:18px;padding-top:14px;font-size:14px}
+#audioTitle{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;color:var(--accent)}
+#audio p{margin-top:8px}
+#audio button{font-size:14px;margin:14px 6px 0 0}
+#clear{background:#aa344a}
+meter{display:block;width:100%;height:14px;accent-color:var(--accent)}
+#levels{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
+#stats{font-variant-numeric:tabular-nums}
 #feedback{color:var(--wait);font-size:14px}
 #feedback:not(:empty){margin:10px 0}
-[hidden]{display:none}
+[hidden]{display:none!important}
 button:disabled{cursor:default}
 </style>
 </head>
@@ -42,7 +50,7 @@ button:disabled{cursor:default}
 <main>
 <header><svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="12" fill="#006e70"/><path d="M7 16v4m5-9v14m6-18v22m6-16v10m5-7v4" stroke="white" stroke-width="2.8" stroke-linecap="round"/></svg>鲸语 · WhaleCall</header>
 <h1>QQ 语音通话</h1>
-<p>仅控制已绑定好友的电话。当前版本还不会用 AI 听话或回复。</p>
+<p>仅限绑定好友的语音通话。可以检查收音、发送测试音，AI 对话尚未启用。</p>
 <section id="call" aria-label="通话控制">
 <div id="contact">私聊语音</div>
 <div role="status">
@@ -57,6 +65,17 @@ button:disabled{cursor:default}
 <button type="button" data-op="dial" hidden>拨打电话</button>
 <button type="button" id="confirmDial" hidden>确认拨打</button>
 <button type="button" id="cancelDial" hidden>取消</button>
+</div>
+<div id="audio">
+<div id="audioTitle"><strong>双向音频</strong><span id="audioState">未启用</span></div>
+<p id="audioNote">音频默认关闭，通话控制可独立使用。</p>
+<div id="levels" hidden>
+<label>收到的声音<meter id="receive" min="-70" max="0" value="-70"></meter></label>
+<label>送出的声音<meter id="send" min="-70" max="0" value="-70"></meter></label>
+</div>
+<p id="stats" hidden></p>
+<button id="tone" type="button" hidden>给对方发送 0.4 秒测试音</button>
+<button id="clear" type="button" hidden>停止播放</button>
 </div>
 </section>
 <h2>检查通话环境</h2>
@@ -118,6 +137,25 @@ function render(next) {
   byId('contact').textContent = view.peer ? '绑定好友 ' + view.peer + ' · 自动接听' + (view.autoAnswer ? '已启用' : '已关闭') : '私聊语音';
   byId('phase').textContent = labels[view.phase] || '状态未知';
   byId('message').textContent = confirming ? '确认让好友 ' + view.peer + ' 的手机响铃？' : view.message;
+  const a=view.audio;
+  const audioLabels={waiting:'等待接通',checking:'核对线路中',ready:'收发就绪',blocked:'已暂停',offline:'连接中断'};
+  byId('audioState').textContent=audioLabels[a?.phase] || '未启用';
+  byId('audioNote').textContent=({
+    waiting:'接通后会核对账号、通话和两组虚拟音频线路。',
+    checking:'正在等待首帧音频。',
+    ready:'48 kHz · 单声道 · AEC3 回声消除。播放回执只代表本机进度。',
+    blocked:'通话已变更或线路校验失败。请检查好友、设备和音频格式。',
+    offline:'请检查媒体桥和令牌。恢复后重新接通电话。'
+  })[a?.phase] || '音频默认关闭，通话控制可独立使用。';
+  const active=a?.phase==='ready';
+  for (const name of ['levels','stats','tone','clear']) byId(name).hidden=!active;
+  if (active) {
+    byId('receive').value=a.inputDb;
+    byId('send').value=a.outputDb;
+    byId('stats').textContent='接收 '+a.received+' 帧 · 已播 '+a.played+' 帧 · 缺失 '+a.gaps+' 帧 · 待播 '+a.pendingMs+' ms';
+    byId('tone').disabled=sending || a.testing || a.pendingMs>0;
+    byId('clear').disabled=sending || (!a.testing && !a.pendingMs);
+  }
   for (const el of controls) {
     el.hidden = confirming || !view.actions.includes(el.dataset.op);
     el.disabled = sending;
@@ -151,13 +189,15 @@ async function update(action) {
     if (action) byId('feedback').textContent = '未收到结果。请先查看 QQ，避免重复操作。';
     render({phase:'offline',actions:[],message:'页面暂时无法获取状态。'});
   } finally {
-    if (n === sequence && !['disabled','locked','stopped'].includes(view?.phase)) timer = setTimeout(() => update(), 750);
+    if (n === sequence && !['disabled','locked','stopped'].includes(view?.phase)) timer = setTimeout(() => update(), view?.audio?.phase==='ready' ? 160 : 750);
   }
 }
 for (const el of controls) el.onclick = () => {
   if (el.dataset.op === 'dial') { confirming = true; render(view); }
   else update(el.dataset.op);
 };
+byId('tone').onclick = () => update('tone');
+byId('clear').onclick = () => update('clear');
 byId('cancelDial').onclick = () => { confirming = false; render(view); };
 byId('confirmDial').onclick = () => { if (confirming) update('dial'); };
 update();

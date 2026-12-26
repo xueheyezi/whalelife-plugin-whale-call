@@ -3,6 +3,7 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import { createHash, randomUUID } from 'node:crypto';
+import type { Media, AudioState } from './media.ts';
 import { profile } from './diagnostics.ts';
 import { IdentityError, inspect, record, submit, type Action, type Options } from './bridge.ts';
 
@@ -28,11 +29,13 @@ export function parseBinding(value: unknown): Binding | null {
 type Observation = Awaited<ReturnType<typeof inspect>>;
 type Pending = { action: Action; key: string };
 type Host = {
+  media?: Media;
   validateBinding: () => Promise<boolean>;
   persist: (pending: Pending | null) => Promise<void>;
 };
 export type View = {
   phase: string; revision: string; actions: Action[]; message: string;
+  audio?: AudioState;
   peer?: string; autoAnswer?: boolean;
 };
 type Current = { id: string; phase: string; actions: Action[]; authorized: boolean };
@@ -92,6 +95,7 @@ export class CallControl {
   private submitted = false;
   private locked = false;
   private running?: Promise<void>;
+  private mediaKey?: string;
   private firstCall?: string;
   private view: View = { phase: 'starting', revision: '', actions: [], message: '正在核对控制桥。' };
 
@@ -104,10 +108,14 @@ export class CallControl {
 
   status(): View {
     if (this.options.signal?.aborted) return {phase:'stopped', revision:'', actions:[], message:'插件已停用。'};
-    return structuredClone(this.view);
+    const copy = structuredClone(this.view);
+    if (this.host.media) copy.audio=this.host.media.status();
+    return copy;
   }
 
   private fail(phase: string, message: string) {
+    this.host.media?.sync(null);
+    this.mediaKey=undefined;
     this.signature = '';
     this.view = { phase, message, actions: [], revision: '' };
   }
@@ -149,6 +157,21 @@ export class CallControl {
     }
     if (this.pending) {
       call.actions = call.actions.filter(a => a === 'hangup' && this.pending?.action !== 'hangup' && this.pending?.key === key);
+    }
+    if (this.host.media) {
+      if (call.authorized && call.phase==='connected' && routeReady && !this.pending) {
+        if (this.mediaKey!==key) {
+          this.host.media.sync(null);
+          if (!await this.host.validateBinding()) throw new IdentityError('绑定失效');
+          this.options.signal!.throwIfAborted();
+          const direction = record(obs.state.call).direction === 'incoming' ? 'incoming' : 'outgoing';
+          this.host.media.sync({boot:obs.boot,call:call.id,direction});
+          this.mediaKey=key;
+        }
+      } else {
+        this.host.media.sync(null);
+        this.mediaKey=undefined;
+      }
     }
     const signature = JSON.stringify([key, call.phase, call.actions, this.pending]);
     if (signature !== this.signature) this.revision = randomUUID();
@@ -221,6 +244,18 @@ export class CallControl {
         await this.execute('accept', this.view.revision);
       }
     });
+  }
+
+  async audioAction(action: 'tone'|'clear', revision: string, request: AbortSignal) {
+    let attempted = false;
+    if (this.running) await this.running;
+    await this.run(async () => {
+      if (!this.host.media || request.aborted || !revision || revision!==this.view.revision) return;
+      if (action==='tone') await this.observe();
+      if (request.aborted || revision!==this.view.revision || this.view.phase!=='connected') return;
+      attempted = action==='tone' ? this.host.media.testTone() : this.host.media.clear();
+    });
+    return { attempted, view:this.status() };
   }
 
   async act(action: Action, revision: string, request?: AbortSignal) {

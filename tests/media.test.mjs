@@ -66,7 +66,7 @@ test('双向传输独立，收到音频不会自动回放，按播放回执计�
   assert.ok(!JSON.stringify(f.status()).includes(f.config.token));
 });
 
-test('超过 100 ms 暂停收稿，清空播放后忽略旧回执',async t=>{
+test('积压到 100 ms 暂停写入，清空播放后忽略旧回执',async t=>{
   const f=await connect(t,{hold:true});
   await f.ready();
   for(let i=0;i<5;i++) assert.ok(f.media.write(probeFrame(i)));
@@ -143,4 +143,41 @@ test('断开重置统计，不复用旧通话的消息或音频',async t=>{
   f.media.close();
   f.media.sync(f.target);
   assert.equal(f.media.testTone(),false);
+});
+
+test('通话中对端身份改变立即关闭，延迟到达的语音不能送入新会话',async t=>{
+  const f=await connect(t);
+  await f.ready();
+  const previous=f.captured.length;
+  f.call.targetId='10000009';
+  f.control.emit('call',f.call);
+  f.capture({data:probeFrame(5)});
+  await until(()=>f.status().phase==='blocked');
+  assert.equal(f.captured.length,previous);
+  assert.equal(f.media.write(probeFrame(3)),false);
+});
+
+test('无音频输入超过三秒时断开媒体桥，拒绝继续发声',async t=>{
+  const f=await connect(t);
+  await f.ready();
+  await until(()=>f.status().phase==='offline',4600);
+  assert.equal(f.status().inputDb,-90);
+  assert.equal(f.media.testTone(),false);
+});
+
+test('同一媒体实例换通话后拒绝旧 ID 的帧',async t=>{
+  const f=await connect(t,{builtin:true});
+  await f.ready();
+  const previous=f.captured.length;
+  f.media.sync(null);
+  await delay(50);
+  f.call.id='boot-a:0:incoming-b';
+  f.media.sync({...f.target,call:'incoming-b'});
+  await until(()=>f.opened()===2);
+  await f.ready();
+  assert.ok(f.captured.length>previous);
+  const clean=f.captured.length;
+  f.capture({callId:'boot-a:0:incoming-a',data:probeFrame(9)});
+  await until(()=>f.status().phase==='blocked');
+  assert.equal(f.captured.length,clean);
 });
