@@ -41,6 +41,16 @@ npm run bench:realtime -- --balanced
 
 普通测试用本机回环模拟桥，测试账号均为虚构数据。可将 WHALECALL_HTTP_MODULE 设为已核对的 KoishiRTC 源码中 bridge/qq/napcat-plugin/http.mjs 的绝对路径，复用原版 HTTP 服务与模拟控制器。若已安装 Chrome，可将 WHALECALL_PLAYWRIGHT 指向 playwright-core/index.mjs，运行 test:host 时会附加无头浏览器测试。两个变量只供测试，不能指向来源不明的脚本。
 
+### 独立控制插件与媒体桥联测
+
+已准备独立副本后，将 WHALECALL_HTTP_MODULE 指向副本中经过核对的 `NapCat/plugins/napcat-plugin-koishi-rtc-qq/http.mjs`，WHALECALL_MEDIA_MODULE 指向同版本的 `bridge/daemon.mjs`。只在可信环境中运行，测试会导入控制插件的同目录入口和媒体服务代码。
+
+```powershell
+node --test tests/bridge.integration.mjs
+```
+
+该测试会启动本机临时 HTTP 服务，向控制插件传入虚构身份，给媒体桥注入模拟设备。音视频服务只返回模拟状态和空会话同步确认。测试使用随机令牌和临时端口，核对缺失授权、待机、切换账号、控制掉线和停用。不会运行 QQ 客户端、NapCat 主程序或原生音视频组件。通过测试后仍需验证真实加载和账号登录。
+
 ## Windows 实机预检
 
 1. 先核对 [KoishiRTC Windows 说明](https://github.com/Touch-Night/KoishiRTC/blob/debcea3aca035b6b81ea87fc380096ad77d4dbc8/docs/qq-windows.md)。上游尚未完成 Windows 实机验收。先在隔离的 Windows 用户会话或测试机中确认版本、依赖、控制桥和原生服务能启动，再准备音频线路。使用独立测试号，避免同号重复登录。设备未确认前不要拨打或接听。
