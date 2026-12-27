@@ -198,6 +198,7 @@ for (const [label,issue,attack,anonymousStart] of [
   attack(f);
   await until(()=>!f.status().active);
   assert.equal(f.status().issue,issue);
+  if(issue==='backlog') assert.equal(f.status().pressure,'playback');
   assert.equal(f.status().bufferedMs,0);
   assert.equal(f.clears(),1);
   assert.ok(!JSON.stringify(f.status()).includes('private-text'));
@@ -228,6 +229,56 @@ test('回复编号稍后才可用时，旧片段、重复确认和过期确认�
   f.send('response.canceled',{response_id:'r2',event_id:'ack-2'});
   await until(()=>f.status().phase==='listening');
   assert.equal(f.clears(),2);
+});
+
+test('模型快于播放时允许超过四秒待播，首帧立即送出且插话清空整段余音',async t=>{
+  const f=await connected(t);
+  f.output('started',1);
+  f.send(tts+'delta',{delta:sample(5000,960*12)});
+  await until(()=>f.outputFrames.length>0);
+  for(let i=0;i<8;i++) f.send(tts+'delta',{delta:sample(5000,960*48)});
+  f.output('done',1);
+  await until(()=>!f.status().active || f.status().phase==='listening');
+  assert.equal(f.status().issue,undefined);
+  assert.ok(f.status().bufferedMs>4000);
+  assert.ok(f.status().peakBufferedMs>=f.status().bufferedMs);
+  const before=f.outputFrames.length;
+  await until(()=>f.outputFrames.length>before+2);
+  assert.equal(f.voice.interrupt(),true);
+  assert.equal(f.status().bufferedMs,0);
+  const cut=f.outputFrames.length;
+  f.output('started',2);
+  f.send(tts+'delta',{delta:sample(-6000,960*3)});
+  f.output('done',2);
+  await until(()=>f.outputFrames.length===cut+3);
+  assert.ok(f.outputFrames.slice(cut).every(p=>p.readInt16LE(180)<-5000));
+  assert.equal(f.status().interruptions,1);
+});
+
+test('传输层上行积压时独立停止，不误报本机回播卡住',async t=>{
+  const f=await fakeSeed(t);
+  let ws;
+  const voice=new Realtime({...f.options,open:()=>ws=f.options.open()},
+    {write:()=>true,pending:()=>0,clear:()=>true});
+  t.after(()=>voice.stop());
+  voice.start();
+  await until(()=>voice.status().phase==='listening');
+  Object.defineProperty(ws,'bufferedAmount',{get:()=>9000});
+  voice.capture(Buffer.alloc(bytes));
+  assert.equal(voice.status().issue,'backlog');
+  assert.equal(voice.status().pressure,'upload');
+  assert.equal(voice.status().peakBufferedMs,0);
+});
+
+test('异常超长回复仍有内存上限，和本机播放停滞分别报告',async t=>{
+  const f=await connected(t);
+  f.output('started',1);
+  for(let i=0;i<17;i++)f.send(tts+'delta',{delta:sample(4000,960*100)});
+  await until(()=>!f.status().active);
+  assert.equal(f.status().issue,'backlog');
+  assert.equal(f.status().pressure,'queue');
+  assert.ok(f.status().peakBufferedMs<=30000);
+  assert.equal(f.status().bufferedMs,0);
 });
 
 test('连续播放 2 秒长句并同时收音，按音频时间轴播放且没有丢帧或积压',async t=>{

@@ -17,11 +17,12 @@ type Phase='idle'|'invalid'|'connecting'|'listening'|'responding'|'interrupting'
 export type VoiceState={
   phase:Phase; active:boolean; uploaded:number; dropped:number; bufferedMs:number;
   interruptions:number; firstPacketMs:number|null; connectMs:number|null;
+  peakBufferedMs:number; pressure?:'upload'|'queue'|'playback'|'history';
   issue?:'timeout'|'protocol'|'backlog'|ReturnType<typeof handshakeIssue>|ReturnType<typeof serviceIssue>;
   delivery?:Delivery; evaluating?:boolean; acknowledgments?:number;
 };
 export const voiceState=(phase:Phase):VoiceState=>({
-  phase, active:false, uploaded:0, dropped:0, bufferedMs:0, interruptions:0, firstPacketMs:null, connectMs:null,
+  phase, active:false, uploaded:0, dropped:0, bufferedMs:0, peakBufferedMs:0, interruptions:0, firstPacketMs:null, connectMs:null,
 });
 
 // Windows timers may wake on a ~16 ms tick. Keep an absolute audio clock:
@@ -64,7 +65,10 @@ function conflicts(a:Reply,b:Reply) {
   return !!((a.question && b.question && a.question!==b.question) ||
     (a.response && b.response && a.response!==b.response));
 }
-const maxFrames=200;
+// Generated speech can arrive much faster than realtime. This is a ceiling
+// (~2.88 MB of PCM), never a target. The bridge still accepts only 100 ms.
+const maxFrames=30000/frameMs;
+const blockedLimitMs=1500;
 
 // One instance owns exactly one cloud session. No retry, history or audio crosses this boundary.
 export class Realtime {
@@ -84,6 +88,7 @@ export class Realtime {
   private overlap?:Overlap;
   private sendClock=new Pacer();
   private playClock=new Pacer();
+  private blockedAt?:number;
   private turn?:Turn;
   private draining?:Reply;
   private canceling?:Reply;
@@ -146,7 +151,7 @@ export class Realtime {
     if (!this.state.active) return false;
     const ws=this.ws;
     if (!ws || ws.readyState!==WebSocket.OPEN) { this.stop('network'); return false; }
-    if (ws.bufferedAmount>8192) { this.stop('backlog'); return false; }
+    if (ws.bufferedAmount>8192) { this.backlog('upload'); return false; }
     try {
       ws.send(JSON.stringify({...packet,event_id:'event_'+(++this.serial)}));
       return true;
@@ -172,15 +177,28 @@ export class Realtime {
     if (this.input.length>3) { this.input.shift(); this.state.dropped++; }
   }
 
+  private backlog(source:NonNullable<VoiceState['pressure']>) {
+    this.state.pressure=source;
+    this.stop('backlog');
+  }
+
   private play(frames:Buffer[]) {
-    if (this.output.length+frames.length>maxFrames) { this.stop('backlog'); return; }
+    if (this.output.length+frames.length>maxFrames) { this.backlog('queue'); return; }
     for (const pcm of frames) this.output.push({pcm,ack:this.played?.frame()});
+    this.state.peakBufferedMs=Math.max(this.state.peakBufferedMs,this.output.length*frameMs);
     if (!this.output.length) return;
     this.playClock.pump(()=>{
       if (!this.output.length || !this.state.active) return false;
       const {pcm,ack}=this.output[0];
       const sent=this.overlap ? this.overlap.write(pcm,data=>this.out.write(data,ack)) : this.out.write(pcm,ack);
-      if (sent) this.output.shift();
+      if (sent) {
+        this.blockedAt=undefined;
+        this.output.shift();
+      } else if (this.state.active && this.output.length) {
+        const now=performance.now();
+        this.blockedAt??=now;
+        if (now-this.blockedAt>=blockedLimitMs) this.backlog('playback');
+      }
       return !!this.output.length;
     });
   }
@@ -190,7 +208,7 @@ export class Realtime {
     if (question) this.retired.add('q:'+question);
     if (event) this.retired.add('e:'+event);
     // Never forget an interrupted ID during a session.
-    if (this.retired.size>8192) this.stop('backlog');
+    if (this.retired.size>8192) this.backlog('history');
   }
 
   private retire() {
@@ -203,6 +221,7 @@ export class Realtime {
     this.overlap?.clear(true);
     this.played?.discard();
     this.playClock.reset();
+    this.blockedAt=undefined;
     this.output.length=0;
     this.out.clear();
   }

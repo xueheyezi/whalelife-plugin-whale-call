@@ -149,7 +149,8 @@ function snapshot(media) {
   const {received,sent,played,gaps,clearAckMs,playbackP95Ms,voice}=media.status();
   return {received,sent,played,gaps,clearAckMs,playbackP95Ms,phase:voice?.phase,
     interruptions:voice?.interruptions,connectMs:voice?.connectMs,firstPacketMs:voice?.firstPacketMs,
-    dropped:voice?.dropped,uploaded:voice?.uploaded,bufferedMs:voice?.bufferedMs};
+    dropped:voice?.dropped,uploaded:voice?.uploaded,bufferedMs:voice?.bufferedMs,
+    peakBufferedMs:voice?.peakBufferedMs,pressure:voice?.pressure};
 }
 
 export async function runConversation(media,parent,report,prepared,seconds=60) {

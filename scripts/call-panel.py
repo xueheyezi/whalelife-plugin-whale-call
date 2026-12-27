@@ -297,6 +297,9 @@ def start_dialogue():
                 'timeout':'语音服务超时，已停止',
                 'backlog':'音频积压，已停止',
             }.get(reason, 'AI 已停止' if cloud else '演练已结束')
+            if reason=='backlog':
+                status={'upload':'模型上行拥塞，已停止','queue':'待播音频超过上限，已停止',
+                        'playback':'本机播放持续受阻，已停止','history':'会话过长，已停止'}.get(last.get('pressure'),status)
             indicator.config(text=status)
             if sample:
                 detail = '发送 {} 帧，解码 {} 帧。\n测试已停止，不会重试。请关闭本窗口。'.format(
@@ -316,7 +319,7 @@ def start_dialogue():
                 detail += '\n请挂断并恢复设备。手机听感需单独确认。'
             message.config(text=detail)
             fields=('phase','reason','sent','played','received','interruptions','clearAckMs',
-                    'connectMs','firstPacketMs','dropped','uploaded','playbackP95Ms','gaps')
+                    'connectMs','firstPacketMs','dropped','uploaded','playbackP95Ms','gaps','peakBufferedMs','pressure')
             if sample:
                 fields+=('shapes','last','decoded','closed')
             log(json.dumps({name:last[name] for name in fields if name in last}))
