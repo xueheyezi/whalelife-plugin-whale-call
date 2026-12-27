@@ -94,6 +94,20 @@ npm run field
 
 若需要确认通话中的 QQ 是否真正接入 A/B 线路，可先设置环境变量 `WHALECALL_QQ_EXE` 为已核对的 `QQ.exe` 完整路径（需本机 `pwsh.exe` 与 `AudioDeviceCmdlets` 模块），再运行 `.\.artifacts\field\venv\Scripts\python.exe -I scripts\call-panel.py --check-qq`。该模式会自动启用 `--speech` 并轮询 `scripts/qq-routes.ps1`。`scripts/qq-routes.ps1` 仅只读检查 Windows 活动音频会话与端点静音/音量状态，不采集音频、不修改系统设备，也不读取 QQ 账号信息。小窗会在检测到 QQ 扬声器接入 `CABLE-A Input`、QQ 麦克风接入 `CABLE-B Output`（均未静音且音量大于 0）且无其他程序占用 `CABLE-B Output` 录音端后，才允许点击「开始测试」。
 
+### 手动通话测试入口
+
+准备好本机测试环境后，双击 [鲸语通话测试.cmd](鲸语通话测试.cmd)。程序会检查本项目的 KoishiRTC 副本版本及 A/B 格式，并使用当前唯一的普通 QQ 程序路径。它不会登录、接听、拨打或挂断电话。请使用独立测试号，按上文确认实际联系人与设备。
+
+| 选择 | 用途 | 需要密钥 | 本机限时 |
+| --- | --- | --- | --- |
+| 1 | 离线插话演练，固定两句台词 | 否 | 60 秒 |
+| 2 | 小雪鱼与豆包实时语音联调，可能计费 | 仅本次输入 | 30 秒 |
+| 0 | 退出 | 否 | 无 |
+
+第二项使用本机私有 `config/小雪鱼通话/persona.json` 中的名称与语气，以及 `realtime.json` 的音色和说话参数。仅用于本次手动测试，不更改正式插件的启用开关。详见[开通、授权和停止方法](docs/豆包实时语音开通.md)。没有授权或检测到线路异常时不启动。通话中失去线路检查会停止本次会话。预设和密钥不随 Git 分发。
+
+只做离线准备可运行 `pwsh -NoProfile -File scripts/voice-start.ps1 -Check`。只检查预设可运行 `node scripts/manual-seed.mjs --check`。两者均不需要密钥，不连接模型。配置了可信的媒体模块路径后，也可按下文说明设置 `WHALECALL_QQ_EXE`，以 `--seeduplex` 参数直接打开测试小窗。
+
 ### 本机插话演练
 
 这个模式使用 Windows 离线语音合成两句固定台词，复用鲸语的媒体桥、回声消除、重采样、实时会话和打断处理。它根据声音强度决定何时停播，不识别语义。不会读取 API Key、人格卡或聊天记录。只有通话双方同意测试时才使用。
