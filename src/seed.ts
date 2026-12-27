@@ -45,19 +45,56 @@ export function decodeAudio(data: unknown) {
   return Buffer.from(data,'base64');
 }
 
+export function handshakeIssue(code:number|undefined) {
+  switch(code) {
+    case 400: return 'request';
+    case 401: return 'auth';
+    case 403: return 'permission';
+    case 429: return 'rate';
+    default: return code && code>=500 && code<600 ? 'server' : 'network';
+  }
+}
+
+export function eventFailed(event:Record<string,unknown>) {
+  return Boolean(event.error) || (event.status_code!==undefined && event.status_code!==0);
+}
+
+// A single error code can cover several causes. Never expose provider text.
+export function serviceIssue(message:Record<string,unknown>) {
+  const nested=message.error && typeof message.error==='object'?message.error as Record<string,unknown>:{};
+  for(const field of [nested.message,nested.code,message.message,message.error]) {
+    if(typeof field!=='string')continue;
+    if(/\bInvalidSpeaker\b/.test(field))return 'speaker';
+    if(/\bExceededConcurrentDurationLimit\b/.test(field))return 'rate';
+  }
+  return 'service';
+}
+
 // Leave a short window for session.closed and late usage. Detach the audio consumer first.
-export function disconnect(socket:WebSocket) {
+export function disconnect(socket:WebSocket):Promise<boolean> {
   socket.removeAllListeners('message');
-  if (socket.readyState===WebSocket.CLOSED) return;
-  if (socket.readyState!==WebSocket.OPEN) { socket.terminate(); return; }
-  const timeout=setTimeout(()=>socket.terminate(),2500);
-  timeout.unref();
-  socket.once('close',()=>clearTimeout(timeout));
-  socket.on('message',data=>{
-    try {
-      if (JSON.parse(data.toString())?.type==='session.closed') socket.close();
-    } catch { socket.terminate(); }
+  if (socket.readyState!==WebSocket.OPEN) {
+    if (socket.readyState!==WebSocket.CLOSED) socket.terminate();
+    return Promise.resolve(false);
+  }
+  return new Promise(resolve=>{
+    let acknowledged=false;
+    const timeout=setTimeout(()=>{resolve(acknowledged);socket.terminate()},2500);
+    timeout.unref();
+    socket.once('close',()=>{
+      clearTimeout(timeout);
+      resolve(acknowledged);
+    });
+    socket.on('message',(data,binary)=>{
+      try {
+        const event=JSON.parse(data.toString());
+        if (!binary && event?.type==='session.closed') {
+          acknowledged=!eventFailed(event);
+          socket.close();
+        }
+      } catch { socket.terminate(); }
+    });
+    try { socket.send(JSON.stringify({type:'session.close',event_id:'event_close'})); }
+    catch { socket.terminate(); }
   });
-  try { socket.send(JSON.stringify({type:'session.close',event_id:'event_close'})); }
-  catch { socket.terminate(); }
 }

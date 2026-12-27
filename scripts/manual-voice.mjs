@@ -148,7 +148,8 @@ export async function monitorQQ(controller) {
 function snapshot(media) {
   const {received,sent,played,gaps,clearAckMs,playbackP95Ms,voice}=media.status();
   return {received,sent,played,gaps,clearAckMs,playbackP95Ms,phase:voice?.phase,
-    interruptions:voice?.interruptions,firstPacketMs:voice?.firstPacketMs,dropped:voice?.dropped};
+    interruptions:voice?.interruptions,connectMs:voice?.connectMs,firstPacketMs:voice?.firstPacketMs,
+    dropped:voice?.dropped,uploaded:voice?.uploaded,bufferedMs:voice?.bufferedMs};
 }
 
 export async function runConversation(media,parent,report,prepared,seconds=60) {

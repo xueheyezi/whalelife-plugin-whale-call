@@ -5,6 +5,20 @@ $project = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $project
 try {
     $python = (Resolve-Path -LiteralPath '.artifacts\field\venv\Scripts\python.exe').Path
+    if (!$Check) {
+        Write-Host ''
+        Write-Host '鲸语 · 通话测试'
+        Write-Host '  1   本机插话演练   60 秒 · 固定台词 · 不需要密钥'
+        Write-Host '  2   小雪鱼实时通话 30 秒 · 声音发送给豆包 · 可能计费'
+        Write-Host '  3   只测豆包连接   无需 QQ · 不发送语音 · 可能计费'
+        Write-Host '  0   退出'
+        $choice = Read-Host '请选择 1、2、3 或 0。请勿在此输入密钥'
+        if ($choice -notin '1','2','3') { exit 0 }
+        if ($choice -eq '3') {
+            & $python -I scripts/call-panel.py --probe
+            exit $LASTEXITCODE
+        }
+    }
     $source = (Resolve-Path -LiteralPath '.artifacts\field\KoishiRTC-source').Path
     $revision = & git.exe -C $source rev-parse HEAD
     if ($LASTEXITCODE -or $revision -ne 'debcea3aca035b6b81ea87fc380096ad77d4dbc8') {
@@ -22,13 +36,6 @@ try {
         exit $LASTEXITCODE
     }
 
-    Write-Host ''
-    Write-Host '鲸语 · 普通 QQ 手动接听'
-    Write-Host '  1   本机插话演练   60 秒 · 固定台词 · 不需要密钥'
-    Write-Host '  2   小雪鱼实时通话 30 秒 · 声音发送给豆包 · 可能计费'
-    Write-Host '  0   退出'
-    $choice = Read-Host '请选择 1、2 或 0。请勿在此输入密钥'
-    if ($choice -notin '1','2') { exit 0 }
     $mode = '--rehearse'
     if ($choice -eq '2') {
         & node.exe scripts/manual-seed.mjs --check

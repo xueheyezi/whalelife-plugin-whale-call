@@ -9,18 +9,19 @@ import { Microphone, Speaker } from './resample.ts';
 import { PlayedTurns, type Receipt } from './played.ts';
 import { Overlap, defaults, type Delivery } from './delivery.ts';
 import type { Prepared } from './persona.ts';
-import { createSession, decodeAudio, disconnect, type SeedOptions } from './seed.ts';
+import { createSession, decodeAudio, disconnect, eventFailed, handshakeIssue, serviceIssue, type SeedOptions } from './seed.ts';
 
 type Packet = Record<string,unknown>;
 type Output = { write:(pcm:Buffer,ack?:Receipt)=>boolean; clear:()=>boolean; pending:()=>number };
 type Phase='idle'|'invalid'|'connecting'|'listening'|'responding'|'interrupting'|'stopped'|'failed';
 export type VoiceState={
   phase:Phase; active:boolean; uploaded:number; dropped:number; bufferedMs:number;
-  interruptions:number; firstPacketMs:number|null; issue?:'timeout'|'network'|'service'|'protocol'|'backlog';
+  interruptions:number; firstPacketMs:number|null; connectMs:number|null;
+  issue?:'timeout'|'protocol'|'backlog'|ReturnType<typeof handshakeIssue>|ReturnType<typeof serviceIssue>;
   delivery?:Delivery; evaluating?:boolean; acknowledgments?:number;
 };
 export const voiceState=(phase:Phase):VoiceState=>({
-  phase, active:false, uploaded:0, dropped:0, bufferedMs:0, interruptions:0, firstPacketMs:null,
+  phase, active:false, uploaded:0, dropped:0, bufferedMs:0, interruptions:0, firstPacketMs:null, connectMs:null,
 });
 
 // Windows timers may wake on a ~16 ms tick. Keep an absolute audio clock:
@@ -71,6 +72,8 @@ export class Realtime {
   private out:Output;
   private ws?:WebSocket;
   private state=voiceState('idle');
+  private startedAt=0;
+  private shutdown=Promise.resolve(false);
   private serial=0;
   private deadline?:NodeJS.Timeout;
   private mic=new Microphone();
@@ -108,12 +111,17 @@ export class Realtime {
 
   start() {
     if (this.state.phase!=='idle') return;
+    this.startedAt=performance.now();
     this.state.phase='connecting';
     this.state.active=true;
     try {
       const ws=this.ws=this.config.open();
       this.arm(8500);
       ws.on('error',()=>this.stop('network'));
+      ws.once('unexpected-response',(_request,response)=>{
+        this.stop(handshakeIssue(response.statusCode));
+        response.destroy();
+      });
       ws.on('close',()=>this.stop('network'));
       ws.on('open',()=>{
         this.send(createSession(this.config.voice,this.instructions,this.config.delivery));
@@ -228,9 +236,11 @@ export class Realtime {
 
   private receive(msg:Packet) {
     if (typeof msg.type!=='string') throw Error();
-    if (msg.type==='error' || msg.type==='session.closed') { this.stop('service'); return; }
+    if (msg.type==='error' || msg.type==='session.closed') { this.stop(serviceIssue(msg)); return; }
     if (this.state.phase==='connecting') {
       if (msg.type!=='session.created') throw Error();
+      if (eventFailed(msg)) { this.stop(serviceIssue(msg)); return; }
+      this.state.connectMs=Math.round(performance.now()-this.startedAt);
       clearTimeout(this.deadline);
       this.state.phase='listening';
       return;
@@ -319,7 +329,7 @@ export class Realtime {
       }
       this.play(turn.speaker.push(decodeAudio(msg.delta)));
     } else if (msg.type==='response.output_audio.done') {
-      if (msg.error || (msg.status_code!==undefined && msg.status_code!==0)) this.played?.discard();
+      if (eventFailed(msg)) this.played?.discard();
       const frames=turn.speaker.push(Buffer.alloc(0),true);
       this.draining={question:turn.question,response:turn.response};
       this.retire();
@@ -344,8 +354,10 @@ export class Realtime {
     this.canceling=undefined;
     this.retired.clear();
     this.flush();
-    if (this.ws) disconnect(this.ws);
+    if (this.ws) this.shutdown=disconnect(this.ws);
     this.ws=undefined;
     return true;
   }
+
+  whenClosed(){return this.shutdown}
 }
