@@ -19,10 +19,13 @@ const signal=()=>new AbortController().signal;
 test('只验连接与正式通话的授权互不通用，停止和过期管道不准连接',async()=>{
   const probe={key:marker,probe:true,paid:true};
   const live={key:marker,peer:true,upload:true,paid:true};
+  const sample={key:marker,sample:true,paid:true};
   for (const [scope,body,allowed] of [
     ['probe',probe,true],['probe',live,false],['call',probe,false],
     ['probe',{...probe,paid:false},false],['probe',{...probe,upload:true},false],
     ['unknown',probe,false],
+    ['sample',sample,true],['sample',probe,false],['sample',live,false],
+    ['call',sample,false],['probe',sample,false],['sample',{...sample,paid:false},false],
   ]){
     const pipe=new PassThrough(),controller=new AbortController();
     const granted=confirmCloud(pipe,controller,500,scope);

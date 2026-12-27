@@ -321,7 +321,9 @@ export class Realtime {
     turn.response||=response;
     turn.question||=question;
     if (msg.type==='response.output_audio.delta') {
-      if (!response && !question) throw Error();
+      // Seeduplex can send IDs only on started. On this ordered socket the
+      // active turn owns subsequent anonymous PCM until done or cancellation.
+      if (!turn.response && !turn.question) throw Error();
       if (!turn.received) {
         turn.received=true;
         this.state.firstPacketMs=this.endOfSpeech===undefined ? null : Math.round(performance.now()-this.endOfSpeech);

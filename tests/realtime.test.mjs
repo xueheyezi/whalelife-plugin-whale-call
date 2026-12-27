@@ -75,7 +75,7 @@ test('全双工插话清空缓冲，确认前后迟到的旧语音、旧结束�
   f.output('delta',1,{delta:sample(6000,960*35)});
   await until(()=>f.outputFrames.length>0);
   assert.equal(f.status().phase,'responding');
-  assert.ok(f.status().firstPacketMs>=0);
+  assert.ok(Number.isInteger(f.status().firstPacketMs));
   f.voice.capture(probeFrame(2));
   await until(()=>f.times.length>0);
   f.send(asr+'started');
@@ -104,6 +104,39 @@ test('全双工插话清空缓冲，确认前后迟到的旧语音、旧结束�
   assert.equal(f.status().phase,'listening');
   assert.ok(!JSON.stringify(f.status()).includes('不应泄露'));
   assert.equal(f.events('response.cancel').length,1);
+});
+
+test('豆包只在开始事件给出编号，后续音频包沿用当前轮，取消或结束后不再播放',async t=>{
+  const f=await connected(t);
+  const chunk=value=>f.send(tts+'delta',{delta:sample(value,960)});
+  chunk(1000);
+  f.send(asr+'started',{item_id:'i'});
+  f.send(asr+'delta',{item_id:'i',delta:'测试'});
+  f.send(asr+'completed',{item_id:'i',transcript:'测试'});
+  f.send('response.output_text.delta',{delta:'你好'});
+  f.output('started',1);
+  f.send('response.output_text.done',{text:'你好'});
+  f.send(tts+'delta',{delta:sample(5000,1920)});
+  await until(()=>f.outputFrames.length || !f.status().active);
+  assert.equal(f.status().issue,undefined);
+  assert.equal(f.outputFrames.length,1);
+  assert.ok(Number.isInteger(f.status().firstPacketMs));
+  assert.equal(f.voice.interrupt(),true);
+  chunk(4000);
+  f.send('response.canceled',{response_id:'r1'});
+  chunk(4000);
+  f.output('started',1);
+  chunk(4000);
+  f.output('started',2);
+  f.output('delta',1,{delta:sample(4000,960)});
+  chunk(-6000);
+  chunk(-5000);
+  f.send(tts+'done');
+  chunk(4000);
+  await until(()=>f.outputFrames.length>=3 && f.status().phase==='listening');
+  await delay(60);
+  assert.equal(f.outputFrames.length,3);
+  assert.ok(f.outputFrames.slice(1).every(p=>p.readInt16LE(180)<-4500));
 });
 
 test('远端取消立即停止，手动清除已生成的余音不再发送取消指令',async t=>{
@@ -150,17 +183,18 @@ test('打断未确认时限时关闭，拒绝继续发送与复用',async t=>{
   assert.equal(f.sessions.length,1);
 });
 
-for (const [label,issue,attack] of [
+for (const [label,issue,attack,anonymousStart] of [
   ['模型拒绝请求','service',f=>f.send('error',{message:'private-text'})],
   ['非 PCM 数据','protocol',f=>f.output('delta',1,{delta:'!bad'})],
-  ['缺少回复身份','protocol',f=>f.send(tts+'delta',{delta:sample()})],
+  ['整轮缺少回复身份','protocol',f=>f.send(tts+'delta',{delta:sample()}),true],
   ['二进制帧','protocol',f=>f.sessions[0].socket.send(Buffer.from('private-text'))],
   ['断网','network',f=>f.sessions[0].socket.terminate()],
   ['播放积压','backlog',f=>{for(let n=0;n<5;n++) f.output('delta',1,{delta:sample(30,960*48)});}],
 ]) test(label+'时只停止本次模型会话，无敏感错误或重试',async t=>{
   const f=await connected(t);
   f.block(true);
-  f.output('started',1);
+  if(anonymousStart) f.send(tts+'started');
+  else f.output('started',1);
   attack(f);
   await until(()=>!f.status().active);
   assert.equal(f.status().issue,issue);

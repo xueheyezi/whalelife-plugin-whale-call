@@ -40,6 +40,8 @@ class CallPanel(unittest.TestCase):
                     self.stdout.write(json.dumps(healthy).encode())
                 elif mode=="--probe":
                     self.stdout.write(b'{"phase":"finished","reason":"verified","connectMs":148}\n')
+                elif mode=="--sample":
+                    self.stdout.write(b'{"phase":"finished","reason":"decoded","decoded":5,"uploaded":158}\n')
                 else:
                     self.stdout.write(b'{"phase":"finished","reason":"route","played":21,"interruptions":1,"connectMs":100,"firstPacketMs":180,"playbackP95Ms":79,"clearAckMs":4}\n')
                 self.stdout.seek(0)
@@ -52,13 +54,13 @@ class CallPanel(unittest.TestCase):
              patch("subprocess.Popen", Child), patch.object(window, "mainloop"), \
              patch.object(sys, "argv", [path, mode]), \
              patch.dict(os.environ, {"WHALECALL_MEDIA_MODULE": str(Path(__file__).resolve())}):
-            if mode=="--probe":
+            if mode in ("--probe","--sample"):
                 del os.environ["WHALECALL_MEDIA_MODULE"]
             panel = runpy.run_path(path)
             primary = panel["primary"]
             cloud = mode == "--seeduplex"
             self.assertEqual(primary["state"], "disabled")
-            if mode=="--probe":
+            if mode in ("--probe","--sample"):
                 self.assertTrue(panel["entry"]["show"])
                 panel["secret"].set(KEY)
                 panel["check"].invoke()
@@ -69,12 +71,12 @@ class CallPanel(unittest.TestCase):
                 window.after(400,window.quit)
                 window.tk.mainloop()
                 self.assertEqual(len(children),1)
-                self.assertEqual(children[0].cmd[-2:], ["scripts/manual-seed.mjs","--probe"])
+                self.assertEqual(children[0].cmd[-2:], ["scripts/manual-seed.mjs",mode])
                 self.assertNotIn(KEY,str(children[0].cmd))
-                self.assertEqual(json.loads(children[0].stdin.getvalue()),dict(probe=True,paid=True,key=KEY))
+                self.assertEqual(json.loads(children[0].stdin.getvalue()),{mode[2:]:True,"paid":True,"key":KEY})
                 self.assertEqual(panel["secret"].get(),"")
                 self.assertIn("确认关闭",panel["indicator"]["text"])
-                self.assertIn("148",panel["message"]["text"])
+                self.assertIn("148" if mode=="--probe" else "158",panel["message"]["text"])
                 self.assertNotIn(KEY,output.getvalue())
                 return
             if cloud:
@@ -133,6 +135,9 @@ class CallPanel(unittest.TestCase):
 
     def test_probe_does_not_launch_qq_monitor_or_media(self):
         self.exercise("--probe")
+
+    def test_sample_uses_its_own_authorization(self):
+        self.exercise("--sample")
 
     def test_cloud_requires_fresh_consent(self):
         self.exercise("--seeduplex")

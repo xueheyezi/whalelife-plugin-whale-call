@@ -17,7 +17,8 @@ from pathlib import Path
 
 project = Path(__file__).resolve().parent.parent
 node = shutil.which("node.exe")
-probe = sys.argv[1:] == ['--probe']
+sample = sys.argv[1:] == ['--sample']
+probe = sample or sys.argv[1:] == ['--probe']
 module = os.environ.get("WHALECALL_MEDIA_MODULE")
 if os.name != "nt" or not node or (not probe and (
         not module or not Path(module).is_absolute() or not Path(module).is_file())):
@@ -35,7 +36,7 @@ root.resizable(False,False)
 root.attributes('-topmost',True)
 root.after(5500,lambda:root.attributes('-topmost',False))
 proc=None
-if sys.argv[1:] not in ([], ['--speech'], ['--check-qq'], ['--rehearse'], ['--seeduplex'], ['--probe']):
+if sys.argv[1:] not in ([], ['--speech'], ['--check-qq'], ['--rehearse'], ['--seeduplex'], ['--probe'], ['--sample']):
     raise SystemExit("未知测试模式")
 drill = sys.argv[1:] == ['--rehearse']
 cloud = probe or sys.argv[1:] == ['--seeduplex']
@@ -132,7 +133,11 @@ def label(text,size=11,fg='#17364c',bold=False,pady=4):
         font=('Microsoft YaHei UI',size,'bold' if bold else 'normal'))
     l.pack(fill='x',pady=pady)
     return l
-if probe:
+if sample:
+    root.title('鲸语 · 豆包合成短句测试')
+    label('鲸语   /   豆包合成短句测试',15,bold=True)
+    label('单次 15 秒内  ·  不开麦克风或 QQ  ·  可能计费',10,'#905013')
+elif probe:
     root.title('鲸语 · 豆包连接自检')
     label('鲸语   /   豆包连接自检',15,bold=True)
     label('一次性验证  ·  不打开 QQ 或音频设备  ·  可能计费',10,'#905013')
@@ -162,6 +167,9 @@ if cloud:
     if probe:
         message.config(text='只发送通用会话指令、模型和音色参数。\n不发送语音、人格卡或聊天记录。\n服务确认会话后立即请求关闭，不会自动重试。')
         check.config(text='同意用本次密钥创建并关闭一个测试会话')
+    if sample:
+        message.config(text='只发送电脑合成的「鲸语测试。一，二。」和通用指令。\n不读取人格或聊天记录，不播放或保存声音。\n仅报告事件类别、字段类型及计数，不自动重试。')
+        check.config(text='同意将上述合成短句发送给豆包，检查语音回复')
     label('豆包语音 API Key   ·   仅本次使用',10,'#45617a')
     secret = tk.StringVar()
     entry = tk.Entry(body,show='●',textvariable=secret,exportselection=False,
@@ -204,7 +212,7 @@ def start_dialogue():
     global proc
     messages = queue.SimpleQueue()
     mode = '--seeduplex' if cloud else '--rehearse'
-    command = ([node, 'scripts/manual-seed.mjs', '--probe'] if probe else
+    command = ([node, 'scripts/manual-seed.mjs', '--sample' if sample else '--probe'] if probe else
                [node, 'scripts/manual-voice.mjs', mode, '--confirmed-test-peer'])
     proc = subprocess.Popen(
         command,
@@ -212,7 +220,8 @@ def start_dialogue():
         creationflags=subprocess.CREATE_NO_WINDOW)
     if cloud:
         try:
-            grant = dict(probe=checked.get()) if probe else dict(peer=checked.get(), upload=checked.get())
+            grant = ({'sample' if sample else 'probe':checked.get()} if probe else
+                     dict(peer=checked.get(), upload=checked.get()))
             grant.update(paid=billing.get(), key=secret.get())
             proc.stdin.write((json.dumps(grant)+'\n').encode('ascii'))
             grant.clear()
@@ -242,6 +251,9 @@ def start_dialogue():
     if probe:
         indicator.config(text='正在验证会话并等待关闭确认…')
         message.config(text='已提交本次连接请求。密钥输入框已清空。\n不发送音频，结束后不会自动发起通话。')
+        if sample:
+            indicator.config(text='正在用合成短句检查语音回复…')
+            message.config(text='密钥输入框已清空。本次只发送固定合成短句和静音。\n无需说话，不会在本机播放回复。')
 
     def read_events():
         for line in proc.stdout:
@@ -269,6 +281,7 @@ def start_dialogue():
                 'consent':'缺少本次授权或密钥格式有误',
                 'media':'媒体连接中断，已停止',
                 'verified':'会话创建成功，服务已确认关闭',
+                'decoded':'已成功解码豆包语音，服务已确认关闭',
                 'unconfirmed':'未收到完整的关闭确认，请核对控制台用量',
                 'user':'已取消自检' if probe else 'AI 已停止' if cloud else '演练已结束',
                 'preset':'无法读取本机声音预设',
@@ -285,7 +298,10 @@ def start_dialogue():
                 'backlog':'音频积压，已停止',
             }.get(reason, 'AI 已停止' if cloud else '演练已结束')
             indicator.config(text=status)
-            if probe:
+            if sample:
+                detail = '发送 {} 帧，解码 {} 帧。\n测试已停止，不会重试。请关闭本窗口。'.format(
+                    last.get('uploaded',0),last.get('decoded',0))
+            elif probe:
                 detail = ('创建会话耗时 {} 毫秒。\n只验证连接，语音和手机听感仍需通话实测。'.format(last['connectMs'])
                           if reason=='verified' else '本次自检已结束，没有自动重试。\n请核对提示和控制台状态。')
             else:
@@ -301,6 +317,8 @@ def start_dialogue():
             message.config(text=detail)
             fields=('phase','reason','sent','played','received','interruptions','clearAckMs',
                     'connectMs','firstPacketMs','dropped','uploaded','playbackP95Ms','gaps')
+            if sample:
+                fields+=('shapes','last','decoded','closed')
             log(json.dumps({name:last[name] for name in fields if name in last}))
             cancel.config(state='normal',text='关闭',command=lambda: finish('closed'))
             return
@@ -378,7 +396,7 @@ def launch():
         cwd=project,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW)
     log('test-started')
     root.after(120,done)
-action = '只测连接' if probe else '连接豆包 · 30 秒' if cloud else '开始演练' if drill else '开始测试'
+action = '发送合成短句' if sample else '只测连接' if probe else '连接豆包 · 30 秒' if cloud else '开始演练' if drill else '开始测试'
 primary=button(action,launch,'#087779','white')
 if cloud:
     secret.trace_add('write',enable)
