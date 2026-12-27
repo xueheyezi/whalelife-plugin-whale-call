@@ -1,0 +1,215 @@
+/*! Copyright (c) 2026 xueheyezi and WhaleCall contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+import {EventEmitter} from 'node:events';
+import {createInterface} from 'node:readline';
+import {spawn} from 'node:child_process';
+import {fileURLToPath,pathToFileURL} from 'node:url';
+import {setTimeout as delay} from 'node:timers/promises';
+import {checkCables,exercise,speechTestFrames} from './cable-check.mjs';
+import {rmsDb} from '../src/pcm.ts';
+import {defaults} from '../src/delivery.ts';
+
+const asr='conversation.item.input_audio_transcription.';
+const tts='response.output_audio.';
+
+// In-process transport for the production Realtime client. It detects sound
+// levels only. Replies are fixed local PCM, never a recording of the caller.
+class Drill extends EventEmitter {
+  readyState=0;
+  bufferedAmount=0;
+  hot=0;
+  quiet=0;
+  talking=false;
+  question=0;
+  reply=null;
+  replied=0;
+
+  constructor(clips) {
+    super();
+    this.clips=clips;
+    queueMicrotask(()=>{
+      if(this.readyState!==0)return;
+      this.readyState=1;
+      this.emit('open');
+    });
+  }
+
+  packet(type,fields={}) {
+    queueMicrotask(()=>{
+      if(this.readyState===1)this.emit('message',JSON.stringify({type,...fields}),false);
+    });
+  }
+
+  send(json) {
+    const msg=JSON.parse(json);
+    if(msg.type==='session.create') return this.packet('session.created');
+    if(msg.type==='session.close') return this.packet('session.closed');
+    if(msg.type==='response.cancel') {
+      const ids=this.reply?.ids;
+      this.reply=null;
+      return this.packet('response.canceled',{...ids,event_id:'cancel'+msg.event_id});
+    }
+    if(msg.type!=='input_audio_buffer.append')throw Error('未知演练事件');
+    const pcm=Buffer.from(msg.audio,'base64');
+    if(pcm.length!==640)throw Error('演练帧长错误');
+    const active=rmsDb(pcm)>=(this.talking?-47:-39);
+    this.hot=active?this.hot+1:0;
+    this.quiet=active?0:this.quiet+1;
+    if(!this.talking && this.hot>=5) {
+      this.talking=true;
+      const item_id='q'+(++this.question);
+      this.packet(asr+'started',{item_id});
+      this.packet(asr+'delta',{item_id,delta:'演练'});
+    }
+    if(this.talking && this.quiet>=14) {
+      this.talking=false;
+      const item_id='q'+this.question;
+      this.packet(asr+'completed',{item_id});
+      const ids={question_id:item_id,response_id:'r'+this.question};
+      const pcm=this.clips[this.replied++%this.clips.length];
+      this.reply={ids,pcm,offset:0};
+      this.packet(tts+'started',ids);
+    }
+    // A short head start, then 20 ms per incoming frame. Exercise real
+    // response.cancel handling while the first reply is still in flight.
+    if(this.reply) {
+      const {ids,pcm,offset}=this.reply;
+      const chunk=pcm.subarray(offset,offset+(offset===0?3840:960));
+      this.packet(tts+'delta',{...ids,delta:chunk.toString('base64')});
+      this.reply.offset+=chunk.length;
+      if(this.reply.offset===pcm.length) {
+        this.packet(tts+'done',ids);
+        this.reply=null;
+      }
+    }
+  }
+
+  close() {
+    if(this.readyState===3)return;
+    this.readyState=3;
+    this.reply=null;
+    this.emit('close');
+  }
+
+  terminate(){this.close()}
+}
+
+export function rehearsal(clips) {
+  if(!Array.isArray(clips) || clips.length!==2 ||
+    clips.some(clip=>!Buffer.isBuffer(clip) || clip.length%2 || clip.length<960 || clip.length>480000))
+    throw Error('需要两段本机演练语音');
+  return {voice:'offline',delivery:{...defaults,interruption:'balanced'},open:()=>new Drill(clips)};
+}
+
+export function watchRoutes(stream,controller,{startup=7000,expiry=1200}={}) {
+  const {signal}=controller;
+  return new Promise((resolve,reject)=>{
+    if(signal.aborted)return reject(signal.reason);
+    const lines=createInterface({input:stream,crlfDelay:Infinity});
+    const fail=()=>controller.abort('route');
+    const expire=()=>controller.abort('monitor');
+    let timer=setTimeout(expire,startup);
+    signal.addEventListener('abort',()=>{
+      clearTimeout(timer);
+      lines.close();
+      reject(Error('QQ 线路检查已停止'));
+    },{once:true});
+    lines.once('close',fail);
+    lines.once('error',fail);
+    lines.on('line',line=>{
+      if(signal.aborted)return;
+      try {
+        const state=JSON.parse(line);
+        if(state.speaker!=='ready' || state.mic!=='ready' || state.stable!==true ||
+           state.otherCapture!==false || state.otherPlayback!==false)return fail();
+        clearTimeout(timer);
+        timer=setTimeout(expire,expiry);
+        resolve();
+      } catch {fail()}
+    });
+  });
+}
+
+export async function monitorQQ(controller) {
+  controller.signal.throwIfAborted();
+  const path=fileURLToPath(new URL('./qq-routes.ps1',import.meta.url));
+  const monitor=spawn('pwsh.exe',['-NoProfile','-NonInteractive','-File',path,'-Watch'],
+    {windowsHide:true,stdio:['ignore','pipe','ignore']});
+  const stop=()=>controller.abort('monitor');
+  monitor.once('error',stop);
+  monitor.once('exit',stop);
+  controller.signal.addEventListener('abort',()=>monitor.kill(),{once:true});
+  await watchRoutes(monitor.stdout,controller);
+}
+
+function snapshot(media) {
+  const {received,sent,played,gaps,clearAckMs,playbackP95Ms,voice}=media.status();
+  return {received,sent,played,gaps,clearAckMs,playbackP95Ms,phase:voice?.phase,
+    interruptions:voice?.interruptions,firstPacketMs:voice?.firstPacketMs,dropped:voice?.dropped};
+}
+
+export async function runConversation(media,signal,report,prepared) {
+  signal.throwIfAborted();
+  if(!media.startVoice(prepared))throw Error('语音会话未就绪');
+  const start=performance.now();
+  let summary=snapshot(media);
+  const stop=()=>{summary=snapshot(media);media.stopVoice()};
+  signal.addEventListener('abort',stop,{once:true});
+  try {
+    while(!signal.aborted){
+      const state=media.status();
+      if(state.phase!=='ready' || !state.voice?.active)throw Error('通话或语音连接中断');
+      const remaining=Math.ceil(60-(performance.now()-start)/1000);
+      if(remaining<=0){stop();break}
+      report({...snapshot(media),remaining});
+      await delay(150,undefined,{signal}).catch(error=>{if(!signal.aborted)throw error});
+    }
+    return summary;
+  } finally {
+    signal.removeEventListener('abort',stop);
+    media.stopVoice();
+  }
+}
+
+async function main(){
+  if(process.argv.length!==4 || process.argv[2]!=='--rehearse' ||
+     process.argv[3]!=='--confirmed-test-peer' || process.stdin.isTTY)
+    throw Error('请通过演练小窗核对设备和测试对象');
+  const controller=new AbortController();
+  const {signal}=controller;
+  const stop=()=>controller.abort('user');
+  process.stdin.once('data',stop);
+  process.stdin.once('end',stop);
+  process.stdin.once('error',stop);
+  process.once('SIGINT',stop);
+  const report=data=>console.log(JSON.stringify(data));
+  try {
+    report({phase:'preparing'});
+    await monitorQQ(controller);
+    signal.throwIfAborted();
+    const {module,createAudioBackend,routes}=await checkCables();
+    signal.throwIfAborted();
+    const {createDaemon}=await import(module);
+    const clips=await Promise.all(['first','next'].map(phrase=>speechTestFrames(phrase)));
+    signal.throwIfAborted();
+    const conversation={model:rehearsal(clips),run:media=>runConversation(media,signal,report)};
+    const result=await exercise(createDaemon,createAudioBackend,routes,{manual:true,signal,conversation});
+    report({...result,phase:'finished',reason:signal.reason??'limit'});
+  } catch {
+    if(!signal.aborted)throw Error('演练未完成');
+    report({phase:'finished',reason:signal.reason});
+  } finally {
+    controller.abort('done');
+    process.stdin.destroy();
+    process.off('SIGINT',stop);
+  }
+}
+
+if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
+  main().catch(()=>{
+    console.log(JSON.stringify({phase:'failed'}));
+    process.exitCode=1;
+  });
+}

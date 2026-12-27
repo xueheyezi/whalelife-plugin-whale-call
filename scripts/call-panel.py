@@ -7,6 +7,8 @@ import ctypes
 import json
 import math
 import sys
+import queue
+import threading
 import os
 import shutil
 import subprocess
@@ -31,7 +33,10 @@ root.resizable(False,False)
 root.attributes('-topmost',True)
 root.after(5500,lambda:root.attributes('-topmost',False))
 proc=None
-watch=sys.argv[1:]==['--check-qq']
+if sys.argv[1:] not in ([], ['--speech'], ['--check-qq'], ['--rehearse']):
+    raise SystemExit("未知测试模式")
+drill = sys.argv[1:] == ['--rehearse']
+watch = drill or sys.argv[1:] == ['--check-qq']
 speech=watch or sys.argv[1:]==['--speech']
 monitor=None
 last_state=None
@@ -44,7 +49,10 @@ def check_routes():
     global monitor,last_state,verified
     if proc is not None:return
     if monitor is None:
-        monitor=subprocess.Popen(['pwsh.exe','-NoProfile','-NonInteractive','-File',str(project/'scripts'/'qq-routes.ps1')],
+        command = ['pwsh.exe','-NoProfile','-NonInteractive','-File',str(project/'scripts'/'qq-routes.ps1')]
+        if drill:
+            command.append('-Preview')
+        monitor=subprocess.Popen(command,
             cwd=project,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
         root.after(250,check_routes)
         return
@@ -62,9 +70,14 @@ def check_routes():
     names={'idle':'未检测到','muted':'已静音','other':'使用了其他设备','ready':'已接入','multiple':'多个会话','unsafe':'线路不安全'}
     a=names.get(state.get('speaker'),'无法检查')
     b=names.get(state.get('mic'),'无法检查')
-    verified=state=={'speaker':'ready','mic':'ready','otherCapture':False}
+    required={'speaker':'ready','mic':'ready','otherCapture':False}
+    if drill:
+        required.update(stable=True,otherPlayback=False)
+    verified=state==required
     info='QQ 扬声器    '+a+'      QQ 麦克风    '+b
     if state.get('otherCapture'):info+='\n还有其他程序正在读取 B 线'
+    if state.get('otherPlayback'):info+='\n还有其他程序正在向 A 线播放声音'
+    if drill and a==b=='已接入' and not state.get('stable'):info+='\n无法核实会话，请重新接入线路'
     indicator.config(text=info,fg='#126668' if verified else '#905013')
     enable()
     root.after(650,check_routes)
@@ -104,8 +117,8 @@ def label(text,size=11,fg='#17364c',bold=False,pady=4):
         font=('Microsoft YaHei UI',size,'bold' if bold else 'normal'))
     l.pack(fill='x',pady=pady)
     return l
-label('鲸语   /   QQ 线路测试',15,bold=True)
-label('只限约好的测试通话  ·  不录音  ·  不接入 AI',10,'#45617a')
+label('鲸语   /   ' + ('插话演练' if drill else 'QQ 线路测试'),15,bold=True)
+label('固定台词  ·  仅本机处理  ·  最长 60 秒' if drill else '只限约好的测试通话  ·  不录音  ·  不接入 AI',10,'#45617a')
 label('电脑 QQ 扬声器      CABLE-A Input\n电脑 QQ 麦克风      CABLE-B Output',12,'#126668',True,9)
 message=label('接通前请先用硬件静音电脑实体麦克风。\n接通后，在 QQ 通话窗口把鼠标放在麦克风图标上，\n打开音频设置，选好上面两项。手机音量先调低。')
 check=tk.Checkbutton(body,variable=checked,text='已核对通话对象和 A/B 线路，同意发送两声提示音',
@@ -114,6 +127,10 @@ check=tk.Checkbutton(body,variable=checked,text='已核对通话对象和 A/B �
 if speech:
     check.config(text='已核对对象和线路，同意发送「鲸语测试，一，二」')
     message.config(text='先确认 QQ 的虚拟麦克风已打开，手机音量适中。\n点击后稍等两秒，对着手机说一句话，然后停下来听。\n本机只测 A/B 音量，不保存语音。')
+if drill:
+    root.title('鲸语 · 插话演练')
+    check.config(text='已核对双方身份、设备和通话意愿，同意演练')
+    message.config(text='接通前请先用硬件静音电脑实体麦克风。\n待两条线路都接入，点击开始。听到较长回复时，\n试着插一句话。结束时先点停止，再挂断电话。')
 if watch:
     indicator=label('正在检查 QQ 音频线路…',10,bold=True)
     root.after(80,check_routes)
@@ -137,6 +154,72 @@ def finish(answer):
     end_meter()
     log(answer)
     root.destroy()
+def start_drill():
+    global proc
+    messages = queue.SimpleQueue()
+    proc = subprocess.Popen(
+        [node, 'scripts/manual-voice.mjs', '--rehearse', '--confirmed-test-peer'],
+        cwd=project, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW)
+    check.pack_forget()
+    primary.pack_forget()
+    def stop_drill():
+        cancel.config(state='disabled',text='正在停止…')
+        try:
+            proc.stdin.write(b'stop\n')
+            proc.stdin.flush()
+        except OSError:
+            pass
+        root.after(3500, lambda: finish('user-stop') if proc.poll() is None else None)
+
+    cancel.config(text='停止演练',command=stop_drill)
+    indicator.config(text='正在复核 QQ 线路并准备本机语音…')
+    message.config(text='请等到显示「正在听」再说话。\n通话结束或设备变化时，请立即点停止。\n小窗无法核实账号或代替你挂断。')
+
+    def read_events():
+        for line in proc.stdout:
+            try:
+                data = json.loads(line)
+                if isinstance(data, dict):
+                    messages.put(data)
+            except ValueError:
+                break
+        messages.put(None)
+
+    def refresh():
+        last = None
+        while not messages.empty():
+            event = messages.get()
+            if event is None:
+                break
+            last = event
+        if last and last.get('phase') == 'finished':
+            reason = last.get('reason')
+            status = {'limit':'已到 60 秒，演练结束','route':'QQ 线路有变化或被占用，已停止',
+                      'monitor':'无法持续核对 QQ 线路，已停止'}.get(reason, '演练已结束')
+            indicator.config(text=status)
+            message.config(text='本机播放回执 {} 帧，检测到 {} 次打断。\n请挂断并恢复 QQ 设备。\n手机听感需要你单独确认。'.format(
+                last.get('played',0), last.get('interruptions',0)))
+            log(json.dumps(last))
+            cancel.config(state='normal',text='关闭',command=lambda: finish('closed'))
+            return
+        if last and last.get('phase') in ('listening','responding','interrupting'):
+            playing = last['phase']=='responding'
+            indicator.config(text='{}    ·    余 {} 秒    ·    打断 {} 次'.format(
+                '正在说' if playing else '正在听',last['remaining'],last['interruptions']))
+            message.config(text='现在对手机说一句「等一下」，然后停下来听。\n留意旧句子是否停下，接着换成下一句。\n只按声音强弱检测插话，不识别说话内容。' if playing else
+                           '请对着手机说「你好」，然后等我接话。\n有较长回复时，可以插话试试。\n完成后先点「停止演练」，再挂断电话。')
+        if proc.poll() is not None and messages.empty() and not reader.is_alive():
+            indicator.config(text='演练中断，已停止',fg='#905013')
+            message.config(text='请先挂断，再核对线路和本机语音包。\n没有自动重试。')
+            cancel.config(state='normal',text='关闭',command=lambda: finish('closed'))
+            return
+        root.after(100, refresh)
+
+    reader = threading.Thread(target=read_events,daemon=True)
+    reader.start()
+    root.after(100,refresh)
+
 def done():
     if proc.poll() is None:
         root.after(120,done)
@@ -169,6 +252,9 @@ def done():
 def launch():
     global proc,meter
     if not checked.get() or proc is not None or (watch and not verified):return
+    if drill:
+        start_drill()
+        return
     if speech:
         try:
             meter=start_meter()
@@ -187,7 +273,7 @@ def launch():
         cwd=project,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW)
     log('test-started')
     root.after(120,done)
-primary=button('开始测试',launch,'#087779','white')
+primary=button('开始演练' if drill else '开始测试',launch,'#087779','white')
 primary.config(state='disabled')
 cancel=button('取消 / 找不到设备',lambda:finish('cancelled'),'#e0eaf3','#19405b')
 root.protocol('WM_DELETE_WINDOW',lambda:finish('closed'))

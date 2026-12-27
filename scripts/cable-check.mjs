@@ -66,18 +66,25 @@ export function receiveProbe(i) {
   return pcm;
 }
 
-// Only this fixed, local test phrase can be synthesized. Nothing goes to the
-// system speakers, a speech provider or a file.
-export async function speechTestFrames() {
+// Fixed, local prompts only. The selected phrase never comes from the caller.
+const phrases={
+  test:'鲸语测试。一，二。',
+  first:'喂，听见啦。你可以在我说话的时候插一句，试试我能不能停下来。',
+  next:'好呀，我在听。你接着说吧。',
+};
+
+export async function speechTestFrames(which='test') {
+  if(!Object.hasOwn(phrases,which))throw Error('未知测试短句');
+  const rate=which==='test'?48000:24000;
   const command=String.raw`$ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Speech
 $voice=[System.Speech.Synthesis.SpeechSynthesizer]::new()
 $buffer=[IO.MemoryStream]::new()
 try {
  $voice.SelectVoice('Microsoft Huihui Desktop')
- $format=[System.Speech.AudioFormat.SpeechAudioFormatInfo]::new(48000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+ $format=[System.Speech.AudioFormat.SpeechAudioFormatInfo]::new(${rate}, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
  $voice.SetOutputToAudioStream($buffer,$format)
- $voice.Speak('鲸语测试。一，二。')
+ $voice.Speak('${phrases[which]}')
  $voice.SetOutputToNull()
  $buffer.WriteTo([Console]::OpenStandardOutput())
 }finally{$buffer.Dispose();$voice.Dispose()}`;
@@ -91,6 +98,12 @@ try {
   const output=Buffer.alloc(Math.ceil(pcm.length/bytes)*bytes);
   const gain=Math.min(2,9000/peak);
   for(let i=0;i<pcm.length;i+=2) output.writeInt16LE(Math.round(gain*pcm.readInt16LE(i)),i);
+  if(which!=='test') {
+    let first=0,last=pcm.length;
+    while(first<last && Math.abs(output.readInt16LE(first))<80)first+=2;
+    while(last>first && Math.abs(output.readInt16LE(last-2))<80)last-=2;
+    return output.subarray(Math.max(0,first-960),last+1920);
+  }
   return Array.from({length:output.length/bytes},(_,i)=>output.subarray(i*bytes,(i+1)*bytes));
 }
 
@@ -148,7 +161,9 @@ export async function manualProbe(media,raw,clean,clock={now:()=>performance.now
   throw Error('A 线未收到足够的持续信号，未发声。请核对手机麦克风、QQ 扬声器和通话状态');
 }
 
-async function exercise(createDaemon,createAudioBackend,routes,manual=false,signal,speech) {
+export async function exercise(createDaemon,createAudioBackend,routes,options={}) {
+  const {manual=false,signal,speech,conversation}=options;
+  if(conversation && (!manual || !signal || speech))throw Error('通话实测需单独确认');
   const token=randomBytes(32).toString('hex');
   const account={platform:'onebot',selfId:'10000001'};
   const call={id:'lab:0:probe',kind:'direct',state:'connected',muted:false,direction:'incoming',targetId:'10000002'};
@@ -163,7 +178,9 @@ async function exercise(createDaemon,createAudioBackend,routes,manual=false,sign
     if (manual && list.length>=50) list.shift();
     if (list.length<120) list.push({ms:Math.round(performance.now()-start),db:rmsDb(pcm)});
   };
-  const stop=()=>media?.close();
+  const stop=()=>{
+    if (!conversation || !media?.status().voice?.active) media?.close();
+  };
   signal?.addEventListener('abort',stop,{once:true});
   audio.on('audio',f=>sample(raw,f.data));
   audio.on('error',()=>{failed=true});
@@ -198,13 +215,15 @@ async function exercise(createDaemon,createAudioBackend,routes,manual=false,sign
   }
   try {
     const {port}=await daemon.start();
-    media=new Media({...lines,token,port},account.selfId,call.targetId,pcm=>sample(a,pcm));
+    media=new Media({...lines,token,port},account.selfId,call.targetId,
+      conversation?undefined:pcm=>sample(a,pcm),conversation?.model);
     await peer?.start();
     signal?.throwIfAborted();
     media.sync({boot:'lab',call:'probe',direction:'incoming'});
     const until=performance.now()+8000;
     while(media.status().phase==='checking' && performance.now()<until) await wait(25);
     if (media.status().phase!=='ready') throw Error('本机媒体服务未收到第一帧 '+media.status().phase);
+    if(conversation)return await conversation.run(media,signal);
     await wait(200);
     if(manual){
       raw.length=a.length=0;
@@ -230,19 +249,25 @@ async function exercise(createDaemon,createAudioBackend,routes,manual=false,sign
   }
 }
 
-async function main() {
-  const mode=process.argv[2];
+export async function checkCables() {
   const path=process.env.WHALECALL_MEDIA_MODULE;
-  if (!path || process.platform!=='win32' || !['--check','--test-ab','--manual-call'].includes(mode))
-    throw Error('在 Windows 上指定已核实的 WHALECALL_MEDIA_MODULE，再选 --check、--test-ab 或 --manual-call。');
-  if(mode==='--manual-call' && process.argv[3]!=='--confirmed-test-peer')
-    throw Error('仅限手动接通并确认测试对象、A/B 路由后使用。');
+  if (!path || process.platform!=='win32')throw Error('在 Windows 上指定已核实的 WHALECALL_MEDIA_MODULE。');
   const module=pathToFileURL(path);
   const {createAudioBackend}=await import(new URL('./audio/index.mjs',module));
   const source=createAudioBackend({backend:'portaudio',python});
   const routes=cables(await source.listDevices());
   await promisify(execFile)(python,['-I','-c',verify],{windowsHide:true,timeout:8000})
     .catch(()=>{throw Error('请核对 A/B 的默认设备分配与 48 kHz 单声道支持。')});
+  return {module,createAudioBackend,routes};
+}
+
+async function main() {
+  const mode=process.argv[2];
+  if (!['--check','--test-ab','--manual-call'].includes(mode))
+    throw Error('请选择 --check、--test-ab 或 --manual-call。');
+  if(mode==='--manual-call' && process.argv[3]!=='--confirmed-test-peer')
+    throw Error('仅限手动接通并确认测试对象、A/B 路由后使用。');
+  const {module,createAudioBackend,routes}=await checkCables();
   console.log('A/B 已通过设备、方向及 48 kHz 单声道检查。');
   if(mode==='--test-ab' || mode==='--manual-call'){
     const {createDaemon}=await import(module);
@@ -256,7 +281,7 @@ async function main() {
     try {
       const speech=panel && process.argv[5]==='--speech'?await speechTestFrames():undefined;
       abort.signal.throwIfAborted();
-      await exercise(createDaemon,createAudioBackend,routes,mode==='--manual-call',abort.signal,speech);
+      await exercise(createDaemon,createAudioBackend,routes,{manual:mode==='--manual-call',signal:abort.signal,speech});
     } finally {
       if(panel) process.stdin.destroy();
     }
