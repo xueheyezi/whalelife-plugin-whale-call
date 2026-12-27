@@ -1,0 +1,114 @@
+"""Exercise the hidden panel with simulated child processes and a dummy key."""
+import io
+import json
+import os
+import runpy
+import subprocess
+import sys
+import tkinter as tk
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+KEY = "dummy-voice-credential-for-ui-test"
+
+
+class CallPanel(unittest.TestCase):
+    def exercise(self, mode):
+        window = tk.Tk()
+        window.withdraw()
+        def teardown():
+            for token in window.tk.call("after", "info"):
+                window.after_cancel(token)
+            window.destroy()
+
+        self.addCleanup(teardown)
+        children = []
+        output = io.StringIO()
+        healthy = dict(speaker="ready", mic="ready", stable=True,
+                       otherCapture=False, otherPlayback=False)
+
+        class Child:
+            def __init__(self, cmd, **kwargs):
+                self.cmd = cmd
+                self.stdin = io.BytesIO()
+                children.append(self)
+                self.stdout = io.BytesIO()
+                if cmd[0] == "pwsh.exe":
+                    self.stdout.write(json.dumps(healthy).encode())
+                else:
+                    self.stdout.write(b'{"phase":"finished","reason":"route","played":21,"interruptions":1}\n')
+                self.stdout.seek(0)
+
+            def poll(self):
+                return 0
+
+        path = str(ROOT / "scripts" / "call-panel.py")
+        with redirect_stdout(output), patch("tkinter.Tk", return_value=window), \
+             patch("subprocess.Popen", Child), patch.object(window, "mainloop"), \
+             patch.object(sys, "argv", [path, mode]), \
+             patch.dict(os.environ, {"WHALECALL_MEDIA_MODULE": str(Path(__file__).resolve())}):
+            panel = runpy.run_path(path)
+            primary = panel["primary"]
+            cloud = mode == "--seeduplex"
+            self.assertEqual(primary["state"], "disabled")
+            if cloud:
+                self.assertTrue(panel["entry"]["show"])
+                panel["secret"].set(KEY)
+                panel["check"].invoke()
+                panel["accept"].invoke()
+                self.assertEqual(primary["state"], "disabled")
+                panel["check"].deselect()
+                panel["accept"].deselect()
+            panel["check_routes"]()
+            panel["check_routes"]()
+            self.assertEqual(children[0].cmd[-1], "-Preview")
+            panel["check"].invoke()
+            if cloud:
+                self.assertEqual(primary["state"], "disabled")
+                panel["accept"].invoke()
+                self.assertEqual(primary["state"], "normal")
+                healthy["mic"] = "muted"
+                panel["check_routes"]()
+                panel["check_routes"]()
+                self.assertFalse(panel["checked"].get())
+                self.assertFalse(panel["billing"].get())
+                healthy["mic"] = "ready"
+                panel["check_routes"]()
+                panel["check_routes"]()
+                self.assertEqual(primary["state"], "disabled")
+                panel["check"].invoke()
+                panel["accept"].invoke()
+                panel["secret"].set("bad")
+                self.assertEqual(primary["state"], "disabled")
+                panel["secret"].set(KEY)
+            self.assertEqual(primary["state"], "normal")
+            primary.invoke()
+            child = children[-1]
+            self.assertEqual(child.cmd[-2:], [mode, "--confirmed-test-peer"])
+            if cloud:
+                self.assertEqual(panel["secret"].get(), "")
+                self.assertEqual(json.loads(child.stdin.getvalue()),
+                                 dict(key=KEY, upload=True, paid=True, peer=True))
+            else:
+                self.assertNotIn("secret", panel)
+                self.assertEqual(child.stdin.getvalue(), b"")
+            window.after(400, window.quit)
+            window.tk.mainloop()
+            self.assertIn("21",panel["message"]["text"])
+            self.assertIn("已停止",panel["indicator"]["text"])
+            self.assertEqual(sum("scripts/manual-voice.mjs" in proc.cmd for proc in children),1)
+        self.assertNotIn(KEY, output.getvalue())
+        self.assertNotIn(KEY, str([proc.cmd for proc in children]))
+
+    def test_cloud_requires_fresh_consent(self):
+        self.exercise("--seeduplex")
+
+    def test_offline_remains_keyless(self):
+        self.exercise("--rehearse")
+
+
+if __name__ == "__main__":
+    unittest.main()

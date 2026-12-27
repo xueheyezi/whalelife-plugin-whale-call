@@ -10,6 +10,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {checkCables,exercise,speechTestFrames} from './cable-check.mjs';
 import {rmsDb} from '../src/pcm.ts';
 import {defaults} from '../src/delivery.ts';
+import {confirmCloud,oneCall,readPreset} from './manual-seed.mjs';
 
 const asr='conversation.item.input_audio_transcription.';
 const tts='response.output_audio.';
@@ -150,18 +151,23 @@ function snapshot(media) {
     interruptions:voice?.interruptions,firstPacketMs:voice?.firstPacketMs,dropped:voice?.dropped};
 }
 
-export async function runConversation(media,signal,report,prepared) {
-  signal.throwIfAborted();
-  if(!media.startVoice(prepared))throw Error('语音会话未就绪');
+export async function runConversation(media,parent,report,prepared,seconds=60) {
+  parent.throwIfAborted();
+  if(!Number.isInteger(seconds) || seconds<1 || seconds>60)throw Error('时长不合法');
   const start=performance.now();
+  const signal=AbortSignal.any([parent,AbortSignal.timeout(seconds*1000)]);
+  if(!media.startVoice(prepared))throw Error('语音会话未就绪');
   let summary=snapshot(media);
   const stop=()=>{summary=snapshot(media);media.stopVoice()};
   signal.addEventListener('abort',stop,{once:true});
   try {
     while(!signal.aborted){
       const state=media.status();
-      if(state.phase!=='ready' || !state.voice?.active)throw Error('通话或语音连接中断');
-      const remaining=Math.ceil(60-(performance.now()-start)/1000);
+      if(state.phase!=='ready' || !state.voice?.active){
+        const reason=state.phase!=='ready'?'media':state.voice?.issue??'network';
+        return {...snapshot(media),reason};
+      }
+      const remaining=Math.ceil(seconds-(performance.now()-start)/1000);
       if(remaining<=0){stop();break}
       report({...snapshot(media),remaining});
       await delay(150,undefined,{signal}).catch(error=>{if(!signal.aborted)throw error});
@@ -174,31 +180,39 @@ export async function runConversation(media,signal,report,prepared) {
 }
 
 async function main(){
-  if(process.argv.length!==4 || process.argv[2]!=='--rehearse' ||
+  const cloud=process.argv[2]==='--seeduplex';
+  if(process.argv.length!==4 || (!cloud && process.argv[2]!=='--rehearse') ||
      process.argv[3]!=='--confirmed-test-peer' || process.stdin.isTTY)
-    throw Error('请通过演练小窗核对设备和测试对象');
+    throw Error('请通过测试小窗核对设备和测试对象');
   const controller=new AbortController();
   const {signal}=controller;
   const stop=()=>controller.abort('user');
-  process.stdin.once('data',stop);
-  process.stdin.once('end',stop);
-  process.stdin.once('error',stop);
+  if(!cloud){
+    process.stdin.once('data',stop);
+    process.stdin.once('end',stop);
+    process.stdin.once('error',stop);
+  }
   process.once('SIGINT',stop);
   const report=data=>console.log(JSON.stringify(data));
   try {
     report({phase:'preparing'});
+    let call;
+    if(cloud){
+      const preset=await readPreset();
+      call=oneCall(preset,await confirmCloud(process.stdin,controller));
+    }
     await monitorQQ(controller);
     signal.throwIfAborted();
     const {module,createAudioBackend,routes}=await checkCables();
     signal.throwIfAborted();
     const {createDaemon}=await import(module);
-    const clips=await Promise.all(['first','next'].map(phrase=>speechTestFrames(phrase)));
+    const model=cloud?call.model:rehearsal(await Promise.all(['first','next'].map(phrase=>speechTestFrames(phrase))));
     signal.throwIfAborted();
-    const conversation={model:rehearsal(clips),run:media=>runConversation(media,signal,report)};
+    const conversation={model,run:media=>runConversation(media,signal,report,call?.prepared,cloud?30:60)};
     const result=await exercise(createDaemon,createAudioBackend,routes,{manual:true,signal,conversation});
-    report({...result,phase:'finished',reason:signal.reason??'limit'});
+    report({...result,phase:'finished',reason:signal.reason??result.reason??'limit'});
   } catch {
-    if(!signal.aborted)throw Error('演练未完成');
+    if(!signal.aborted)throw Error('通话测试未完成');
     report({phase:'finished',reason:signal.reason});
   } finally {
     controller.abort('done');

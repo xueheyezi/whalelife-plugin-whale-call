@@ -1,0 +1,50 @@
+param([switch]$Check)
+
+$ErrorActionPreference = 'Stop'
+$project = Split-Path -Parent $PSScriptRoot
+Set-Location -LiteralPath $project
+try {
+    $python = (Resolve-Path -LiteralPath '.artifacts\field\venv\Scripts\python.exe').Path
+    $source = (Resolve-Path -LiteralPath '.artifacts\field\KoishiRTC-source').Path
+    $revision = & git.exe -C $source rev-parse HEAD
+    if ($LASTEXITCODE -or $revision -ne 'debcea3aca035b6b81ea87fc380096ad77d4dbc8') {
+        throw '请核对本机媒体桥版本。'
+    }
+    $changes = & git.exe -C $source status --porcelain --untracked-files=no
+    if ($LASTEXITCODE -or $changes) { throw '媒体桥源文件有变化，请先核对。' }
+    $env:WHALECALL_MEDIA_MODULE = (Resolve-Path -LiteralPath "$source\bridge\daemon.mjs").Path
+    $null = Get-Command Get-AudioDevice
+    & node.exe scripts/cable-check.mjs --check
+    if ($LASTEXITCODE) { throw '请核对 A/B 虚拟线路。' }
+
+    if ($Check) {
+        & node.exe scripts/manual-seed.mjs --check
+        exit $LASTEXITCODE
+    }
+
+    Write-Host ''
+    Write-Host '鲸语 · 普通 QQ 手动接听'
+    Write-Host '  1   本机插话演练   60 秒 · 固定台词 · 不需要密钥'
+    Write-Host '  2   小雪鱼实时通话 30 秒 · 声音发送给豆包 · 可能计费'
+    Write-Host '  0   退出'
+    $choice = Read-Host '请选择 1、2 或 0。请勿在此输入密钥'
+    if ($choice -notin '1','2') { exit 0 }
+    $mode = '--rehearse'
+    if ($choice -eq '2') {
+        & node.exe scripts/manual-seed.mjs --check
+        if ($LASTEXITCODE) { throw '请检查本地小雪鱼语音预设。' }
+        $mode = '--seeduplex'
+    }
+    $paths = @(Get-Process -Name QQ -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path } | Select-Object -ExpandProperty Path -Unique)
+    if ($paths.Count -ne 1 -or $paths[0].StartsWith($project+'\',[StringComparison]::OrdinalIgnoreCase)) {
+        throw '请确认普通 QQ 已打开，且只有一个客户端程序路径。'
+    }
+    $env:WHALECALL_QQ_EXE = $paths[0]
+    Write-Host '本工具不会拨打、接听或挂断 QQ 电话。请在小窗核对通话对象和线路。'
+    & $python -I scripts/call-panel.py $mode
+    exit $LASTEXITCODE
+} catch {
+    Write-Host "未启动测试。$($_.Exception.Message)" -ForegroundColor Yellow
+    exit 1
+}

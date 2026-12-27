@@ -33,24 +33,34 @@ root.resizable(False,False)
 root.attributes('-topmost',True)
 root.after(5500,lambda:root.attributes('-topmost',False))
 proc=None
-if sys.argv[1:] not in ([], ['--speech'], ['--check-qq'], ['--rehearse']):
+if sys.argv[1:] not in ([], ['--speech'], ['--check-qq'], ['--rehearse'], ['--seeduplex']):
     raise SystemExit("未知测试模式")
 drill = sys.argv[1:] == ['--rehearse']
-watch = drill or sys.argv[1:] == ['--check-qq']
+cloud = sys.argv[1:] == ['--seeduplex']
+dialogue = drill or cloud
+watch = dialogue or sys.argv[1:] == ['--check-qq']
 speech=watch or sys.argv[1:]==['--speech']
 monitor=None
 last_state=None
 verified=False
 
-def enable():
-    primary.config(state='normal' if checked.get() and (not watch or verified) else 'disabled')
+def may_start():
+    if proc is not None or not checked.get() or (watch and not verified):
+        return False
+    if not cloud:
+        return True
+    value = secret.get()
+    return billing.get() and 16 <= len(value) <= 512 and all(33 <= ord(c) <= 126 for c in value)
+
+def enable(*args):
+    primary.config(state='normal' if may_start() else 'disabled')
 
 def check_routes():
     global monitor,last_state,verified
     if proc is not None:return
     if monitor is None:
         command = ['pwsh.exe','-NoProfile','-NonInteractive','-File',str(project/'scripts'/'qq-routes.ps1')]
-        if drill:
+        if dialogue:
             command.append('-Preview')
         monitor=subprocess.Popen(command,
             cwd=project,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
@@ -71,13 +81,16 @@ def check_routes():
     a=names.get(state.get('speaker'),'无法检查')
     b=names.get(state.get('mic'),'无法检查')
     required={'speaker':'ready','mic':'ready','otherCapture':False}
-    if drill:
+    if dialogue:
         required.update(stable=True,otherPlayback=False)
     verified=state==required
+    if cloud and not verified:
+        checked.set(False)
+        billing.set(False)
     info='QQ 扬声器    '+a+'      QQ 麦克风    '+b
     if state.get('otherCapture'):info+='\n还有其他程序正在读取 B 线'
     if state.get('otherPlayback'):info+='\n还有其他程序正在向 A 线播放声音'
-    if drill and a==b=='已接入' and not state.get('stable'):info+='\n无法核实会话，请重新接入线路'
+    if dialogue and a==b=='已接入' and not state.get('stable'):info+='\n无法核实会话，请重新接入线路'
     indicator.config(text=info,fg='#126668' if verified else '#905013')
     enable()
     root.after(650,check_routes)
@@ -117,8 +130,13 @@ def label(text,size=11,fg='#17364c',bold=False,pady=4):
         font=('Microsoft YaHei UI',size,'bold' if bold else 'normal'))
     l.pack(fill='x',pady=pady)
     return l
-label('鲸语   /   ' + ('插话演练' if drill else 'QQ 线路测试'),15,bold=True)
-label('固定台词  ·  仅本机处理  ·  最长 60 秒' if drill else '只限约好的测试通话  ·  不录音  ·  不接入 AI',10,'#45617a')
+if cloud:
+    root.title('鲸语 · 小雪鱼实时语音')
+    label('鲸语   /   小雪鱼实时语音',15,bold=True)
+    label('豆包 Seeduplex  ·  单次 30 秒  ·  可能产生费用',10,'#905013')
+else:
+    label('鲸语   /   ' + ('插话演练' if drill else 'QQ 线路测试'),15,bold=True)
+    label('固定台词  ·  仅本机处理  ·  最长 60 秒' if drill else '只限约好的测试通话  ·  不录音  ·  不接入 AI',10,'#45617a')
 label('电脑 QQ 扬声器      CABLE-A Input\n电脑 QQ 麦克风      CABLE-B Output',12,'#126668',True,9)
 message=label('接通前请先用硬件静音电脑实体麦克风。\n接通后，在 QQ 通话窗口把鼠标放在麦克风图标上，\n打开音频设置，选好上面两项。手机音量先调低。')
 check=tk.Checkbutton(body,variable=checked,text='已核对通话对象和 A/B 线路，同意发送两声提示音',
@@ -131,10 +149,24 @@ if drill:
     root.title('鲸语 · 插话演练')
     check.config(text='已核对双方身份、设备和通话意愿，同意演练')
     message.config(text='接通前请先用硬件静音电脑实体麦克风。\n待两条线路都接入，点击开始。听到较长回复时，\n试着插一句话。结束时先点停止，再挂断电话。')
+if cloud:
+    message.config(text='请先用硬件静音实体麦克风，只接听约好的测试号。\n本次向豆包发送 A 线声音、小雪鱼名称和精简语气。\n不带聊天记录，不写记忆。请先停止 AI，再挂断。')
+    check.config(text='已核实通话对象，双方同意将上述内容发送给豆包')
+    label('豆包语音 API Key   ·   仅本次使用',10,'#45617a')
+    secret = tk.StringVar()
+    entry = tk.Entry(body,show='●',textvariable=secret,exportselection=False,
+                     font=('Microsoft YaHei UI',11),relief='solid',bd=1)
+    entry.pack(fill='x',ipady=5,pady=4)
+    billing = tk.BooleanVar()
+    accept = tk.Checkbutton(body,variable=billing,text='我了解可能按量计费，同意本次连接',
+        font=('Microsoft YaHei UI',10),bg='#f4f8fc',activebackground='#f4f8fc',fg='#17364c',
+        command=enable)
 if watch:
     indicator=label('正在检查 QQ 音频线路…',10,bold=True)
     root.after(80,check_routes)
-check.pack(anchor='w',pady=10)
+check.pack(anchor='w',pady=5)
+if cloud:
+    accept.pack(anchor='w',pady=5)
 buttons=tk.Frame(body,bg='#f4f8fc')
 buttons.pack(fill='x',pady=7)
 def button(text,cmd,bg,fg):
@@ -144,6 +176,8 @@ def button(text,cmd,bg,fg):
     return b
 def log(code):print(code,flush=True)
 def finish(answer):
+    if cloud:
+        secret.set('')
     if proc is not None and proc.poll() is None:
         try:
             proc.stdin.write(b'stop\n')
@@ -154,16 +188,29 @@ def finish(answer):
     end_meter()
     log(answer)
     root.destroy()
-def start_drill():
+def start_dialogue():
     global proc
     messages = queue.SimpleQueue()
+    mode = '--seeduplex' if cloud else '--rehearse'
     proc = subprocess.Popen(
-        [node, 'scripts/manual-voice.mjs', '--rehearse', '--confirmed-test-peer'],
+        [node, 'scripts/manual-voice.mjs', mode, '--confirmed-test-peer'],
         cwd=project, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         creationflags=subprocess.CREATE_NO_WINDOW)
+    if cloud:
+        try:
+            proc.stdin.write((json.dumps(dict(peer=checked.get(), upload=checked.get(),
+                paid=billing.get(), key=secret.get()))+'\n').encode('ascii'))
+            proc.stdin.flush()
+        except OSError:
+            root.after_idle(lambda: finish('pipe-closed'))
+            return
+        finally:
+            secret.set('')
+        entry.config(state='disabled')
+        accept.pack_forget()
     check.pack_forget()
     primary.pack_forget()
-    def stop_drill():
+    def stop_dialogue():
         cancel.config(state='disabled',text='正在停止…')
         try:
             proc.stdin.write(b'stop\n')
@@ -172,8 +219,8 @@ def start_drill():
             pass
         root.after(3500, lambda: finish('user-stop') if proc.poll() is None else None)
 
-    cancel.config(text='停止演练',command=stop_drill)
-    indicator.config(text='正在复核 QQ 线路并准备本机语音…')
+    cancel.config(text='停止 AI' if cloud else '停止演练',command=stop_dialogue)
+    indicator.config(text='正在复核 QQ 线路…' if cloud else '正在复核 QQ 线路并准备本机语音…')
     message.config(text='请等到显示「正在听」再说话。\n通话结束或设备变化时，请立即点停止。\n小窗无法核实账号或代替你挂断。')
 
     def read_events():
@@ -195,23 +242,39 @@ def start_drill():
             last = event
         if last and last.get('phase') == 'finished':
             reason = last.get('reason')
-            status = {'limit':'已到 60 秒，演练结束','route':'QQ 线路有变化或被占用，已停止',
-                      'monitor':'无法持续核对 QQ 线路，已停止'}.get(reason, '演练已结束')
+            status = {
+                'limit':'已到 30 秒，AI 已停止' if cloud else '已到 60 秒，演练结束',
+                'route':'QQ 线路有变化或被占用，已停止',
+                'monitor':'无法持续核对 QQ 线路，已停止',
+                'consent':'缺少本次授权或密钥格式有误',
+                'media':'媒体连接中断，已停止',
+                'network':'无法连接豆包，请核对密钥、权限和网络',
+                'service':'服务中断，请核对权限与额度',
+                'protocol':'语音响应异常，已停止',
+                'timeout':'语音服务超时，已停止',
+                'backlog':'音频积压，已停止',
+            }.get(reason, 'AI 已停止' if cloud else '演练已结束')
             indicator.config(text=status)
             message.config(text='本机播放回执 {} 帧，检测到 {} 次打断。\n请挂断并恢复 QQ 设备。\n手机听感需要你单独确认。'.format(
                 last.get('played',0), last.get('interruptions',0)))
-            log(json.dumps(last))
+            fields=('phase','reason','sent','played','received','interruptions','clearAckMs',
+                    'firstPacketMs','dropped','playbackP95Ms','gaps')
+            log(json.dumps({name:last[name] for name in fields if name in last}))
             cancel.config(state='normal',text='关闭',command=lambda: finish('closed'))
             return
+        if cloud and last and last.get('phase')=='connecting':
+            indicator.config(text='正在连接豆包，请稍候…')
         if last and last.get('phase') in ('listening','responding','interrupting'):
             playing = last['phase']=='responding'
             indicator.config(text='{}    ·    余 {} 秒    ·    打断 {} 次'.format(
                 '正在说' if playing else '正在听',last['remaining'],last['interruptions']))
             message.config(text='现在对手机说一句「等一下」，然后停下来听。\n留意旧句子是否停下，接着换成下一句。\n只按声音强弱检测插话，不识别说话内容。' if playing else
                            '请对着手机说「你好」，然后等我接话。\n有较长回复时，可以插话试试。\n完成后先点「停止演练」，再挂断电话。')
+            if cloud:
+                message.config(text='正在与小雪鱼通话。可以正常说话或中途插话。\n请先点「停止 AI」再挂断。若已挂断，请立即停止。\n本机不会重连。')
         if proc.poll() is not None and messages.empty() and not reader.is_alive():
-            indicator.config(text='演练中断，已停止',fg='#905013')
-            message.config(text='请先挂断，再核对线路和本机语音包。\n没有自动重试。')
+            indicator.config(text='通话测试中断，已停止',fg='#905013')
+            message.config(text='请先挂断，再核对线路和测试预设。\n没有自动重试。')
             cancel.config(state='normal',text='关闭',command=lambda: finish('closed'))
             return
         root.after(100, refresh)
@@ -251,9 +314,9 @@ def done():
         cancel.config(text='没听清或不完整',command=lambda:finish('unclear-phrase'))
 def launch():
     global proc,meter
-    if not checked.get() or proc is not None or (watch and not verified):return
-    if drill:
-        start_drill()
+    if not may_start():return
+    if dialogue:
+        start_dialogue()
         return
     if speech:
         try:
@@ -273,7 +336,9 @@ def launch():
         cwd=project,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW)
     log('test-started')
     root.after(120,done)
-primary=button('开始演练' if drill else '开始测试',launch,'#087779','white')
+primary=button('连接豆包 · 30 秒' if cloud else '开始演练' if drill else '开始测试',launch,'#087779','white')
+if cloud:
+    secret.trace_add('write',enable)
 primary.config(state='disabled')
 cancel=button('取消 / 找不到设备',lambda:finish('cancelled'),'#e0eaf3','#19405b')
 root.protocol('WM_DELETE_WINDOW',lambda:finish('closed'))

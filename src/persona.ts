@@ -118,6 +118,13 @@ function prompt(name:string,p:Profile,chats:Pair[],calls:Note[]) {
   ].join('\n');
 }
 
+export function prepareStyle(name:unknown,style:unknown):Prepared {
+  const title=setting(name,80),voice=setting(style,480);
+  if (!title || !voice || /https?:|www\.|@|[<>]|身份证|银行卡/iu.test(title+voice)) throw Error('通话风格无效');
+  const profile={style:voice,background:'',recentPairs:0,rememberCalls:false,shareWithChat:false};
+  return {instructions:prompt(title,profile,[],[])};
+}
+
 export class PersonaPlan {
   private ctx:Context;
   private binding:Binding;
