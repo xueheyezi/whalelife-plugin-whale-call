@@ -79,7 +79,7 @@ type Packet = Record<string, unknown>;
 type Session = {
   target: Target; abort: AbortController; socket?: WebSocket; filter?: EchoFilter;
   callId: string; hello: boolean; routes: boolean; lastSeq: number; lastReceive: number;
-  requests: Map<string, { op: string; created: number }>; frames: Map<string,PendingFrame>;
+  requests: Map<string, { op: string; created: number; cleared?:()=>void }>; frames: Map<string,PendingFrame>;
   playbackTimes:number[];
   reference: Buffer[]; clearing: boolean; monitor?: NodeJS.Timeout; tone?: NodeJS.Timeout;
 };
@@ -127,7 +127,7 @@ export class Media {
     if (!this.canStartVoice() || !this.voiceOptions || this.voiceOptions==='invalid') return false;
     const options={...this.voiceOptions,delivery:delivery??this.voiceOptions.delivery};
     this.voice=new Realtime(options,{
-      write:(pcm,ack)=>this.write(pcm,ack), clear:()=>this.clear(), pending:()=>this.stats.pendingMs,
+      write:(pcm,ack)=>this.write(pcm,ack), clear:done=>this.clear(done), pending:()=>this.stats.pendingMs,
     },prepared);
     this.voice.start();
     return true;
@@ -274,11 +274,11 @@ export class Media {
     },250);
   }
 
-  private request(s: Session, op: string, args: Packet) {
+  private request(s: Session, op: string, args: Packet, cleared?:()=>void) {
     const id=randomUUID();
     if (!s.socket || s.socket.readyState!==WebSocket.OPEN || s.requests.size>=16 ||
         s.socket.bufferedAmount>16384) throw Error();
-    s.requests.set(id,{ op, created:performance.now() });
+    s.requests.set(id,{ op, created:performance.now(), cleared });
     s.socket.send(JSON.stringify({type:'request',op,args,id}));
   }
 
@@ -313,6 +313,7 @@ export class Media {
         if (record(msg.data).cleared!==true) throw Error();
         this.stats.clearAckMs=Math.round(performance.now()-job.created);
         s.clearing=false;
+        job.cleared?.();
       } else this.receipt(s,record(msg.data));
       return;
     }
@@ -377,7 +378,7 @@ export class Media {
     } catch { this.stop(s,'offline'); return false; }
   }
 
-  clear() {
+  clear(cleared?:()=>void) {
     const s=this.session;
     if (!s || this.stats.phase!=='ready' || s.clearing) return false;
     clearInterval(s.tone);
@@ -386,7 +387,7 @@ export class Media {
     s.reference.length=0;
     this.stats.clearAckMs=null;
     s.clearing=true;
-    try { this.request(s,'audio.clear',{callId:s.callId}); return true; }
+    try { this.request(s,'audio.clear',{callId:s.callId},cleared); return true; }
     catch { this.stop(s,'offline'); return false; }
   }
 

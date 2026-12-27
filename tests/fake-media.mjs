@@ -36,7 +36,7 @@ export async function fakeMedia(t,options={}) {
   let clearing=0, sequence=0, opened=0;
   const capture=(overrides={})=>audio.emit('audio',{...format,sequence:sequence++,timestamp:Date.now(),
     data:Buffer.alloc(bytes), ...overrides});
-  const playback=(id,state='played')=>audio.emit('playback',{id,state,playedBytes:state==='played'?bytes:0});
+  const playback=(id,state='played',playedBytes=state==='played'?bytes:0)=>audio.emit('playback',{id,state,playedBytes});
   Object.assign(audio,{
     diagnostics:async()=>[],
     start:async()=>{opened++;},

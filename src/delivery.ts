@@ -49,11 +49,11 @@ type Candidate={item:string;began:number;prefix:string;timer:NodeJS.Timeout};
 
 export class Overlap {
   private pending?:Candidate;
-  private take:(item:string)=>void;
+  private take:(item:string,began:number)=>void;
   private gain=1;
   private count=0;
 
-  constructor(take:(item:string)=>void) { this.take=take; }
+  constructor(take:(item:string,began:number)=>void) { this.take=take; }
 
   stats() { return {evaluating:!!this.pending,acknowledgments:this.count}; }
 
@@ -110,9 +110,9 @@ export class Overlap {
   }
 
   private confirm() {
-    const item=this.pending?.item;
+    const pending=this.pending;
     this.clear();
-    if (item!==undefined) this.take(item);
+    if (pending) this.take(pending.item,pending.began);
   }
 
   clear(reset=false) {

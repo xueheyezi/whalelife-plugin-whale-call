@@ -10,7 +10,7 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const files = ['index.ts', 'plugin.yaml', 'page.html', 'src/diagnostics.ts',
   'src/control.ts', 'src/bridge.ts', 'src/media.ts', 'src/pcm.ts', 'src/routes.ts',
   'src/resample.ts', 'src/realtime.ts', 'src/seed.ts',
-  'src/persona.ts', 'src/played.ts', 'src/delivery.ts',
+  'src/persona.ts', 'src/played.ts', 'src/playback.ts', 'src/delivery.ts',
   ...['package.json','LICENSE','index.js','wrapper.mjs','browser.js',
     ...['buffer-util','constants','event-target','extension','limiter','permessage-deflate','receiver',
       'sender','stream','subprotocol','validation','websocket-server','websocket'].map(n=>'lib/'+n+'.js')

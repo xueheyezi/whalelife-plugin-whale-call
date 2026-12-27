@@ -7,22 +7,24 @@ import { record } from './bridge.ts';
 import { frameMs } from './pcm.ts';
 import { Microphone, Speaker } from './resample.ts';
 import { PlayedTurns, type Receipt } from './played.ts';
+import { PlaybackProgress, type Cut } from './playback.ts';
 import { Overlap, defaults, type Delivery } from './delivery.ts';
 import type { Prepared } from './persona.ts';
 import { createSession, decodeAudio, disconnect, eventFailed, handshakeIssue, serviceIssue, type SeedOptions } from './seed.ts';
 
 type Packet = Record<string,unknown>;
-type Output = { write:(pcm:Buffer,ack?:Receipt)=>boolean; clear:()=>boolean; pending:()=>number };
+type Output = { write:(pcm:Buffer,ack?:Receipt)=>boolean; clear:(cleared?:()=>void)=>boolean; pending:()=>number };
 type Phase='idle'|'invalid'|'connecting'|'listening'|'responding'|'interrupting'|'stopped'|'failed';
 export type VoiceState={
   phase:Phase; active:boolean; uploaded:number; dropped:number; bufferedMs:number;
   interruptions:number; firstPacketMs:number|null; connectMs:number|null;
   peakBufferedMs:number; pressure?:'upload'|'queue'|'playback'|'history';
+  replyPlayedMs:number; lastCut?:Cut;
   issue?:'timeout'|'protocol'|'backlog'|ReturnType<typeof handshakeIssue>|ReturnType<typeof serviceIssue>;
   delivery?:Delivery; evaluating?:boolean; acknowledgments?:number;
 };
 export const voiceState=(phase:Phase):VoiceState=>({
-  phase, active:false, uploaded:0, dropped:0, bufferedMs:0, peakBufferedMs:0, interruptions:0, firstPacketMs:null, connectMs:null,
+  phase, active:false, uploaded:0, dropped:0, bufferedMs:0, peakBufferedMs:0, replyPlayedMs:0, interruptions:0, firstPacketMs:null, connectMs:null,
 });
 
 // Windows timers may wake on a ~16 ms tick. Keep an absolute audio clock:
@@ -60,7 +62,7 @@ function id(value:unknown) {
 }
 
 type Reply = { question:string; response:string };
-type Turn = Reply & { speaker:Speaker; received:boolean };
+type Turn = Reply & { speaker:Speaker; received:boolean; receipt:Receipt; ambiguous?:boolean };
 function conflicts(a:Reply,b:Reply) {
   return !!((a.question && b.question && a.question!==b.question) ||
     (a.response && b.response && a.response!==b.response));
@@ -85,6 +87,7 @@ export class Realtime {
   private output:{pcm:Buffer;ack?:Receipt}[]=[];
   private instructions?:string;
   private played?:PlayedTurns;
+  private progress=new PlaybackProgress();
   private overlap?:Overlap;
   private sendClock=new Pacer();
   private playClock=new Pacer();
@@ -101,16 +104,16 @@ export class Realtime {
     this.instructions=prepared?.instructions;
     if (prepared?.remember) this.played=new PlayedTurns(prepared.remember);
     if (config.delivery?.interruption==='balanced') {
-      this.overlap=new Overlap(item=>{
+      this.overlap=new Overlap((item,began)=>{
         if (!this.state.active) return;
-        this.interrupt();
+        this.interrupt(false,began);
         this.played?.start(item);
       });
     }
   }
 
   status():VoiceState {
-    return {...this.state,bufferedMs:this.output.length*frameMs,
+    return {...this.state,...this.progress.status(),bufferedMs:this.output.length*frameMs,
       delivery:{...(this.config.delivery??defaults)},...this.overlap?.stats()};
   }
 
@@ -182,9 +185,12 @@ export class Realtime {
     this.stop('backlog');
   }
 
-  private play(frames:Buffer[]) {
+  private play(frames:Buffer[],receipt:Receipt) {
     if (this.output.length+frames.length>maxFrames) { this.backlog('queue'); return; }
-    for (const pcm of frames) this.output.push({pcm,ack:this.played?.frame()});
+    for (const pcm of frames) {
+      const remember=this.played?.frame();
+      this.output.push({pcm,ack:remember ? played=>{receipt(played);remember(played)} : receipt});
+    }
     this.state.peakBufferedMs=Math.max(this.state.peakBufferedMs,this.output.length*frameMs);
     if (!this.output.length) return;
     this.playClock.pump(()=>{
@@ -216,17 +222,18 @@ export class Realtime {
     this.turn=undefined;
   }
 
-  private flush() {
+  private flush(cleared?:()=>void) {
+    if (!cleared) this.progress.reset();
     this.draining=undefined;
     this.overlap?.clear(true);
     this.played?.discard();
     this.playClock.reset();
     this.blockedAt=undefined;
     this.output.length=0;
-    this.out.clear();
+    this.out.clear(cleared);
   }
 
-  interrupt(remote=false) {
+  interrupt(remote=false,began?:number) {
     if (!this.state.active || this.state.phase==='connecting') return false;
     this.overlap?.clear(true);
     if (this.state.phase==='interrupting') {
@@ -243,7 +250,9 @@ export class Realtime {
     if (this.turn && !remote) this.canceling={question:this.turn.question,response:this.turn.response};
     this.retire();
     if (!this.state.active) return true;
-    this.flush();
+    const cleared=this.progress.interrupt(remote?'server':began===undefined?'manual':'speech',
+      this.output.length*frameMs+this.out.pending(),began);
+    this.flush(cleared);
     if (!this.state.active) return true;
     if (generating && !remote) {
       this.state.phase='interrupting';
@@ -270,7 +279,7 @@ export class Realtime {
         this.overlap.begin(id(msg.item_id));
         return;
       }
-      this.interrupt();
+      this.interrupt(false,performance.now());
       this.played?.start(id(msg.item_id));
       return;
     }
@@ -315,6 +324,9 @@ export class Realtime {
     // The start may only carry a question ID. Learn the corresponding response
     // from a late chunk even while muted, so an ID-only replay cannot leak.
     if (this.retired.has('r:'+response) || this.retired.has('q:'+question)) {
+      // A repeated old start can be followed by ID-less chunks. Do not
+      // attribute those to the current answer without positive identification.
+      if (this.turn && msg.type==='response.output_audio.started') this.turn.ambiguous=true;
       this.remember(reply);
       if (this.canceling && !conflicts(this.canceling,reply)) {
         this.canceling.question||=question;
@@ -324,19 +336,27 @@ export class Realtime {
     }
     if (this.state.phase==='interrupting') return;
     if (msg.type==='response.output_audio.started') {
-      if ((this.turn && conflicts(this.turn,reply)) || (!this.turn && this.overlap?.stats().evaluating)) {
-        // A new server turn supersedes the old overlap timer and queued tail.
+      const evaluating=this.overlap?.stats().evaluating;
+      if (evaluating && (!this.turn || conflicts(this.turn,reply))) {
+        // The provider already moved on. Sending cancel now could stop its new reply.
+        if (!this.interrupt(true)) this.flush();
+        if (!this.state.active) return;
+      } else if (this.turn && conflicts(this.turn,reply)) {
         this.retire();
         if (!this.state.active) return;
         this.flush();
         if (!this.state.active) return;
       }
-      this.turn??={question,response,speaker:new Speaker(),received:false};
+      this.turn??={question,response,speaker:new Speaker(),received:false,receipt:this.progress.reply()};
       this.state.phase='responding';
     }
     // Require a fresh synthesis start and bind its first non-empty IDs.
     const turn=this.turn;
     if (!turn || conflicts(turn,reply)) return;
+    if (turn.ambiguous) {
+      if (!(response && response===turn.response) && !(question && question===turn.question)) return;
+      turn.ambiguous=false;
+    }
     turn.response||=response;
     turn.question||=question;
     if (msg.type==='response.output_audio.delta') {
@@ -348,7 +368,7 @@ export class Realtime {
         this.state.firstPacketMs=this.endOfSpeech===undefined ? null : Math.round(performance.now()-this.endOfSpeech);
         this.endOfSpeech=undefined;
       }
-      this.play(turn.speaker.push(decodeAudio(msg.delta)));
+      this.play(turn.speaker.push(decodeAudio(msg.delta)),turn.receipt);
     } else if (msg.type==='response.output_audio.done') {
       if (eventFailed(msg)) this.played?.discard();
       const frames=turn.speaker.push(Buffer.alloc(0),true);
@@ -356,7 +376,7 @@ export class Realtime {
       this.retire();
       if (!this.state.active) return;
       this.state.phase='listening';
-      this.play(frames);
+      this.play(frames,turn.receipt);
       this.played?.ended(turn.question,turn.response);
     }
   }
