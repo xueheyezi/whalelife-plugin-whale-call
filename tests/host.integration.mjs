@@ -14,7 +14,7 @@ import ts from 'typescript';
 import { temporaryDirectory } from './temporary-directory.ts';
 import { fakeMedia, until } from './fake-media.mjs';
 import { fakeBridge } from './fake-bridge.mjs';
-import { fakeSeed, asr, sample } from './fake-seed.mjs';
+import { fakeSeed, asr, tts, sample } from './fake-seed.mjs';
 import { profile, messages, speak } from './persona-fixture.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { output } from '../scripts/build.mjs';
@@ -364,7 +364,10 @@ test('隔离宿主手动开启实时语音，打断后换轮，撤销路由与�
     s.output('delta',1,{delta:sample()});
     s.output('delta',2,{delta:sample(-7000)});
     s.output('done',2);
-    const resumed=await wait(v=>v.audio?.voice?.interruptions===1 && f.writes.length>=count+2);
+    const resumed=await wait(v=>v.audio?.voice?.interruptions===1 && f.writes.length>=count+2 &&
+      Number.isInteger(v.audio.voice.lastCut?.resumeMs));
+    assert.equal(resumed.audio.voice.lastCut.source,'speech');
+    assert.ok(resumed.audio.voice.lastCut.resumeMs>=resumed.audio.voice.lastCut.clearMs);
     assert.ok(f.writes.slice(count).every(frame=>frame.data.readInt16LE(160)<-6500));
     assert.ok(!JSON.stringify(resumed).includes('秘密文字'));
     b.state.host.routeReady=false;
@@ -376,6 +379,7 @@ test('隔离宿主手动开启实时语音，打断后换轮，撤销路由与�
     assert.notEqual(restored.revision,live.revision);
     assert.equal((await act('voiceStart',live.revision)).status,409);
     assert.equal(restored.audio.voice.active,false);
+    assert.equal(restored.audio.voice.lastCut,undefined);
     assert.equal(s.times.length,ended);
     assert.equal(s.sessions.length,1);
     assert.equal((await act('voiceStart',restored.revision)).status,200);
@@ -436,6 +440,11 @@ if (process.env.WHALECALL_PLAYWRIGHT) test('Chrome 小屏核对语音授权、�
       await until(()=>s.events('response.cancel').length===1);
       s.send('response.canceled');
       await page.getByText('打断 1 次',{exact:false}).waitFor();
+      await page.getByText('手动打断',{exact:false}).waitFor();
+      s.output('started',2);
+      s.send(tts+'delta',{delta:sample(-5000,960*10)});
+      s.output('done',2);
+      await page.getByText(/新回复首帧已播/).waitFor();
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
       assert.ok(!(await page.content()).includes(s.key));
       await click('voiceStop');

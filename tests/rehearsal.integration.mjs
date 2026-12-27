@@ -80,6 +80,9 @@ test('Windows 离线合成、真实媒体服务和模拟设备完成打断与换
     assert.equal(signal.reason,'done');
     assert.equal(opens,1);
     assert.equal(stats.interruptions,1);
+    assert.equal(stats.lastCut.source,'speech');
+    assert.ok(Number.isInteger(stats.lastCut.clearMs));
+    assert.ok(stats.lastCut.resumeMs>stats.lastCut.clearMs);
     assert.equal(stats.gaps,0);
     assert.ok(stats.clearAckMs!==null);
     assert.equal(afterClear,Math.ceil(clips[1].length/960));
@@ -88,7 +91,7 @@ test('Windows 离线合成、真实媒体服务和模拟设备完成打断与换
     await wait(100);
     assert.equal(writes,count);
     console.log('离线模拟指标',JSON.stringify({sent:stats.sent,played:stats.played,interruptions:stats.interruptions,
-      clearAckMs:stats.clearAckMs,secondFrames:afterClear,gaps:stats.gaps}));
+      clearAckMs:stats.clearAckMs,lastCut:stats.lastCut,secondFrames:afterClear,gaps:stats.gaps}));
   } finally {
     clearTimeout(deadline);
     controller.abort();

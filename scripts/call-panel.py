@@ -208,6 +208,39 @@ def finish(answer):
     end_meter()
     log(answer)
     root.destroy()
+def dialogue_hint(state, online):
+    playing = bool(state.get('bufferedMs') or state.get('pendingMs'))
+    cut = state.get('lastCut')
+    if state.get('evaluating'):
+        return '听到你开口了', '接着说完，留意旧回复有没有停下。'
+    if cut:
+        if cut.get('clearMs') is None:
+            return '正在停播', '已请求清空旧回复，等待本机确认。'
+        if cut.get('resumeMs') is None:
+            return '旧回复已清空', '说完新问题后停一下，等下一句回答。'
+        title = '新回复已播放' if playing else '正在听'
+        return title, '上一句已切换。听听新旧两句有没有重叠，还可以继续对话。'
+    if playing and state.get('replyPlayedMs',0)>=600 and state.get('remaining',0)>3:
+        prompt = '「等一下，换个话题，你喜欢什么颜色？」' if online else '「等一下」'
+        return '现在插话', '听到声音就说'+prompt+'\n说完停一下，听她能否接上下一句。'
+    if playing or state.get('phase')=='responding':
+        return '正在回答', '等小窗提示「现在插话」，听到声音再说。'
+    return '正在听', ('可以先问「小雪鱼，讲个十秒钟的小故事。」' if online else
+                     '对着手机说「你好」，然后等我接话。')
+
+def cut_result(cut):
+    if not cut:
+        return '本轮未记录打断。'
+    source={'speech':'语音插话','server':'服务端取消','manual':'手动停止'}.get(cut.get('source'),'打断')
+    timing=[]
+    for field,name in [('decisionMs','判定'),('clearMs','清空'),('resumeMs','接续')]:
+        ms=cut.get(field)
+        if type(ms) is int:
+            timing.append(name+' '+str(ms)+' ms')
+        elif field!='decisionMs':
+            timing.append(name+'未确认')
+    return '最近一次'+source+'  ·  '+'  ·  '.join(timing)
+
 def start_dialogue():
     global proc
     messages = queue.SimpleQueue()
@@ -316,10 +349,11 @@ def start_dialogue():
                           if type(last.get(name)) is int and (cloud or name in ('playbackP95Ms','clearAckMs'))]
                 for index in range(0,len(values),2):
                     detail += '\n'+'   ·   '.join(values[index:index+2])
-                detail += '\n请挂断并恢复设备。手机听感需单独确认。'
+                detail += '\n'+cut_result(last.get('lastCut'))+'\n请挂断并恢复设备。手机听感需单独确认。'
             message.config(text=detail)
             fields=('phase','reason','sent','played','received','interruptions','clearAckMs',
-                    'connectMs','firstPacketMs','dropped','uploaded','playbackP95Ms','gaps','peakBufferedMs','pressure')
+                    'connectMs','firstPacketMs','dropped','uploaded','playbackP95Ms','gaps','peakBufferedMs','pressure',
+                    'lastCut','acknowledgments')
             if sample:
                 fields+=('shapes','last','decoded','closed')
             log(json.dumps({name:last[name] for name in fields if name in last}))
@@ -328,13 +362,11 @@ def start_dialogue():
         if cloud and last and last.get('phase')=='connecting':
             indicator.config(text='正在连接豆包，请稍候…')
         if last and last.get('phase') in ('listening','responding','interrupting'):
-            playing = last['phase']=='responding' or bool(last.get('bufferedMs'))
+            title,hint=dialogue_hint(last,cloud)
             indicator.config(text='{}    ·    余 {} 秒    ·    打断 {} 次'.format(
-                '正在说' if playing else '正在听',last['remaining'],last['interruptions']))
-            message.config(text='现在对手机说一句「等一下」，然后停下来听。\n留意旧句子是否停下，接着换成下一句。\n只按声音强弱检测插话，不识别说话内容。' if playing else
-                           '请对着手机说「你好」，然后等我接话。\n有较长回复时，可以插话试试。\n完成后先点「停止演练」，再挂断电话。')
-            if cloud:
-                message.config(text='正在与小雪鱼通话。可以正常说话或中途插话。\n请先点「停止 AI」再挂断。若已挂断，请立即停止。\n本机不会重连。')
+                title,last['remaining'],last['interruptions']),fg='#905013' if title=='现在插话' else '#126668')
+            reminder='请先点「停止 AI」再挂断。若已挂断，请立即停止。' if cloud else '仅按音量检测。请先停止演练再挂断。'
+            message.config(text=hint+'\n'+reminder)
         if proc.poll() is not None and messages.empty() and not reader.is_alive():
             indicator.config(text='连接自检中断' if probe else '通话测试中断，已停止',fg='#905013')
             message.config(text='请核对测试预设。没有自动重试。' if probe else '请先挂断，再核对线路和测试预设。\n没有自动重试。')

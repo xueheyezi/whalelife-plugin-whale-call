@@ -110,6 +110,21 @@ class CallPanel(unittest.TestCase):
                 self.assertEqual(primary["state"], "disabled")
                 panel["secret"].set(KEY)
             self.assertEqual(primary["state"], "normal")
+            hint = panel["dialogue_hint"]
+            stage = dict(phase="listening",remaining=24,replyPlayedMs=0,bufferedMs=6900)
+            self.assertNotEqual(hint(stage,cloud)[0],"现在插话")
+            stage["replyPlayedMs"]=600
+            self.assertEqual(hint(stage,cloud)[0],"现在插话")
+            self.assertEqual(hint(dict(stage,evaluating=True),cloud)[0],"听到你开口了")
+            self.assertNotEqual(hint(dict(stage,remaining=2),cloud)[0],"现在插话")
+            stage["lastCut"]={"source":"speech","decisionMs":70,"clearMs":None,"resumeMs":None}
+            self.assertEqual(hint(stage,cloud)[0],"正在停播")
+            stage["lastCut"]["clearMs"]=0
+            self.assertEqual(hint(stage,cloud)[0],"旧回复已清空")
+            self.assertIn("接续未确认",panel["cut_result"](stage["lastCut"]))
+            stage["lastCut"]["resumeMs"]=850
+            self.assertEqual(hint(stage,cloud)[0],"新回复已播放")
+            self.assertIn("接续 850 ms",panel["cut_result"](stage["lastCut"]))
             primary.invoke()
             child = children[-1]
             self.assertEqual(child.cmd[-2:], [mode, "--confirmed-test-peer"])

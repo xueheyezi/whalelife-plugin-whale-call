@@ -123,6 +123,7 @@ button:disabled{cursor:default}
 <p id="memoryError" role="status" hidden></p>
 </div>
 <p id="voiceStats" hidden></p>
+<p id="voiceCut" hidden></p>
 <p id="voiceConsent" hidden>开启后会持续向火山引擎发送对方语音，可能产生 API 费用。请先征得对方同意。关闭本页不会结束 AI 对话。</p>
 <button type="button" id="voiceStart" hidden>开启 AI 对话</button>
 <button type="button" id="voiceConfirm" hidden>双方已同意，确认开启</button>
@@ -279,6 +280,15 @@ function renderVoice(a) {
   if (v) byId('voiceStats').textContent='上行 '+v.uploaded+' 帧 · 丢弃 '+v.dropped+' 帧 · AI 待播 '+v.bufferedMs+
     ' ms · 打断 '+v.interruptions+' 次'+(v.connectMs==null?'':' · 建连 '+v.connectMs+' ms')+
     (v.firstPacketMs==null?'':' · 识别结束到首包 '+v.firstPacketMs+' ms');
+  const cut=v?.lastCut;
+  byId('voiceCut').hidden=!cut;
+  if (cut) {
+    const source={speech:'语音插话',manual:'手动打断',server:'服务端切换'}[cut.source];
+    byId('voiceCut').textContent='最近一次'+source+' · 当时待播 '+cut.queuedMs+' ms'+
+      (cut.decisionMs==null?'':' · 判定 '+cut.decisionMs+' ms')+
+      (cut.clearMs==null?' · 未确认清空':' · 本机清空 '+cut.clearMs+' ms')+
+      (cut.resumeMs==null?' · 未确认接续':' · 新回复首帧已播 '+cut.resumeMs+' ms');
+  } else byId('voiceCut').textContent='';
   byId('voiceStart').hidden=!available || voiceConfirming;
   byId('voiceConsent').hidden=byId('voiceConfirm').hidden=byId('voiceCancel').hidden=!voiceConfirming;
   byId('voiceInterrupt').hidden=!on || !playing || v.phase==='interrupting';
