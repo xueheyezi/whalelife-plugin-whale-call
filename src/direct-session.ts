@@ -1,0 +1,279 @@
+/*! Copyright (c) 2026 xueheyezi and WhaleCall contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+import WebSocket from 'ws';
+import {createSession,decodeAudio,disconnect,eventFailed,handshakeIssue,serviceIssue,type SeedOptions} from './seed.ts';
+
+type Packet=Record<string,unknown>;
+type Phase='idle'|'connecting'|'listening'|'responding'|'interrupting'|'stopped'|'failed';
+export type DirectIssue=ReturnType<typeof handshakeIssue>|ReturnType<typeof serviceIssue>|
+  'timeout'|'protocol'|'backlog';
+export type InterruptSource='barge_in'|'manual'|'server';
+export type DirectEvent={
+  kind:'ready'|'committed'|'asr_started'|'asr_done'|'speaking'|'listening'|'clear'|'stopped';
+  turnId:number;
+  source?:InterruptSource;
+  issue?:DirectIssue;
+};
+export type DirectMetrics={
+  connectMs:number|null; uploadedFrames:number; droppedFrames:number; receivedChunks:number;
+  interruptions:number; commitSentCount:number; committedCount:number; lastCommitAckMs:number|null;
+  lastAsrToPacketMs:number|null; lastCommitToAsrMs:number|null; lastCommitToPacketMs:number|null;
+};
+const emptyMetrics=():DirectMetrics=>({connectMs:null,uploadedFrames:0,droppedFrames:0,receivedChunks:0,
+  interruptions:0,commitSentCount:0,committedCount:0,lastCommitAckMs:null,lastAsrToPacketMs:null,
+  lastCommitToAsrMs:null,lastCommitToPacketMs:null});
+export type DirectSessionOptions={
+  model:SeedOptions;
+  instructions?:string;
+  onEvent?:(event:DirectEvent)=>void;
+  onAudio?:(turnId:number,pcm24k:Buffer)=>void;
+};
+type Reply={question:string;response:string};
+type Turn=Reply & {id:number;trim:number;received:boolean;ambiguous?:boolean;
+  asrAt?:number;commitAt?:number};
+const id=(value:unknown)=>{
+  if(value==null)return '';
+  if(typeof value!=='string' || value.length>256)throw Error();
+  return value;
+};
+const conflicts=(a:Reply,b:Reply)=>Boolean((a.question && b.question && a.question!==b.question) ||
+  (a.response && b.response && a.response!==b.response));
+const ms=(from:number,now:number)=>Math.round(now-from);
+const gap=(from:number|undefined,now:number)=>from===undefined?null:ms(from,now);
+
+// One instance, one provider session. The browser already uses PCM16k/24k;
+// there is no playback queue, recording, resampler, or transcript store here.
+export class DirectSession {
+  private model:SeedOptions;
+  private instructions?:string;
+  private onEvent:NonNullable<DirectSessionOptions['onEvent']>;
+  private onAudio:NonNullable<DirectSessionOptions['onAudio']>;
+  private ws?:WebSocket;
+  private phase:Phase='idle';
+  private issue?:DirectIssue;
+  private active=false;
+  private timer?:NodeJS.Timeout;
+  private shutdown=Promise.resolve(false);
+  private startedAt=0;
+  private serial=0;
+  private turnId=0;
+  private turn?:Turn;
+  private canceling?:Reply;
+  private retired=new Set<string>();
+  private lastCommitAt?:number;
+  private commitAt?:number;
+  private awaitingCommit:number[]=[];
+  private asrAt?:number;
+  private asrItem='';
+  private numbers=emptyMetrics();
+
+  constructor(options:DirectSessionOptions){
+    this.model=options.model;
+    this.instructions=options.instructions;
+    this.onEvent=options.onEvent??(()=>{});
+    this.onAudio=options.onAudio??(()=>{});
+  }
+  metrics():DirectMetrics{return {...this.numbers};}
+  status(){return {phase:this.phase,active:this.active,turnId:this.turnId,issue:this.issue,...this.metrics()};}
+
+  private emit(kind:DirectEvent['kind'],extra:Pick<DirectEvent,'source'|'issue'>={}){
+    this.onEvent({kind,turnId:this.turnId,...extra});
+  }
+  private arm(delay:number){
+    clearTimeout(this.timer);this.timer=setTimeout(()=>this.stop('timeout'),delay);
+    this.timer.unref();
+  }
+  start():boolean{
+    if(this.phase!=='idle')return false;
+    this.phase='connecting';this.active=true;this.startedAt=performance.now();
+    try{
+      const ws=this.ws=this.model.open();
+      this.arm(8500);
+      ws.on('error',()=>this.stop('network'));
+      ws.on('close',()=>this.stop('network'));
+      ws.once('unexpected-response',(_request,response)=>{
+        this.stop(handshakeIssue(response.statusCode));response.destroy();
+      });
+      ws.on('open',()=>{
+        if(!this.active)return;
+        const instructions=this.instructions;this.instructions=undefined;
+        this.send(createSession(this.model.voice,instructions,this.model.delivery));
+      });
+      ws.on('message',(raw,binary)=>{
+        if(!this.active)return;
+        try{
+          if(binary)throw Error();
+          const msg=JSON.parse(raw.toString());
+          if(!msg || typeof msg!=='object' || Array.isArray(msg) || typeof msg.type!=='string')throw Error();
+          this.receive(msg);
+        }catch{this.stop('protocol');}
+      });
+    }catch{this.stop('network');}
+    return this.active;
+  }
+  private send(msg:Packet):boolean{
+    if(!this.active)return false;
+    const ws=this.ws;
+    if(!ws || ws.readyState!==WebSocket.OPEN){this.stop('network');return false;}
+    try{ws.send(JSON.stringify({...msg,event_id:'event_'+(++this.serial)}));return true;}
+    catch{this.stop('network');return false;}
+  }
+  sendAudio(pcm16k:Buffer):boolean{
+    if(!this.active || this.phase==='connecting' || !Buffer.isBuffer(pcm16k) ||
+       pcm16k.length<2 || pcm16k.length>6400 || pcm16k.length%2)return false;
+    if(this.ws && this.ws.bufferedAmount>16384){this.numbers.droppedFrames++;return false;}
+    if(!this.send({type:'input_audio_buffer.append',audio:pcm16k.toString('base64')}))return false;
+    this.numbers.uploadedFrames++;return true;
+  }
+  commitInput():boolean{
+    if(!this.active || this.phase==='connecting')return false;
+    const now=performance.now();
+    if(this.lastCommitAt!==undefined && now-this.lastCommitAt<200)return false;
+    if(this.awaitingCommit.length>=8192){
+      this.stop('backlog');return false;
+    }
+    this.lastCommitAt=this.commitAt=now;this.awaitingCommit.push(now);
+    if(!this.send({type:'input_audio_buffer.commit'}))return false;
+    this.numbers.commitSentCount++;return true;
+  }
+  private remember(reply:Reply,event=''){
+    if(reply.question)this.retired.add('q:'+reply.question);
+    if(reply.response)this.retired.add('r:'+reply.response);
+    if(event)this.retired.add('e:'+event);
+    if(this.retired.size>8192)this.stop('backlog');
+  }
+  private retire(){
+    const turn=this.turn;this.turn=undefined;
+    if(turn)this.remember(turn);
+  }
+  private nextTurn(){
+    if(this.turnId>=0xffffffff){this.stop('backlog');return false;}
+    this.turnId++;return true;
+  }
+  interrupt(source:InterruptSource):boolean{
+    if(!this.active || this.phase==='connecting')return false;
+    if(this.phase==='interrupting'){
+      if(source==='server'){
+        clearTimeout(this.timer);this.canceling=undefined;this.phase='listening';this.emit('listening');
+      }
+      return false;
+    }
+    const generating=this.turn;
+    if(generating && source!=='server')this.canceling={question:generating.question,response:generating.response};
+    this.retire();
+    if(!this.active || !this.nextTurn())return false;
+    this.numbers.interruptions++;
+    this.asrAt=undefined;this.asrItem='';
+    this.emit('clear',{source});
+    if(!this.active)return true;
+    if(generating && source!=='server'){
+      this.phase='interrupting';this.arm(2500);this.send({type:'response.cancel'});
+    }else{this.phase='listening';this.emit('listening');}
+    return true;
+  }
+  private receive(msg:Packet){
+    if(msg.type==='error' || msg.type==='session.closed'){this.stop(serviceIssue(msg));return;}
+    if(this.phase==='connecting'){
+      if(msg.type!=='session.created')throw Error();
+      if(eventFailed(msg)){this.stop(serviceIssue(msg));return;}
+      clearTimeout(this.timer);this.numbers.connectMs=ms(this.startedAt,performance.now());
+      this.phase='listening';this.emit('ready');return;
+    }
+    if(msg.type==='input_audio_buffer.committed'){
+      if(eventFailed(msg)){this.stop(serviceIssue(msg));return;}
+      this.numbers.committedCount++;
+      this.numbers.lastCommitAckMs=gap(this.awaitingCommit.shift(),performance.now());
+      this.emit('committed');return;
+    }
+    if(msg.type==='conversation.item.input_audio_transcription.started'){
+      this.asrItem=id(msg.item_id);this.asrAt=undefined;this.emit('asr_started');return;
+    }
+    if(msg.type==='conversation.item.input_audio_transcription.completed'){
+      const item=id(msg.item_id);
+      if(eventFailed(msg) || (this.asrItem && item!==this.asrItem))return;
+      if(this.asrAt===undefined){
+        this.asrAt=performance.now();this.numbers.lastCommitToAsrMs=gap(this.commitAt,this.asrAt);
+        this.emit('asr_done');
+      }
+      return;
+    }
+    if(msg.type==='conversation.item.input_audio_transcription.failed'){
+      this.asrAt=undefined;this.asrItem='';return;
+    }
+    if(msg.type==='response.canceled'){
+      const event=id(msg.event_id),reply={question:id(msg.question_id),response:id(msg.response_id)};
+      const expected=this.canceling??this.turn;
+      if(this.retired.has('e:'+event) || !expected || conflicts(expected,reply))return;
+      if(!this.canceling && (this.retired.has('r:'+reply.response) || this.retired.has('q:'+reply.question)))return;
+      this.remember(reply,event);
+      if(this.active)this.interrupt('server');
+      return;
+    }
+    if(msg.type!=='response.output_audio.started' && msg.type!=='response.output_audio.delta' &&
+       msg.type!=='response.output_audio.done')return;
+    const question=id(msg.question_id),response=id(msg.response_id),reply={question,response};
+    // IDs learned from a retired generation never become a fresh reply.
+    // An ambiguous duplicate started event also seals anonymous late chunks.
+    if(this.retired.has('r:'+response) || this.retired.has('q:'+question)){
+      if(this.turn && msg.type==='response.output_audio.started')this.turn.ambiguous=true;
+      this.remember(reply);
+      if(this.canceling && !conflicts(this.canceling,reply)){
+        this.canceling.question||=question;this.canceling.response||=response;
+      }
+      return;
+    }
+    if(this.phase==='interrupting')return;
+    if(msg.type==='response.output_audio.started'){
+      if(eventFailed(msg)){this.stop(serviceIssue(msg));return;}
+      if(this.turn && conflicts(this.turn,reply))this.interrupt('server');
+      if(!this.active)return;
+      if(!this.turn){
+        if(!this.nextTurn())return;
+        this.turn={...reply,id:this.turnId,trim:9600,received:false,asrAt:this.asrAt,commitAt:this.commitAt};
+        this.asrAt=undefined;this.asrItem='';
+        this.commitAt=undefined;
+        this.numbers.lastAsrToPacketMs=this.numbers.lastCommitToPacketMs=null;
+        this.phase='responding';this.emit('speaking');
+      }
+    }
+    const turn=this.turn;
+    if(!turn || conflicts(turn,reply))return;
+    if(turn.ambiguous){
+      if(!(response && response===turn.response) && !(question && question===turn.question))return;
+      turn.ambiguous=false;
+    }
+    turn.response||=response;turn.question||=question;
+    if(msg.type==='response.output_audio.delta'){
+      if(!turn.question && !turn.response || eventFailed(msg))throw Error();
+      const raw=decodeAudio(msg.delta);
+      if(!raw.length || raw.length%2)throw Error();
+      this.numbers.receivedChunks++;
+      if(!turn.received){
+        turn.received=true;const at=performance.now();
+        this.numbers.lastAsrToPacketMs=gap(turn.asrAt,at);
+        this.numbers.lastCommitToPacketMs=gap(turn.commitAt,at);
+      }
+      // Skip at most 200 ms of digital silence, never a quiet nonzero sample.
+      let skip=0;
+      while(skip<Math.min(turn.trim,raw.length) && raw.readInt16LE(skip)===0)skip+=2;
+      turn.trim-=skip;
+      if(skip<raw.length){turn.trim=0;this.onAudio(turn.id,raw.subarray(skip));}
+    }else if(msg.type==='response.output_audio.done'){
+      this.retire();
+      if(this.active){this.phase='listening';this.emit('listening');}
+    }
+  }
+  stop(issue?:DirectIssue):boolean{
+    if(!this.active)return false;
+    this.active=false;this.issue=issue;this.phase=issue?'failed':'stopped';
+    clearTimeout(this.timer);this.instructions=undefined;this.turn=undefined;this.canceling=undefined;
+    this.retired.clear();this.awaitingCommit.length=0;this.asrItem='';this.asrAt=undefined;
+    const ws=this.ws;this.ws=undefined;
+    if(ws)this.shutdown=disconnect(ws);
+    this.emit('stopped',issue?{issue}:{});
+    return true;
+  }
+  whenClosed(){return this.shutdown;}
+}

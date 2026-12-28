@@ -1,0 +1,303 @@
+/*! Copyright (c) 2026 xueheyezi and WhaleCall contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+import {createServer,type IncomingMessage,type ServerResponse} from 'node:http';
+import {readFile,realpath} from 'node:fs/promises';
+import {join,relative,isAbsolute} from 'node:path';
+import {randomBytes,timingSafeEqual} from 'node:crypto';
+import WebSocket,{WebSocketServer,type RawData} from 'ws';
+import {defaults,delivery,type Delivery} from './delivery.ts';
+import type {SeedOptions} from './seed.ts';
+import {DirectSession,type DirectEvent,type DirectMetrics} from './direct-session.ts';
+
+export type EotMode='server'|'client';
+type Packet=Record<string,unknown>;
+type Asset='index.html'|'app.js'|'worklet.js'|'styles.css';
+export type DirectServerOptions={
+  model:SeedOptions; instructions?:string; personaName:string; staticDir:string;
+  host?:'127.0.0.1'|'localhost'|'::1'; port?:number; maxSeconds?:number; idleMs?:number;
+  allowedOrigins?:readonly string[]; eotMode?:EotMode; bargeIn?:boolean;
+  // In-memory static assets for deterministic tests; production uses staticDir.
+  readAsset?:(name:Asset)=>Promise<Buffer|string>;
+};
+type Client={
+  socket:WebSocket; authenticated:boolean; authTimer?:NodeJS.Timeout; idleTimer?:NodeJS.Timeout;
+  limitTimer?:NodeJS.Timeout; eotMode:EotMode; bargeIn:boolean; session?:DirectSession;
+  finishing:boolean; done?:Promise<void>;
+};
+
+const assets:Record<string,{file:Asset;mime:string}>={
+  '/':{file:'index.html',mime:'text/html; charset=utf-8'},
+  '/app.js':{file:'app.js',mime:'text/javascript; charset=utf-8'},
+  '/worklet.js':{file:'worklet.js',mime:'text/javascript; charset=utf-8'},
+  '/styles.css':{file:'styles.css',mime:'text/css; charset=utf-8'},
+};
+const own=(obj:object,key:PropertyKey)=>Object.hasOwn(obj,key);
+const record=(value:unknown):Packet=>{
+  if(!value || typeof value!=='object' || Array.isArray(value))throw Error();
+  return value as Packet;
+};
+const exact=(msg:Packet,keys:string[])=>Object.keys(msg).every(k=>keys.includes(k));
+const mode=(value:unknown):value is EotMode=>value==='server'||value==='client';
+const uint=(value:unknown,min:number,max:number):value is number=>
+  typeof value==='number' && Number.isInteger(value) && value>=min && value<=max;
+const metricsEmpty=():DirectMetrics=>({connectMs:null,uploadedFrames:0,droppedFrames:0,
+  receivedChunks:0,interruptions:0,commitSentCount:0,committedCount:0,lastCommitAckMs:null,
+  lastAsrToPacketMs:null,lastCommitToAsrMs:null,lastCommitToPacketMs:null});
+function rawBuffer(data:RawData){
+  return Buffer.isBuffer(data)?data:Array.isArray(data)?Buffer.concat(data):Buffer.from(data);
+}
+
+// A loopback-only, one-client server. Origins and pairing prove access to the
+// local page, never grant authority to change provider, credentials or prompts.
+export class DirectServer {
+  private opts:DirectServerOptions;
+  private hostname:string;
+  private requestedPort:number;
+  private maxSeconds:number;
+  private idleMs:number;
+  private pairing=randomBytes(32).toString('base64url');
+  private allowedOrigins:Set<string>;
+  private delivery:Delivery;
+  private eotMode:EotMode;
+  private bargeIn:boolean;
+  private port=0;
+  private url='';
+  private closing=false;
+  private started=false;
+  private closingJob?:Promise<void>;
+  private active?:Client;
+  private clients=new Set<Client>();
+  private http=createServer((req,res)=>{void this.serve(req,res);});
+  private wss=new WebSocketServer({noServer:true,perMessageDeflate:false,maxPayload:8192});
+
+  constructor(opts:DirectServerOptions){
+    this.opts=opts;
+    this.hostname=opts.host??'127.0.0.1';
+    this.requestedPort=opts.port??6130;
+    this.maxSeconds=opts.maxSeconds??120;
+    this.idleMs=opts.idleMs??15000;
+    this.eotMode=opts.eotMode??'server';this.bargeIn=opts.bargeIn??true;
+    if(!['127.0.0.1','localhost','::1'].includes(this.hostname) ||
+       !uint(this.requestedPort,0,65535) || !uint(this.maxSeconds,10,600) ||
+       !uint(this.idleMs,1,600000) || !mode(this.eotMode) || typeof this.bargeIn!=='boolean' ||
+       typeof opts.personaName!=='string' || !opts.personaName.trim() || opts.personaName.length>80 ||
+       /[\x00-\x1f\x7f]/.test(opts.personaName) || typeof opts.staticDir!=='string')throw Error('invalid direct settings');
+    this.delivery=delivery(opts.model.delivery??defaults);
+    this.allowedOrigins=new Set();
+    for(const origin of opts.allowedOrigins??[]){
+      const u=new URL(origin);
+      if((u.protocol!=='http:'&&u.protocol!=='https:') || u.origin!==origin)throw Error('invalid origin');
+      this.allowedOrigins.add(origin);
+    }
+    this.http.on('upgrade',(req,socket,head)=>{
+      if(this.closing || req.method!=='GET' || req.url!=='/ws' || !this.hostAllowed(req) ||
+         !this.originAllowed(req.headers.origin) || this.clients.size>=16){
+        socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+        return;
+      }
+      this.wss.handleUpgrade(req,socket,head,ws=>this.accept(ws));
+    });
+    this.http.on('clientError',(_error,socket)=>socket.destroy());
+  }
+  async start():Promise<{url:string;port:number;token:string}>{
+    if(this.started || this.closing)throw Error('direct server unavailable');
+    this.started=true;
+    await new Promise<void>((resolve,reject)=>{
+      const failed=()=>reject(Error('direct server unavailable'));
+      this.http.once('error',failed);
+      this.http.listen(this.requestedPort,this.hostname,()=>{
+        this.http.off('error',failed);resolve();
+      });
+    });
+    const address=this.http.address();
+    if(!address || typeof address==='string')throw Error('direct server unavailable');
+    this.port=address.port;
+    this.url='http://'+(this.hostname==='::1'?'[::1]':this.hostname)+':'+this.port+'/';
+    this.http.on('error',()=>{void this.close();});
+    return {url:this.url,port:this.port,token:this.pairing};
+  }
+  status(){return {active:!!this.active?.session?.status().active,
+    connected:!!this.active,metrics:this.active?.session?.metrics()??metricsEmpty()};}
+  private hostAllowed(req:IncomingMessage){
+    const host=req.headers.host?.toLowerCase();
+    return !!host && ['127.0.0.1','localhost','[::1]'].some(h=>host===h+':'+this.port ||
+      (this.port===80&&host===h));
+  }
+  private originAllowed(origin:unknown){
+    if(typeof origin!=='string')return false;
+    return ['127.0.0.1','localhost','[::1]'].some(h=>origin==='http://'+h+':'+this.port ||
+      (this.port===80&&origin==='http://'+h)) || this.allowedOrigins.has(origin);
+  }
+  private headers(res:ServerResponse){
+    const connect=['ws://127.0.0.1:'+this.port,'ws://localhost:'+this.port,'ws://[::1]:'+this.port].join(' ');
+    res.setHeader('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'self'; "+
+      "connect-src 'self' "+connect+"; worker-src 'self'; media-src 'self' blob:; img-src 'self' data:; "+
+      "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+    res.setHeader('X-Content-Type-Options','nosniff');
+    res.setHeader('Referrer-Policy','no-referrer');
+    res.setHeader('Cache-Control','no-store');
+    res.setHeader('Cross-Origin-Resource-Policy','same-origin');
+    res.setHeader('Permissions-Policy','microphone=(self)');
+  }
+  private async serve(req:IncomingMessage,res:ServerResponse){
+    this.headers(res);
+    if(!this.hostAllowed(req)){res.writeHead(403).end();return;}
+    if(req.method!=='GET'&&req.method!=='HEAD'){res.writeHead(405).end();return;}
+    const path=req.url??'';
+    if(!own(assets,path)){res.writeHead(404).end();return;}
+    const asset=assets[path];
+    try{
+      let body:Buffer|string;
+      if(this.opts.readAsset)body=await this.opts.readAsset(asset.file);
+      else{
+        const base=await realpath(this.opts.staticDir),file=await realpath(join(base,asset.file));
+        const path=relative(base,file);
+        if(!path || path==='..' || path.startsWith('../') || path.startsWith('..\\') || isAbsolute(path))throw Error();
+        body=await readFile(file);
+      }
+      res.setHeader('Content-Type',asset.mime);res.setHeader('Content-Length',Buffer.byteLength(body));
+      res.writeHead(200).end(req.method==='HEAD'?undefined:body);
+    }catch{res.writeHead(404).end();}
+  }
+  private send(client:Client,data:Packet|Buffer){
+    if(client.socket.readyState!==WebSocket.OPEN)return false;
+    try{client.socket.send(Buffer.isBuffer(data)?data:JSON.stringify(data));return true;}
+    catch{void this.finish(client,'disconnect');return false;}
+  }
+  private deny(client:Client,reason:'auth'|'busy'|'protocol'){
+    this.send(client,{type:'error',reason});
+    void this.finish(client,reason,false);
+    client.socket.close(1008);
+  }
+  private accept(socket:WebSocket){
+    if(this.closing){socket.close(1001);return;}
+    const client:Client={socket,authenticated:false,eotMode:this.eotMode,bargeIn:this.bargeIn,finishing:false};
+    this.clients.add(client);
+    socket.on('error',()=>{void this.finish(client,'disconnect');});
+    socket.on('close',()=>{void this.finish(client,'disconnect');});
+    client.authTimer=setTimeout(()=>this.deny(client,'auth'),3000);client.authTimer.unref();
+    socket.on('message',(raw,binary)=>{
+      if(client.finishing)return;
+      try{
+        const data=rawBuffer(raw);
+        if(!client.authenticated){
+          if(binary){this.deny(client,'auth');return;}
+          let auth:Packet;try{auth=record(JSON.parse(data.toString()));}catch{this.deny(client,'auth');return;}
+          const secret=auth.token;
+          if(auth.type!=='auth' || Object.keys(auth).length!==2 || typeof secret!=='string' ||
+             Buffer.byteLength(secret)!==Buffer.byteLength(this.pairing) ||
+             !timingSafeEqual(Buffer.from(secret),Buffer.from(this.pairing))){
+            this.deny(client,'auth');return;
+          }
+          if(this.active){this.deny(client,'busy');return;}
+          clearTimeout(client.authTimer);client.authenticated=true;this.active=client;
+          this.refreshIdle(client);
+          this.send(client,{type:'ready',personaName:this.opts.personaName,maxSeconds:this.maxSeconds,
+            delivery:{...this.delivery},eotMode:client.eotMode});
+          return;
+        }
+        if(binary){
+          if(data.length<2 || data.length>6400 || data.length%2){this.deny(client,'protocol');return;}
+          if(!client.session?.status().active){this.send(client,{type:'error',reason:'not-started'});return;}
+          this.refreshIdle(client);client.session.sendAudio(data);return;
+        }
+        const msg=record(JSON.parse(data.toString()));
+        this.command(client,msg);
+      }catch{this.deny(client,client.authenticated?'protocol':'auth');}
+    });
+  }
+  private refreshIdle(client:Client){
+    clearTimeout(client.idleTimer);
+    client.idleTimer=setTimeout(()=>{void this.finish(client,'idle');},this.idleMs);client.idleTimer.unref();
+  }
+  private config(client:Client,msg:Packet){
+    if(!exact(msg,['type','eotMode','bargeIn']) ||
+       (own(msg,'eotMode')&&!mode(msg.eotMode)) ||
+       (own(msg,'bargeIn')&&typeof msg.bargeIn!=='boolean'))return false;
+    if(mode(msg.eotMode))client.eotMode=msg.eotMode;
+    if(typeof msg.bargeIn==='boolean')client.bargeIn=msg.bargeIn;
+    return true;
+  }
+  private event(client:Client,event:DirectEvent){
+    if(event.kind==='stopped'){
+      if(!client.finishing)void this.finish(client,event.issue??'stopped');
+    }else if(!client.finishing)this.send(client,{type:'event',...event});
+  }
+  private audio(client:Client,turnId:number,pcm:Buffer){
+    if(client.finishing)return;
+    if(client.socket.bufferedAmount>512*1024){void this.finish(client,'backlog');return;}
+    const frame=Buffer.allocUnsafe(4+pcm.length);
+    frame.writeUInt32LE(turnId,0);pcm.copy(frame,4);
+    this.send(client,frame);
+  }
+  private command(client:Client,msg:Packet){
+    switch(msg.type){
+      case 'ping':
+        if(!exact(msg,['type']))break;
+        this.refreshIdle(client);this.send(client,{type:'pong'});return;
+      case 'start':
+        if(!this.config(client,msg))break;
+        if(client.session){this.send(client,{type:'error',reason:'busy'});return;}
+        this.refreshIdle(client);
+        client.session=new DirectSession({model:this.opts.model,instructions:this.opts.instructions,
+          onEvent:event=>this.event(client,event),onAudio:(id,pcm)=>this.audio(client,id,pcm)});
+        client.limitTimer=setTimeout(()=>{void this.finish(client,'limit');},this.maxSeconds*1000);
+        client.limitTimer.unref();client.session.start();return;
+      case 'config':
+        if(!this.config(client,msg))break;
+        this.refreshIdle(client);this.send(client,{type:'config',eotMode:client.eotMode,bargeIn:client.bargeIn});return;
+      case 'commit':
+        if(!exact(msg,['type']))break;
+        this.refreshIdle(client);client.session?.commitInput();return;
+      case 'interrupt':
+        if(!exact(msg,['type','source'])||(own(msg,'source')&&msg.source!=='manual'&&msg.source!=='barge_in'))break;
+        this.refreshIdle(client);
+        if(msg.source!=='barge_in'||client.bargeIn)client.session?.interrupt(msg.source==='barge_in'?'barge_in':'manual');
+        return;
+      case 'stop':
+        if(!exact(msg,['type']))break;
+        void this.finish(client,'user');return;
+    }
+    this.deny(client,'protocol');
+  }
+  private finish(client:Client,reason:string,notify=true):Promise<void>{
+    if(client.finishing)return client.done??Promise.resolve();
+    client.finishing=true;clearTimeout(client.authTimer);clearTimeout(client.idleTimer);clearTimeout(client.limitTimer);
+    client.done=(async()=>{
+      const session=client.session;
+      session?.stop();
+      const closed=await (session?.whenClosed()??Promise.resolve(false));
+      if(client.authenticated && notify && client.socket.readyState===WebSocket.OPEN){
+        // Let the final frame reach the transport before close/termination;
+        // a stalled client must not hold the server or the call open forever.
+        await new Promise<void>(resolve=>{
+          const timer=setTimeout(resolve,250);timer.unref();
+          const done=()=>{clearTimeout(timer);resolve();};
+          try{client.socket.send(JSON.stringify({type:'ended',reason,closed,metrics:session?.metrics()??metricsEmpty()}),done);}
+          catch{done();}
+        });
+      }
+      if(client.socket.readyState===WebSocket.OPEN)client.socket.close(1000);
+      if(this.active===client)this.active=undefined;
+      this.clients.delete(client);
+    })();
+    return client.done;
+  }
+  close():Promise<void>{
+    if(this.closingJob)return this.closingJob;
+    this.closing=true;
+    this.closingJob=(async()=>{
+      const clients=[...this.clients];
+      await Promise.all(clients.map(client=>this.finish(client,'closed')));
+      for(const socket of this.wss.clients)socket.terminate();
+      await new Promise<void>(resolve=>this.wss.close(()=>resolve()));
+      await new Promise<void>(resolve=>{this.http.close(()=>resolve());this.http.closeAllConnections();});
+      this.pairing='';
+    })();
+    return this.closingJob;
+  }
+}
+
+export function createDirectServer(options:DirectServerOptions){return new DirectServer(options);}

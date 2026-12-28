@@ -1,0 +1,342 @@
+/*! Copyright (c) 2026 xueheyezi and WhaleCall contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+import {request} from 'node:http';
+import {PassThrough} from 'node:stream';
+import {setTimeout as delay} from 'node:timers/promises';
+import WebSocket from 'ws';
+import {fakeSeed,asr,tts} from './fake-seed.mjs';
+import {DirectSession} from '../src/direct-session.ts';
+import {createDirectServer} from '../src/direct-server.ts';
+import {confirmDirect,runDirect} from '../scripts/direct-voice.mjs';
+
+const marker='fixture-private-marker';
+const until=async fn=>{
+  const end=Date.now()+3000;
+  while(!fn()){if(Date.now()>end)throw Error('fixture deadline');await delay(5);}
+};
+const secretFree=(value,secrets)=>assert.ok(secrets.every(s=>!JSON.stringify(value).includes(s)));
+const pcm=value=>{const p=Buffer.alloc(2);p.writeInt16LE(value);return p;};
+const audio=data=>({delta:data.toString('base64')});
+
+async function sessionFixture(t){
+  const seed=await fakeSeed(t),events=[],frames=[];
+  let socket;
+  const voice=new DirectSession({model:{...seed.options,open:()=>socket=seed.options.open()},
+    instructions:marker,onEvent:e=>events.push(e),onAudio:(id,data)=>frames.push({id,data})});
+  assert.equal(voice.sendAudio(pcm(1)),false);assert.equal(voice.commitInput(),false);
+  voice.start();assert.equal(voice.sendAudio(pcm(1)),false);assert.equal(voice.commitInput(),false);
+  await until(()=>voice.status().phase==='listening');
+  return {...seed,voice,events,frames,socket,stop:async()=>{voice.stop();return await voice.whenClosed();}};
+}
+
+test('direct session validates PCM16k and drops backpressure without closing or retransmitting',async t=>{
+  const f=await sessionFixture(t);
+  assert.equal(f.events[0].kind,'ready');
+  assert.ok(Number.isInteger(f.voice.metrics().connectMs));
+  for(const invalid of [Buffer.alloc(0),Buffer.alloc(1),Buffer.alloc(3),Buffer.alloc(6402),'raw',null])
+    assert.equal(f.voice.sendAudio(invalid),false);
+  const input=Buffer.alloc(6400,7);
+  assert.equal(f.voice.sendAudio(pcm(1)),true);assert.equal(f.voice.sendAudio(input),true);
+  Object.defineProperty(f.socket,'bufferedAmount',{configurable:true,get:()=>16385});
+  assert.equal(f.voice.sendAudio(pcm(2)),false);assert.equal(f.voice.status().active,true);
+  delete f.socket.bufferedAmount;
+  await until(()=>f.events.filter(e=>e.kind==='ready').length===1&&f.input.length>=3);
+  const sent=f.input.filter(e=>e.type==='input_audio_buffer.append');
+  assert.equal(sent.length,2);assert.ok(Buffer.from(sent[1].audio,'base64').equals(input));
+  assert.equal(f.voice.metrics().uploadedFrames,2);assert.equal(f.voice.metrics().droppedFrames,1);
+  assert.equal(f.input[0].session.audio.input.format.rate,16000);
+  assert.equal(f.input[0].session.audio.output.format.rate,24000);
+  assert.ok(f.input[0].session.instructions.includes(marker));
+  secretFree(f.voice.status(),[marker,f.key]);
+  assert.equal(await f.stop(),true);assert.equal(f.voice.stop(),false);assert.equal(f.voice.start(),false);
+});
+
+test('commit throttle, first ASR/audio timing, acknowledgments and fixed-category provider error',async t=>{
+  const f=await sessionFixture(t);
+  let now=1000;t.mock.method(performance,'now',()=>now);
+  assert.equal(f.voice.commitInput(),true);now=1199;assert.equal(f.voice.commitInput(),false);
+  now=1200;assert.equal(f.voice.commitInput(),true);
+  await until(()=>f.input.filter(e=>e.type==='input_audio_buffer.commit').length===2);
+  now=1230;f.send('input_audio_buffer.committed',{item_id:marker});
+  await until(()=>f.voice.metrics().committedCount===1);
+  assert.equal(f.voice.metrics().lastCommitAckMs,230);
+  now=1240;f.send('input_audio_buffer.committed',{status_code:0});
+  await until(()=>f.voice.metrics().committedCount===2);
+  assert.equal(f.voice.metrics().lastCommitAckMs,40);
+  now=1280;f.send(asr+'started',{item_id:'item'});f.send(asr+'completed',{item_id:'item',transcript:marker});
+  await until(()=>f.events.some(e=>e.kind==='asr_done'));
+  now=1330;f.output('started',1);f.send(tts+'delta',audio(pcm(1)));
+  await until(()=>f.frames.length===1);
+  assert.equal(f.voice.metrics().lastCommitToAsrMs,80);
+  assert.equal(f.voice.metrics().lastCommitToPacketMs,130);
+  assert.equal(f.voice.metrics().lastAsrToPacketMs,50);
+  assert.equal(f.voice.metrics().commitSentCount,2);
+  f.send('input_audio_buffer.committed',{error:{message:'InvalidSpeaker '+marker}});
+  await until(()=>!f.voice.status().active);
+  assert.equal(f.voice.status().issue,'speaker');assert.equal(await f.voice.whenClosed(),true);
+  secretFree([f.voice.status(),f.events],[marker,f.key]);
+});
+
+test('24kHz leading silence trim is capped at 200ms and preserves the first weak and subsequent samples',async t=>{
+  const f=await sessionFixture(t);
+  f.output('started',1);f.send(tts+'delta',audio(Buffer.alloc(9598)));
+  f.send(tts+'delta',audio(Buffer.concat([pcm(0),pcm(1),pcm(0),pcm(-1)])));
+  f.send(tts+'delta',audio(pcm(0)));f.output('done',1);
+  await until(()=>f.frames.length===2 && f.voice.status().phase==='listening');
+  assert.ok(f.frames[0].data.equals(Buffer.concat([pcm(1),pcm(0),pcm(-1)])));
+  assert.ok(f.frames[1].data.equals(pcm(0)));assert.equal(f.frames[0].id,f.frames[1].id);
+  f.output('started',2);f.output('delta',2,audio(Buffer.alloc(9604)));
+  await until(()=>f.frames.length===3);
+  assert.equal(f.frames[2].data.length,4);assert.ok(f.frames[2].id>f.frames[0].id);
+  assert.equal(f.voice.metrics().receivedChunks,4);
+  assert.equal(await f.stop(),true);
+});
+
+test('interrupt atomically clears generation, correlates cancellation and rejects retired or ambiguous anonymous audio',async t=>{
+  const f=await sessionFixture(t);
+  f.output('started',1);f.send(tts+'delta',audio(pcm(1)));await until(()=>f.frames.length===1);
+  const old=f.frames[0].id;
+  assert.equal(f.voice.interrupt('barge_in'),true);
+  const clear=f.events.at(-1);assert.equal(clear.kind,'clear');assert.equal(clear.source,'barge_in');assert.ok(clear.turnId>old);
+  assert.equal(f.voice.status().phase,'interrupting');assert.equal(f.voice.interrupt('manual'),false);
+  f.output('delta',1,audio(pcm(2)));f.output('started',2);f.send(tts+'delta',audio(pcm(3)));
+  f.send('response.canceled',{response_id:'unrelated'});
+  await delay(25);assert.equal(f.voice.status().phase,'interrupting');assert.equal(f.frames.length,1);
+  f.send('response.canceled',{response_id:'r1',event_id:'cancel-1'});
+  await until(()=>f.voice.status().phase==='listening');
+  f.output('started',2);f.output('started',1);f.send(tts+'delta',audio(pcm(4)));
+  f.output('delta',2,audio(pcm(5)));f.send(tts+'delta',audio(pcm(6)));
+  await until(()=>f.frames.length===3);
+  assert.ok(f.frames[1].id>old);assert.equal(f.frames[1].id,f.frames[2].id);
+  assert.ok(f.frames[1].data.equals(pcm(5))&&f.frames[2].data.equals(pcm(6)));
+  f.send('response.canceled',{response_id:'r1',event_id:'cancel-1'});
+  f.send('response.canceled',{response_id:'r2',event_id:'server-2'});
+  await until(()=>f.voice.metrics().interruptions===2);
+  assert.equal(f.voice.status().phase,'listening');
+  assert.equal(f.input.filter(e=>e.type==='response.cancel').length,1);
+  assert.equal(await f.stop(),true);
+});
+
+test('invalid output audio stops without exposing raw content',async t=>{
+  const f=await sessionFixture(t);f.output('started',1);
+  f.output('delta',1,audio(Buffer.alloc(3)));
+  await until(()=>!f.voice.status().active);
+  assert.equal(f.voice.status().issue,'protocol');assert.equal(f.frames.length,0);
+  assert.equal(await f.voice.whenClosed(),true);
+  secretFree(f.events,[marker,f.key]);
+});
+
+test('connecting and unacknowledged interruption use the specified bounded timeouts without reconnecting',async t=>{
+  const native=setTimeout;
+  let connectDeadline,cancelDeadline;
+  t.mock.method(globalThis,'setTimeout',(fn,ms,...args)=>{
+    if(ms===8500){connectDeadline=fn;return native(fn,60000,...args);}
+    if(ms===2500){cancelDeadline=fn;return native(fn,60000,...args);}
+    return native(fn,ms,...args);
+  });
+  const manual=await fakeSeed(t,{manual:true});
+  const connecting=new DirectSession({model:manual.options});
+  connecting.start();await until(()=>manual.input.length===1);
+  assert.equal(typeof connectDeadline,'function');connectDeadline();
+  assert.equal(connecting.status().issue,'timeout');assert.equal(await connecting.whenClosed(),true);
+  assert.equal(connecting.start(),false);assert.equal(manual.sessions.length,1);
+  const f=await sessionFixture(t);
+  f.output('started',1);await until(()=>f.voice.status().phase==='responding');
+  assert.equal(f.voice.interrupt('manual'),true);
+  assert.equal(typeof cancelDeadline,'function');cancelDeadline();
+  assert.equal(f.voice.status().issue,'timeout');assert.equal(await f.voice.whenClosed(),true);
+  assert.equal(f.voice.start(),false);assert.equal(f.sessions.length,1);
+});
+
+async function serverFixture(t,options={}){
+  const seed=await fakeSeed(t);
+  const server=createDirectServer({model:seed.options,instructions:marker,personaName:'测试鱼',
+    port:0,staticDir:'unused',readAsset:async name=>'fixture '+name,...options});
+  const info=await server.start();
+  t.after(()=>server.close());
+  return {seed,server,info,origin:'http://127.0.0.1:'+info.port,ws:'ws://127.0.0.1:'+info.port+'/ws'};
+}
+async function client(f,origin=f.origin){
+  const ws=new WebSocket(f.ws,{origin}),messages=[],frames=[];
+  ws.on('message',(raw,binary)=>{if(binary)frames.push(Buffer.from(raw));else messages.push(JSON.parse(raw.toString()));});
+  ws.on('error',()=>{});
+  await once(ws,'open');
+  return {ws,messages,frames,send:data=>ws.send(JSON.stringify(data)),
+    wait:async fn=>{await until(()=>messages.some(fn));return messages.find(fn);},
+    auth(token=f.info.token){ws.send(JSON.stringify({type:'auth',token}));}};
+}
+function http(f,path,method='GET',host){
+  return new Promise((resolve,reject)=>{
+    const req=request({host:'127.0.0.1',port:f.info.port,path,method,headers:host?{Host:host}:{}},res=>{
+      const chunks=[];res.on('data',c=>chunks.push(c));res.on('end',()=>resolve({status:res.statusCode,headers:res.headers,body:Buffer.concat(chunks)}));
+    });req.on('error',reject);req.end();
+  });
+}
+function rejectedUpgrade(f,origin,url=f.ws){
+  return new Promise((resolve,reject)=>{
+    const ws=new WebSocket(url,{origin});
+    ws.on('error',()=>{});
+    ws.once('unexpected-response',(_req,res)=>{const code=res.statusCode;res.resume();ws.terminate();resolve(code);});
+    ws.once('open',()=>{ws.terminate();reject(Error('unexpected upgrade'));});
+  });
+}
+
+test('HTTP exposes only exact static paths and loopback host; WS checks origin, port and path',async t=>{
+  const f=await serverFixture(t,{allowedOrigins:['https://fixture.invalid']});
+  const home=await http(f,'/');
+  assert.equal(home.status,200);assert.equal(home.body.toString(),'fixture index.html');
+  assert.equal(home.headers['cache-control'],'no-store');assert.equal(home.headers['referrer-policy'],'no-referrer');
+  assert.equal(home.headers['x-content-type-options'],'nosniff');assert.ok(home.headers['content-security-policy'].includes("frame-ancestors 'none'"));
+  for(const path of ['/app.js','/worklet.js','/styles.css'])assert.equal((await http(f,path)).status,200);
+  assert.equal((await http(f,'/','HEAD')).body.length,0);
+  for(const path of ['/index.html','/../app.js','/%2e%2e/app.js','/app.js?x=1','/config/test','/__proto__'])
+    assert.equal((await http(f,path)).status,404);
+  assert.equal((await http(f,'/','POST')).status,405);
+  assert.equal((await http(f,'/','GET','fixture.invalid:'+f.info.port)).status,403);
+  for(const origin of ['http://fixture.invalid:'+f.info.port,'http://127.0.0.1:1','null','https://127.0.0.1:'+f.info.port])
+    assert.equal(await rejectedUpgrade(f,origin),403);
+  assert.equal(await rejectedUpgrade(f,undefined),403);
+  assert.equal(await rejectedUpgrade(f,f.origin,f.ws+'?x=1'),403);
+  const allowed=await client(f,'https://fixture.invalid');allowed.auth();
+  assert.equal((await allowed.wait(m=>m.type==='ready')).type,'ready');
+  allowed.ws.close();await until(()=>!f.server.status().connected);
+  assert.equal(f.seed.sessions.length,0);
+  assert.throws(()=>createDirectServer({model:f.seed.options,personaName:'test',staticDir:'unused',host:'0.0.0.0'}));
+  for(const value of [9,601,10.5])assert.throws(()=>createDirectServer({model:f.seed.options,personaName:'test',staticDir:'unused',maxSeconds:value}));
+});
+
+test('auth is first, token comparison is exact, and one authenticated client owns the lock',async t=>{
+  const f=await serverFixture(t);
+  assert.ok(/^[A-Za-z0-9_-]{43}$/.test(f.info.token));
+  const bad=await client(f);bad.auth('wrong');
+  assert.equal((await bad.wait(m=>m.type==='error')).reason,'auth');
+  const badCommand=await client(f);badCommand.send({type:'start'});
+  assert.equal((await badCommand.wait(m=>m.type==='error')).reason,'auth');
+  const owner=await client(f,'http://localhost:'+f.info.port);owner.auth();
+  const ready=await owner.wait(m=>m.type==='ready');
+  assert.equal(ready.personaName,'测试鱼');assert.equal(ready.maxSeconds,120);assert.equal(ready.eotMode,'server');
+  secretFree(ready,[f.info.token,f.seed.key,marker]);
+  const other=await client(f);other.auth();assert.equal((await other.wait(m=>m.type==='error')).reason,'busy');
+  owner.send({type:'ping'});await owner.wait(m=>m.type==='pong');assert.equal(f.seed.sessions.length,0);
+  owner.ws.close();await until(()=>!f.server.status().connected);
+  const next=await client(f);next.auth();await next.wait(m=>m.type==='ready');next.ws.close();
+});
+
+test('authenticated start only creates one provider session, frames 24kHz audio with LE turnID, configures barge-in and closes safely',async t=>{
+  const f=await serverFixture(t),c=await client(f);c.auth();await c.wait(m=>m.type==='ready');
+  c.send({type:'start',eotMode:'client',bargeIn:false});await c.wait(m=>m.type==='event'&&m.kind==='ready');
+  c.send({type:'start'});assert.equal((await c.wait(m=>m.type==='error')).reason,'busy');
+  c.ws.send(pcm(7));await until(()=>f.seed.input.some(e=>e.type==='input_audio_buffer.append'));
+  assert.equal(f.seed.sessions.length,1);
+  c.send({type:'commit'});await until(()=>f.seed.input.some(e=>e.type==='input_audio_buffer.commit'));
+  f.seed.send('input_audio_buffer.committed');await c.wait(m=>m.kind==='committed');
+  f.seed.output('started',1);f.seed.output('delta',1,audio(Buffer.concat([pcm(0),pcm(1),pcm(2)])));
+  const speak=await c.wait(m=>m.kind==='speaking');await until(()=>c.frames.length===1);
+  assert.equal(c.frames[0].readUInt32LE(0),speak.turnId);
+  assert.ok(c.frames[0].subarray(4).equals(Buffer.concat([pcm(1),pcm(2)])));
+  c.send({type:'interrupt',source:'barge_in'});c.send({type:'ping'});await c.wait(m=>m.type==='pong');
+  assert.ok(!f.seed.input.some(e=>e.type==='response.cancel'));
+  c.send({type:'config',bargeIn:true,eotMode:'client'});await c.wait(m=>m.type==='config'&&m.bargeIn===true);
+  c.send({type:'interrupt',source:'barge_in'});const clear=await c.wait(m=>m.kind==='clear');
+  assert.ok(clear.turnId>speak.turnId);
+  await until(()=>f.seed.input.some(e=>e.type==='response.cancel'));
+  f.seed.send('response.canceled',{response_id:'r1'});
+  c.send({type:'stop'});const ended=await c.wait(m=>m.type==='ended');
+  assert.equal(ended.reason,'user');assert.equal(ended.closed,true);assert.equal(ended.metrics.interruptions,1);
+  assert.equal(ended.metrics.uploadedFrames,1);assert.equal(ended.metrics.commitSentCount,1);
+  secretFree([c.messages,f.server.status()],[f.info.token,f.seed.key,marker]);await until(()=>!f.server.status().connected);
+});
+
+test('disconnect awaits provider close and frees lock; malformed authenticated messages never forward arbitrary data',async t=>{
+  const f=await serverFixture(t),c=await client(f);
+  c.auth();await c.wait(m=>m.type==='ready');c.send({type:'start'});
+  await c.wait(m=>m.kind==='ready');c.ws.close();
+  await until(()=>f.seed.input.some(e=>e.type==='session.close')&&!f.server.status().connected);
+  const next=await client(f);next.auth();await next.wait(m=>m.type==='ready');
+  next.send({type:'start',key:marker});assert.equal((await next.wait(m=>m.type==='error')).reason,'protocol');
+  assert.equal(f.seed.sessions.length,1);secretFree(next.messages,[marker]);
+});
+
+test('server close keeps the provider session lock until close acknowledgment and sends final metrics',async t=>{
+  const seed=await fakeSeed(t,{manual:true});
+  const server=createDirectServer({model:seed.options,personaName:'测试鱼',staticDir:'unused',port:0});
+  const info=await server.start();
+  t.after(()=>server.close());
+  const c=await client({info,origin:'http://127.0.0.1:'+info.port,ws:'ws://127.0.0.1:'+info.port+'/ws'});
+  c.auth();await c.wait(m=>m.type==='ready');c.send({type:'start'});
+  await until(()=>seed.input.length===1);seed.send('session.created');await c.wait(m=>m.kind==='ready');
+  let requested=false,finished=false;
+  const remote=seed.sessions[0].socket;
+  remote.removeAllListeners('message');
+  remote.on('message',raw=>{if(JSON.parse(raw.toString()).type==='session.close')requested=true;});
+  const closing=server.close().then(()=>{finished=true;});
+  await until(()=>requested);assert.equal(finished,false);assert.equal(server.status().connected,true);
+  seed.send('session.closed');
+  const ended=await c.wait(m=>m.type==='ended');await closing;
+  assert.equal(ended.reason,'closed');assert.equal(ended.closed,true);assert.equal(finished,true);
+  assert.equal(server.status().connected,false);
+});
+
+test('auth timeout, idle and configured maxSeconds close through the local provider only',async t=>{
+  const native=setTimeout;
+  let authTimer,idleTimer,limitTimer;
+  t.mock.method(globalThis,'setTimeout',(fn,ms,...args)=>{
+    if(ms===3000){authTimer=fn;return native(fn,60000,...args);}
+    if(ms===777){idleTimer=fn;return native(fn,60000,...args);}
+    if(ms===10000){limitTimer=fn;return native(fn,60000,...args);}
+    return native(fn,ms,...args);
+  });
+  const f=await serverFixture(t,{maxSeconds:10,idleMs:777});
+  const unauthed=await client(f);assert.equal(typeof authTimer,'function');authTimer();
+  assert.equal((await unauthed.wait(m=>m.type==='error')).reason,'auth');
+  const idle=await client(f);idle.auth();await idle.wait(m=>m.type==='ready');idle.send({type:'start'});
+  await idle.wait(m=>m.kind==='ready');assert.equal(typeof idleTimer,'function');idleTimer();
+  const endedIdle=await idle.wait(m=>m.type==='ended');assert.equal(endedIdle.reason,'idle');assert.equal(endedIdle.closed,true);
+  await until(()=>!f.server.status().connected);
+  const limited=await client(f);limited.auth();await limited.wait(m=>m.type==='ready');limited.send({type:'start'});
+  await limited.wait(m=>m.kind==='ready');assert.equal(typeof limitTimer,'function');limitTimer();
+  const ended=await limited.wait(m=>m.type==='ended');assert.equal(ended.reason,'limit');assert.equal(ended.closed,true);
+});
+
+test('single-frame direct consent is isolated from other modes and revoked by any subsequent bytes',async()=>{
+  const valid={direct:true,paid:true,key:marker};
+  for(const [body,accepted] of [[valid,true],[{...valid,maxSeconds:10,port:0},true],
+    [{sample:true,paid:true,key:marker},false],[{sampleCommit:true,paid:true,key:marker},false],
+    [{peer:true,upload:true,paid:true,key:marker},false],[{scope:'hosted-call',paid:true,key:marker},false],
+    [{...valid,paid:false},false],[{...valid,extra:true},false],
+    [{...valid,maxSeconds:9},false],[{...valid,maxSeconds:601},false],[{...valid,port:65536},false]]){
+    const pipe=new PassThrough(),ctl=new AbortController(),pending=confirmDirect(pipe,ctl,500);
+    const raw=JSON.stringify(body)+'\n';pipe.write(raw.slice(0,3));pipe.write(raw.slice(3));
+    if(accepted){
+      const grant=await pending;assert.ok(grant.key===marker);
+      assert.equal(grant.maxSeconds,body.maxSeconds??120);assert.equal(grant.port,body.port??6130);
+      pipe.write('x');assert.equal(ctl.signal.aborted,true);
+    }else await assert.rejects(pending);
+    pipe.destroy();
+  }
+});
+
+test('direct CLI path uses injected preset only after consent and reports only ephemeral pairing; stdin stop closes the local server',async t=>{
+  const seed=await fakeSeed(t);
+  const pipe=new PassThrough(),ctl=new AbortController(),reports=[];
+  let reads=0,server;
+  const running=runDirect(pipe,ctl,data=>reports.push(data),{
+    readPreset:async()=>{reads++;return {};},
+    oneCall:(_preset,key)=>{assert.ok(key===marker);return {model:seed.options,prepared:{instructions:marker}};},
+    createServer:opts=>server=createDirectServer({...opts,readAsset:async()=>''})
+  });
+  assert.equal(reads,0);pipe.write(JSON.stringify({direct:true,paid:true,key:marker,maxSeconds:10,port:0})+'\n');
+  await until(()=>reports.some(r=>r.phase==='ready'));
+  const ready=reports.find(r=>r.phase==='ready');assert.ok(/^[A-Za-z0-9_-]{43}$/.test(ready.token));
+  assert.ok(ready.url==='http://127.0.0.1:'+ready.port+'/');assert.equal(reads,1);
+  secretFree([server.status(),reports],[marker,seed.key]);
+  assert.equal(seed.sessions.length,0);
+  pipe.write('stop');await running;
+  assert.deepEqual(reports.at(-1),{phase:'finished',reason:'user',closed:true});
+  secretFree(reports.at(-1),[marker,seed.key,ready.token]);pipe.destroy();
+});
