@@ -4,11 +4,11 @@
  */
 import {setTimeout as wait} from 'node:timers/promises';
 import {Realtime} from '../src/realtime.ts';
-import {decodeAudio} from '../src/seed.ts';
-import {bytes,frameMs} from '../src/pcm.ts';
+import {decodeAudio,eventFailed} from '../src/seed.ts';
+import {bytes,frameMs,rmsDb} from '../src/pcm.ts';
 import {speechTestFrames} from './cable-check.mjs';
 
-const events=['session.created','conversation.item.input_audio_transcription.started',
+const events=['session.created','input_audio_buffer.committed','conversation.item.input_audio_transcription.started',
   'conversation.item.input_audio_transcription.delta','conversation.item.input_audio_transcription.completed',
   'response.output_text.delta','response.output_text.done','response.output_audio.started',
   'response.output_audio.delta','response.output_audio.done','response.done','response.canceled','error'];
@@ -19,10 +19,9 @@ function kind(value){
 }
 
 // A closed vocabulary only. Never print event bodies, identifiers or unknown names.
-function describe(data,binary){
+function describe(evt,binary){
   if(binary)return 'binary';
-  let evt;
-  try{evt=JSON.parse(data.toString())}catch{return 'invalid-json'}
+  if(evt===undefined)return 'invalid-json';
   if(!events.includes(evt?.type))return 'other';
   let shape=evt.type;
   if(evt.type.startsWith('response.output_audio.')){
@@ -34,34 +33,67 @@ function describe(data,binary){
       shape+=' data='+format;
     }
   }else if(evt.type.startsWith('conversation.'))shape+=' i='+kind(evt.item_id);
-  return shape;
+  return shape+(eventFailed(evt)?' err':'');
 }
 
+const elapsed=(from,to)=>from===undefined || to===undefined ? null :
+  Math.max(-120000,Math.min(120000,Math.round(to-from)));
+
 // Exercise the same upload clock and reply decoder without QQ or playback.
-export async function checkSample(model,signal){
+export async function checkSample(model,signal,options={}){
+  const {commitAfterMs}=options;
+  if(commitAfterMs!==undefined && (!Number.isInteger(commitAfterMs) || commitAfterMs<0 || commitAfterMs>2000))
+    throw Error('主动判停等待时长无效');
   if(signal.aborted)return {reason:'user'};
-  const frames=await speechTestFrames('test');
+  const frames=options.frames??await speechTestFrames('test');
   if(signal.aborted)return {reason:'user'};
+  if(!Array.isArray(frames) || !frames.length || frames.some(f=>!Buffer.isBuffer(f) || f.length!==bytes))
+    throw Error('测试语音帧无效');
+  const commitMode=commitAfterMs!==undefined;
+  // Retain the full phrase through its last audible frame. The comparison
+  // adds exactly the requested number of zero frames, not TTS trailing time.
+  let speechFrames=frames.length;
+  for(let i=frames.length-1;i>=0;i--) if(rmsDb(frames[i])>=-48){speechFrames=i+1;break;}
+  const commitAfterFrames=commitMode?speechFrames+Math.ceil(commitAfterMs/frameMs):0;
   const silence=Buffer.alloc(bytes);
   let count=0,last='',decoded=0;
+  let speechEndAt,commitAt,committedAt,asrDoneAt,packetAt;
+  let commitSent=false,attempted=false,responseCount=0,observing=true;
   const shapes=new Set();
   const voice=new Realtime({...model,open(){
     const ws=model.open();
     ws.on('message',(data,binary)=>{
-      last=describe(data,binary);
+      let evt;
+      if(!binary)try{evt=JSON.parse(data.toString())}catch{}
+      last=describe(evt,binary);
       if(shapes.size<24)shapes.add(last);
+      if(!observing || !evt || typeof evt!=='object')return;
+      const now=performance.now();
+      if(evt.type==='input_audio_buffer.committed' && !eventFailed(evt))committedAt??=now;
+      if(evt.type==='conversation.item.input_audio_transcription.completed')asrDoneAt??=now;
+      if(evt.type==='response.output_audio.started')responseCount++;
+      if(evt.type==='response.output_audio.delta')packetAt??=now;
     });
     return ws;
   }},{write(){decoded++;return true},clear:()=>true,pending:()=>0});
-  const stop=()=>voice.stop();
+  const stop=()=>{observing=false;voice.stop();};
   signal.addEventListener('abort',stop,{once:true});
   try{
     const until=performance.now()+15000;
     voice.start();
     while(voice.status().phase==='connecting')await wait(10);
     let due=performance.now();
-    while(voice.status().active && performance.now()<until && decoded<5){
-      voice.capture(frames[count++]??silence);
+    while(voice.status().active && performance.now()<until &&
+          (decoded<5 || (commitMode && (!attempted || (speechEndAt!==undefined && performance.now()<speechEndAt+1500))))){
+      const index=count++;
+      const frame=commitMode && index>=speechFrames?silence:frames[index]??silence;
+      voice.capture(frame,undefined,index===speechFrames-1?at=>{speechEndAt=at;}:undefined);
+      if(commitMode && count===commitAfterFrames){
+        attempted=true;
+        commitAt=performance.now();
+        commitSent=voice.commitInput();
+        if(!commitSent)commitAt=undefined;
+      }
       due=Math.max(performance.now()+10,due+frameMs);
       await wait(Math.max(1,Math.round(due-performance.now())));
     }
@@ -69,7 +101,10 @@ export async function checkSample(model,signal){
     stop();
     const closed=await voice.whenClosed();
     const reason=signal.aborted?'user':issue??(!closed?'unconfirmed':decoded?'decoded':'timeout');
-    return {reason,connectMs,uploaded,dropped,firstPacketMs,decoded,closed,shapes:[...shapes],last};
+    return {reason,connectMs,uploaded,dropped,firstPacketMs,decoded,closed,shapes:[...shapes],last,
+      speechFrames,speechEndToAsrMs:elapsed(speechEndAt,asrDoneAt),speechEndToPacketMs:elapsed(speechEndAt,packetAt),
+      commitSent,committed:committedAt!==undefined,commitToCommittedMs:elapsed(commitAt,committedAt),
+      commitToAsrMs:elapsed(commitAt,asrDoneAt),commitToPacketMs:elapsed(commitAt,packetAt),responseCount};
   }finally{
     signal.removeEventListener('abort',stop);
     stop();

@@ -78,6 +78,7 @@ export function confirmCloud(stream,controller,timeout=5000,scope='call') {
         const permitted=scope==='probe'
           ? value?.probe===true && Object.keys(value).length===3
           : scope==='sample' ? value?.sample===true && Object.keys(value).length===3
+          : scope==='sample-commit' ? value?.sampleCommit===true && Object.keys(value).length===3
           : scope==='hosted' ? value?.scope==='hosted-call' && value.peer===true && value.upload===true &&
             Object.hasOwn(value,'preset') && Object.keys(value).length===6
           : scope==='call' && value?.peer===true && value.upload===true && Object.keys(value).length===4;
@@ -119,8 +120,10 @@ async function probe(scope) {
     const options=voiceOptions(await read('realtime.json'));
     const key=await confirmCloud(process.stdin,controller,5000,scope);
     const model=seedOptions({...options,enabled:true},key);
-    const run=scope==='sample'?(await import('./voice-sample.mjs')).checkSample:checkSession;
-    const result=await run(model,controller.signal);
+    const result=scope==='sample' || scope==='sample-commit'
+      ? await (await import('./voice-sample.mjs')).checkSample(model,controller.signal,
+        scope==='sample-commit'?{commitAfterMs:240}:{})
+      : await checkSession(model,controller.signal);
     console.log(JSON.stringify({phase:'finished',...result}));
   } catch {
     console.log(JSON.stringify({phase:'finished',reason:controller.signal.reason??'preset'}));
@@ -134,6 +137,7 @@ async function probe(scope) {
 if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
   if(process.argv.length===3 && process.argv[2]==='--probe')await probe('probe');
   else if(process.argv.length===3 && process.argv[2]==='--sample')await probe('sample');
+  else if(process.argv.length===3 && process.argv[2]==='--sample-commit')await probe('sample-commit');
   else try {
     if(process.argv.length!==3 || process.argv[2]!=='--check')throw Error();
     const {options}=await readPreset();

@@ -13,11 +13,12 @@ try {
         Write-Host '  2   小雪鱼实时通话 30 秒 · 声音发送给豆包 · 可能计费'
         Write-Host '  3   只测豆包连接   无需 QQ · 不发送语音 · 可能计费'
         Write-Host '  4   豆包合成短句   无需 QQ · 只发固定合成语音 · 可能计费'
+        Write-Host '  5   豆包主动判停   无需 QQ · 合成短句后等待 240 ms 提交 · 可能计费'
         Write-Host '  0   退出'
-        $choice = Read-Host '请选择 1、2、3、4 或 0。请勿在此输入密钥'
-        if ($choice -notin '1','2','3','4') { exit 0 }
-        if ($choice -in '3','4') {
-            $diagnostic = if ($choice -eq '4') { '--sample' } else { '--probe' }
+        $choice = Read-Host '请选择 1、2、3、4、5 或 0。请勿在此输入密钥'
+        if ($choice -notin '1','2','3','4','5') { exit 0 }
+        if ($choice -in '3','4','5') {
+            $diagnostic = if ($choice -eq '5') { '--sample-commit' } elseif ($choice -eq '4') { '--sample' } else { '--probe' }
             & $python -I scripts/call-panel.py $diagnostic
             exit $LASTEXITCODE
         }

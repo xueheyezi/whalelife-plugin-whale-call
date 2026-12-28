@@ -51,8 +51,16 @@ class CallPanel(unittest.TestCase):
                     self.stdout.write(json.dumps(healthy).encode())
                 elif mode=="--probe":
                     self.stdout.write(b'{"phase":"finished","reason":"verified","connectMs":148}\n')
-                elif mode=="--sample":
-                    self.stdout.write(b'{"phase":"finished","reason":"decoded","decoded":5,"uploaded":158}\n')
+                elif mode in ("--sample","--sample-commit"):
+                    self.stdout.write(json.dumps(dict(phase="finished",reason="decoded",decoded=5,uploaded=158,
+                        closed=True,speechFrames=50,responseCount=2,commitSent=mode=="--sample-commit",
+                        committed=mode=="--sample-commit",speechEndToAsrMs=160,speechEndToPacketMs=280,
+                        commitToCommittedMs=25 if mode=="--sample-commit" else None,
+                        commitToAsrMs=-80 if mode=="--sample-commit" else None,
+                        commitToPacketMs=40 if mode=="--sample-commit" else None,
+                        shapes=["input_audio_buffer.committed","input_audio_buffer.committed err",
+                                "response.output_audio.delta q=str r=str i=- data=pcm","raw-child-output"],
+                        last="input_audio_buffer.committed",private="raw-child-output")).encode()+b'\n')
                 elif hosted:
                     self.stdout.write(json.dumps(dict(phase="finished",reason="route",played=21,
                         interruptions=1,firstPacketMs=180,playbackP95Ms=79,private="raw-child-output",
@@ -78,6 +86,7 @@ class CallPanel(unittest.TestCase):
         path = str(ROOT / "scripts" / "call-panel.py")
         with ExitStack() as pipes, redirect_stdout(output), patch("tkinter.Tk", return_value=window), \
              patch("subprocess.Popen", Child), patch.object(window, "mainloop"), \
+             patch.dict(sys.modules, {"sounddevice": None}), \
              patch.object(sys, "argv", [path, mode]+(["--hosted"] if hosted else [])), \
              patch.dict(os.environ, {"WHALECALL_MEDIA_MODULE": str(Path(__file__).resolve())}):
             if hosted:
@@ -87,7 +96,7 @@ class CallPanel(unittest.TestCase):
                 pipes.enter_context(patch.object(sys,"stdin",reader))
                 writer.write((json.dumps({"preset":PRESET if mode=="--seeduplex" else None},
                                          ensure_ascii=False)+"\n").encode("utf-8"))
-            if mode in ("--probe","--sample"):
+            if mode in ("--probe","--sample","--sample-commit"):
                 del os.environ["WHALECALL_MEDIA_MODULE"]
             panel = runpy.run_path(path)
             primary = panel["primary"]
@@ -109,7 +118,11 @@ class CallPanel(unittest.TestCase):
                     self.assertFalse(any("scripts/manual-voice.mjs" in c.cmd for c in children))
                     self.assertNotIn(PRESET["style"],output.getvalue())
                     return
-            if mode in ("--probe","--sample"):
+            if mode in ("--probe","--sample","--sample-commit"):
+                if mode=="--sample-commit":
+                    self.assertEqual(window.title(),"鲸语 · 豆包主动判停测试")
+                    self.assertIn("240 ms",panel["message"]["text"])
+                    self.assertIn("主动提交",panel["check"]["text"])
                 self.assertTrue(panel["entry"]["show"])
                 panel["secret"].set(KEY)
                 panel["check"].invoke()
@@ -122,11 +135,31 @@ class CallPanel(unittest.TestCase):
                 self.assertEqual(len(children),1)
                 self.assertEqual(children[0].cmd[-2:], ["scripts/manual-seed.mjs",mode])
                 self.assertNotIn(KEY,str(children[0].cmd))
-                self.assertEqual(json.loads(children[0].stdin.getvalue()),{mode[2:]:True,"paid":True,"key":KEY})
+                scope="sampleCommit" if mode=="--sample-commit" else mode[2:]
+                self.assertEqual(json.loads(children[0].stdin.getvalue()),{scope:True,"paid":True,"key":KEY})
                 self.assertEqual(panel["secret"].get(),"")
                 self.assertIn("确认关闭",panel["indicator"]["text"])
                 self.assertIn("148" if mode=="--probe" else "158",panel["message"]["text"])
                 self.assertNotIn(KEY,output.getvalue())
+                if mode!="--probe":
+                    summary=next(json.loads(s) for s in output.getvalue().splitlines() if '"finished"' in s)
+                    self.assertEqual(summary,dict(phase="finished",reason="decoded",decoded=5,uploaded=158,
+                        closed=True,speechFrames=50,responseCount=2,commitSent=mode=="--sample-commit",
+                        committed=mode=="--sample-commit",speechEndToAsrMs=160,speechEndToPacketMs=280,
+                        commitToCommittedMs=25 if mode=="--sample-commit" else None,
+                        commitToAsrMs=-80 if mode=="--sample-commit" else None,
+                        commitToPacketMs=40 if mode=="--sample-commit" else None,
+                        shapes=["input_audio_buffer.committed","input_audio_buffer.committed err",
+                                "response.output_audio.delta q=str r=str i=- data=pcm"],
+                        last="input_audio_buffer.committed"))
+                    self.assertNotIn("raw-child-output",output.getvalue())
+                    self.assertIn("回复开始 2 次",panel["message"]["text"])
+                    self.assertIn("主动提交→识别完成："+("-80 ms" if mode=="--sample-commit" else "未获得"),
+                                  panel["message"]["text"])
+                    safe=panel["safe_sample"](dict(reason="decoded",speechFrames=True,responseCount=-1,
+                        speechEndToAsrMs=120001,commitToAsrMs=-120001,commitSent="true",committed=1,
+                        commitToPacketMs={},last="raw-child-output",shapes=["raw-child-output"]))
+                    self.assertEqual(safe,dict(phase="finished",reason="decoded",shapes=[]))
                 return
             if cloud:
                 self.assertTrue(panel["entry"]["show"])
@@ -244,6 +277,17 @@ class CallPanel(unittest.TestCase):
 
     def test_sample_uses_its_own_authorization(self):
         self.exercise("--sample")
+
+    def test_sample_commit_uses_its_own_authorization(self):
+        self.exercise("--sample-commit")
+
+    def test_hosted_sample_commit_is_rejected_before_ui_or_child(self):
+        path=str(ROOT / "scripts" / "call-panel.py")
+        with patch.object(sys,"argv",[path,"--sample-commit","--hosted"]), \
+             patch("tkinter.Tk",side_effect=AssertionError("unexpected UI")), \
+             patch("subprocess.Popen",side_effect=AssertionError("unexpected child")):
+            with self.assertRaises(SystemExit):
+                runpy.run_path(path)
 
     def test_cloud_requires_fresh_consent(self):
         self.exercise("--seeduplex")

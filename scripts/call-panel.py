@@ -8,6 +8,7 @@ import json
 import math
 import sys
 import queue
+import re
 import threading
 import time
 import os
@@ -22,9 +23,10 @@ args = sys.argv[1:]
 hosted = args in (['--rehearse', '--hosted'], ['--seeduplex', '--hosted'])
 if hosted:
     args = args[:1]
-if args not in ([], ['--speech'], ['--check-qq'], ['--rehearse'], ['--seeduplex'], ['--probe'], ['--sample']):
+if args not in ([], ['--speech'], ['--check-qq'], ['--rehearse'], ['--seeduplex'], ['--probe'], ['--sample'], ['--sample-commit']):
     raise SystemExit("未知测试模式")
-sample = args == ['--sample']
+sample_commit = args == ['--sample-commit']
+sample = sample_commit or args == ['--sample']
 probe = sample or args == ['--probe']
 drill = args == ['--rehearse']
 cloud = probe or args == ['--seeduplex']
@@ -214,8 +216,9 @@ def label(text,size=11,fg='#17364c',bold=False,pady=4):
     l.pack(fill='x',pady=pady)
     return l
 if sample:
-    root.title('鲸语 · 豆包合成短句测试')
-    label('鲸语   /   豆包合成短句测试',15,bold=True)
+    title='豆包主动判停测试' if sample_commit else '豆包合成短句测试'
+    root.title('鲸语 · '+title)
+    label('鲸语   /   '+title,15,bold=True)
     label('单次 15 秒内  ·  不开麦克风或 QQ  ·  可能计费',10,'#905013')
 elif probe:
     root.title('鲸语 · 豆包连接自检')
@@ -259,6 +262,9 @@ if cloud:
     if sample:
         message.config(text='只发送电脑合成的「鲸语测试。一，二。」和通用指令。\n不读取人格或聊天记录，不播放或保存声音。\n仅报告事件类别、字段类型及计数，不自动重试。')
         check.config(text='同意将上述合成短句发送给豆包，检查语音回复')
+        if sample_commit:
+            message.config(text='只发送电脑合成的「鲸语测试。一，二。」和通用指令。\n末个有声帧后发送 240 ms 静音，再主动提交（commit）。\n不读取人格或聊天记录，不播放或保存声音，可能计费。')
+            check.config(text='同意将上述合成短句发送给豆包并主动提交判停')
     label('豆包语音 API Key   ·   仅本次使用',10,'#45617a')
     secret = tk.StringVar()
     entry = tk.Entry(body,show='●',textvariable=secret,exportselection=False,
@@ -328,6 +334,51 @@ latency_labels=(('localDuckMs','估计开口→本机压低送出'),('localAsrMs
                 ('nearVoicedMs','估计近端末个语音帧→本机有声回执（非手机延迟）'))
 def valid_ms(value):
     return type(value) is int and 0<=value<=120000
+
+sample_timings=(('speechEndToAsrMs','末个有声帧→识别完成'),('speechEndToPacketMs','末个有声帧→首包'),
+                ('commitToCommittedMs','主动提交→提交确认'),('commitToAsrMs','主动提交→识别完成'),
+                ('commitToPacketMs','主动提交→首包'))
+
+def sample_shape(value):
+    # Match only the closed event vocabulary and field-type tags.
+    if not isinstance(value,str) or len(value)>256:
+        return False
+    if value in ('','binary','invalid-json','other'):
+        return True
+    name=value[:-4] if value.endswith(' err') else value
+    if name in ('session.created','input_audio_buffer.committed','response.output_text.delta',
+                'response.output_text.done','response.done','response.canceled','error'):
+        return True
+    kind=r'(?:-|empty|long|str|number|boolean|object)'
+    if re.fullmatch(r'conversation\.item\.input_audio_transcription\.(?:started|delta|completed) i='+kind,name):
+        return True
+    audio=r'response\.output_audio\.'
+    ids=r' q='+kind+r' r='+kind+r' i='+kind
+    return bool(re.fullmatch(audio+r'(?:started|done)'+ids,name) or
+                re.fullmatch(audio+r'delta'+ids+r' data=(?:pcm|odd|invalid-base64|'+kind+r')',name))
+
+def safe_sample(data):
+    reasons=('decoded','unconfirmed','user','consent','preset','request','auth','permission',
+             'rate','speaker','server','network','service','protocol','timeout','backlog')
+    result={'phase':'finished','reason':data['reason'] if data.get('reason') in reasons else 'failed'}
+    for k in ('uploaded','dropped','decoded','speechFrames','responseCount'):
+        if valid_ms(data.get(k)):
+            result[k]=data[k]
+    for k in ('connectMs','firstPacketMs'):
+        if k in data and (data[k] is None or valid_ms(data[k])):
+            result[k]=data[k]
+    for k,_ in sample_timings:
+        if k in data and (data[k] is None or (type(data[k]) is int and -120000<=data[k]<=120000)):
+            result[k]=data[k]
+    for k in ('commitSent','committed','closed'):
+        if type(data.get(k)) is bool:
+            result[k]=data[k]
+    if isinstance(data.get('shapes'),list):
+        result['shapes']=[s for s in data['shapes'][:24] if sample_shape(s)]
+    if sample_shape(data.get('last')):
+        result['last']=data['last']
+    return result
+
 def safe_local_diag(value):
     if not isinstance(value,dict):
         return {}
@@ -419,7 +470,7 @@ def start_dialogue():
     global proc
     messages = queue.SimpleQueue()
     mode = '--seeduplex' if cloud else '--rehearse'
-    command = ([node, 'scripts/manual-seed.mjs', '--sample' if sample else '--probe'] if probe else
+    command = ([node, 'scripts/manual-seed.mjs', '--sample-commit' if sample_commit else '--sample' if sample else '--probe'] if probe else
                [node, 'scripts/manual-voice.mjs', mode, '--confirmed-test-peer'])
     if hosted:
         if revoked.is_set():return
@@ -430,7 +481,7 @@ def start_dialogue():
         creationflags=subprocess.CREATE_NO_WINDOW)
     if cloud:
         try:
-            grant = ({'sample' if sample else 'probe':checked.get()} if probe else
+            grant = ({'sampleCommit' if sample_commit else 'sample' if sample else 'probe':checked.get()} if probe else
                      dict(peer=checked.get(), upload=checked.get()))
             grant.update(paid=billing.get(), key=secret.get())
             if hosted:
@@ -469,8 +520,9 @@ def start_dialogue():
         indicator.config(text='正在验证会话并等待关闭确认…')
         message.config(text='已提交本次连接请求。密钥输入框已清空。\n不发送音频，结束后不会自动发起通话。')
         if sample:
-            indicator.config(text='正在用合成短句检查语音回复…')
-            message.config(text='密钥输入框已清空。本次只发送固定合成短句和静音。\n无需说话，不会在本机播放回复。')
+            indicator.config(text='正在检查主动判停…' if sample_commit else '正在用合成短句检查语音回复…')
+            message.config(text='密钥输入框已清空。本次只发送固定合成短句和静音。\n无需说话，不会在本机播放回复。'+
+                           ('\n末个有声帧后等待 240 ms 主动提交。' if sample_commit else ''))
 
     def read_events():
         for line in proc.stdout:
@@ -490,6 +542,8 @@ def start_dialogue():
                 break
             last = event
         if last and last.get('phase') == 'finished':
+            if sample:
+                last=safe_sample(last)
             reason = last.get('reason')
             status = {
                 'limit':'已到 30 秒，AI 已停止' if cloud else '已到 60 秒，演练结束',
@@ -519,8 +573,15 @@ def start_dialogue():
                         'playback':'本机播放持续受阻，已停止','history':'会话过长，已停止'}.get(last.get('pressure'),status)
             indicator.config(text=status)
             if sample:
-                detail = '发送 {} 帧，解码 {} 帧。\n测试已停止，不会重试。请关闭本窗口。'.format(
-                    last.get('uploaded',0),last.get('decoded',0))
+                detail = '发送 {} 帧（短句 {} 帧），解码 {} 帧，回复开始 {} 次。'.format(
+                    last.get('uploaded','未获得'),last.get('speechFrames','未获得'),
+                    last.get('decoded','未获得'),last.get('responseCount','未获得'))
+                state=lambda k: '是' if last.get(k) is True else '否' if last.get(k) is False else '未获得'
+                detail+='\n已主动提交：{}  ·  收到确认：{}'.format(state('commitSent'),state('committed'))
+                for k,name in sample_timings:
+                    ms=last.get(k)
+                    detail+='\n'+name+'：'+(str(ms)+' ms' if ms is not None else '未获得')
+                detail+='\n负值表示事件发生在基准之前。\n测试已停止，不会重试。请关闭本窗口。'
             elif probe:
                 detail = ('创建会话耗时 {} 毫秒。\n只验证连接，语音和手机听感仍需通话实测。'.format(last['connectMs'])
                           if reason=='verified' else '本次自检已结束，没有自动重试。\n请核对提示和控制台状态。')
@@ -542,9 +603,7 @@ def start_dialogue():
             fields=('phase','reason','sent','played','received','interruptions','clearAckMs',
                     'connectMs','firstPacketMs','dropped','uploaded','playbackP95Ms','gaps','peakBufferedMs','pressure',
                     'lastCut','acknowledgments')
-            if sample:
-                fields+=('shapes','last','decoded','closed')
-            log(json.dumps(safe_result(last) if hosted else {
+            log(json.dumps(safe_sample(last) if sample else safe_result(last) if hosted else {
                 **{name:last[name] for name in fields if name in last and name!='lastCut'},
                 **({'lastCut':safe_local_cut(last['lastCut'])} if 'lastCut' in last else {}),
                 **safe_local_diag(last.get('localDiag')),

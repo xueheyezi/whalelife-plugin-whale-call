@@ -91,7 +91,7 @@ export class Realtime {
   private serial=0;
   private deadline?:NodeJS.Timeout;
   private mic=new Microphone();
-  private input:{data:Buffer; at:number}[]=[];
+  private input:{data:Buffer; at:number; uploaded?:(at:number)=>void}[]=[];
   private output:{pcm:Buffer;ack:FrameAck;owner:number}[]=[];
   private instructions?:string;
   private played?:PlayedTurns;
@@ -180,10 +180,31 @@ export class Realtime {
     } catch { this.stop('network'); return false; }
   }
 
-  capture(data:Buffer,seqGap?:boolean) {
+  private upload(frame:(typeof this.input)[number]) {
+    const audio=this.mic.convert(frame.data).toString('base64');
+    const at=performance.now();
+    if (!this.send({type:'input_audio_buffer.append',audio})) return false;
+    this.state.uploaded++;
+    frame.uploaded?.(at);
+    return true;
+  }
+
+  // Explicit sample-check mode only. Normal calls retain server-side VAD.
+  commitInput():boolean {
+    if (!this.state.active || this.state.phase==='connecting') return false;
+    while (this.input.length) {
+      const frame=this.input.shift()!;
+      if (performance.now()-frame.at>75) {this.state.dropped++;continue;}
+      if (!this.upload(frame)) return false;
+    }
+    this.sendClock.reset();
+    return this.send({type:'input_audio_buffer.commit'});
+  }
+
+  capture(data:Buffer,seqGap?:boolean,uploaded?:(at:number)=>void) {
     if (!this.state.active || this.state.phase==='connecting') return;
     const at=performance.now();
-    this.input.push({data,at});
+    this.input.push({data,at,uploaded});
     this.sendClock.pump(()=>{
       while (this.input.length && performance.now()-this.input[0].at>75) {
         this.input.shift();
@@ -191,8 +212,7 @@ export class Realtime {
       }
       const frame=this.input.shift();
       if (!frame || !this.state.active) return false;
-      const audio=this.mic.convert(frame.data).toString('base64');
-      if (this.send({type:'input_audio_buffer.append',audio})) this.state.uploaded++;
+      if (!this.upload(frame)) return false;
       return !!this.input.length;
     },5); // Accept a live capture slightly early instead of waiting one Windows tick.
     // The same wake can bring both a new frame and an overdue send. Drop
@@ -343,6 +363,10 @@ export class Realtime {
   private receive(msg:Packet) {
     if (typeof msg.type!=='string') throw Error();
     if (msg.type==='error' || msg.type==='session.closed') { this.stop(serviceIssue(msg)); return; }
+    if (msg.type==='input_audio_buffer.committed') {
+      if (eventFailed(msg)) this.stop(serviceIssue(msg));
+      return;
+    }
     if (this.state.phase==='connecting') {
       if (msg.type!=='session.created') throw Error();
       if (eventFailed(msg)) { this.stop(serviceIssue(msg)); return; }
