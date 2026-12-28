@@ -410,7 +410,9 @@ if(typeof window!=='undefined')(()=>{
         if(!msg||typeof msg!=='object')return;
         if(msg.type==='ready'&&!authReady){
           authReady=true;clearTimeout(deadline);pairing=null;
-          if(typeof msg.personaName==='string'&&msg.personaName.length<=80)ui.persona.textContent=msg.personaName;
+          if(typeof msg.personaName==='string'&&msg.personaName.length<=80){
+            ui.persona.textContent=msg.personaName;document.title=msg.personaName+' · 鲸语通话';
+          }
           if(Number.isInteger(msg.maxSeconds)&&msg.maxSeconds>=10&&msg.maxSeconds<=600)maxSeconds=msg.maxSeconds;
           if(phase==='pairing'||phase==='offline'){ui.eot.value=msg.eotMode==='client'?'450':'server';state('ready','配对成功，随时可以开始聊天。');}
           pingAt=performance.now();json({type:'ping'},s);

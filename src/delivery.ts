@@ -5,7 +5,7 @@
 import {record} from './bridge.ts';
 
 export type Delivery={
-  tone:'configured'|'vivi'|'xiaohe';
+  tone:'configured'|'vivi'|'xiaohe'|'yunzhou'|'xiaotian';
   speed:number;
   loudness:number;
   normalize:boolean;
@@ -19,7 +19,7 @@ export function delivery(raw:unknown):Delivery {
   const data=record(raw);
   const {tone,speed,loudness,normalize,interruption}=data;
   if (Object.keys(data).length!==5 ||
-      (tone!=='configured' && tone!=='vivi' && tone!=='xiaohe') ||
+      (tone!=='configured' && tone!=='vivi' && tone!=='xiaohe' && tone!=='yunzhou' && tone!=='xiaotian') ||
       typeof speed!=='number' || !Number.isInteger(speed) || speed< -25 || speed>25 ||
       typeof loudness!=='number' || !Number.isInteger(loudness) || loudness< -25 || loudness>25 ||
       typeof normalize!=='boolean' || (interruption!=='instant' && interruption!=='balanced')) throw Error('通话声音参数无效');
@@ -29,6 +29,8 @@ export function delivery(raw:unknown):Delivery {
 export function speakerId(base:string,tone:Delivery['tone']) {
   if (tone==='vivi') return 'zh_female_vv_jupiter_bigtts';
   if (tone==='xiaohe') return 'zh_female_xiaohe_jupiter_bigtts';
+  if (tone==='yunzhou') return 'zh_male_yunzhou_jupiter_bigtts';
+  if (tone==='xiaotian') return 'zh_male_xiaotian_jupiter_bigtts';
   return base;
 }
 

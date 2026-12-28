@@ -109,7 +109,8 @@ export class DirectSession {
       ws.on('open',()=>{
         if(!this.active)return;
         const instructions=this.instructions;this.instructions=undefined;
-        this.send(createSession(this.model.voice,instructions,this.model.delivery,this.model.ttsModel));
+        this.send(createSession(this.model.voice,instructions,this.model.delivery,this.model.ttsModel,
+          {enableMusic:this.model.enableMusic,webSearch:this.model.webSearch}));
       });
       ws.on('message',(raw,binary)=>{
         if(!this.active)return;

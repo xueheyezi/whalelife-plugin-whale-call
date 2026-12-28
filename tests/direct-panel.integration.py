@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = "fixture-direct-private-key"
+SEARCH_KEY = "fixture-search-private-key"
 TOKEN = "x" * 43
 READY = {"phase": "ready", "url": "http://127.0.0.1:6130/", "port": 6130, "token": TOKEN}
 REMOTE = "https://voice.fixture.invalid:8443"
@@ -79,7 +80,7 @@ def until(root, predicate, seconds=3):
         time.sleep(.01)
 
 class DirectPanelTest(unittest.TestCase):
-    def exercise(self, *, window_close=False, invalid=False, confirmed=True, remote=False, mismatch=False):
+    def exercise(self, *, window_close=False, invalid=False, confirmed=True, remote=False, mismatch=False, features=False):
         root = tk.Tk()
         root.withdraw()
         destroyed = []
@@ -107,6 +108,27 @@ class DirectPanelTest(unittest.TestCase):
                 self.assertEqual(popen.call_count, 0)
                 panel.pay.invoke()
                 self.assertEqual(str(panel.start["state"]), "normal")
+                self.assertEqual(str(panel.search_entry["state"]), "disabled")
+                self.assertTrue(panel.search_entry["show"])
+                self.assertFalse(panel.music.get())
+                self.assertFalse(panel.websearch.get())
+                if features:
+                    panel.music_toggle.invoke()
+                    panel.websearch_toggle.invoke()
+                    self.assertEqual(str(panel.search_entry["state"]), "normal")
+                    self.assertEqual(str(panel.search_type_box["state"]), "readonly")
+                    self.assertEqual(str(panel.start["state"]), "disabled")
+                    panel.search_key.set(KEY)
+                    self.assertEqual(str(panel.start["state"]), "disabled")
+                    panel.launch()
+                    self.assertEqual(popen.call_count, 0)
+                    panel.search_key.set("short")
+                    self.assertEqual(str(panel.start["state"]), "disabled")
+                    panel.search_key.set(SEARCH_KEY)
+                    panel.search_type.set("invalid")
+                    self.assertEqual(str(panel.start["state"]), "disabled")
+                    panel.search_type.set("web_global_api")
+                    self.assertEqual(str(panel.start["state"]), "normal")
                 self.assertEqual(str(panel.copy_link["state"]), "disabled")
                 self.assertEqual(str(panel.copy_code["state"]), "disabled")
                 if remote:
@@ -127,8 +149,12 @@ class DirectPanelTest(unittest.TestCase):
                 grant = {"direct": True, "paid": True, "maxSeconds": 120, "key": KEY}
                 if remote:
                     grant["publicOrigin"] = REMOTE
+                if features:
+                    grant.update(enableMusic=True, webSearchEnabled=True,
+                                 webSearchType="web_global_api", webSearchKey=SEARCH_KEY)
                 self.assertTrue(json.loads(proc.stdin.getvalue()) == grant)
-                self.assertEqual(panel.key.get(), "")
+                self.assertTrue(panel.key.get() == "" and panel.search_key.get() == "")
+                self.assertEqual(str(panel.search_entry["state"]), "disabled")
                 self.assertFalse(panel.consent.get())
                 self.assertFalse(panel.billing.get())
                 browser.assert_not_called()
@@ -185,7 +211,7 @@ class DirectPanelTest(unittest.TestCase):
                     self.assertTrue(proc.stdin.getvalue().endswith(b"stop\n"))
                     self.assertTrue(proc.stopped and proc.waited)
                     self.assertFalse(proc.terminated)
-                self.assertTrue(KEY not in output.getvalue() and TOKEN not in output.getvalue())
+                self.assertTrue(KEY not in output.getvalue() and SEARCH_KEY not in output.getvalue() and TOKEN not in output.getvalue())
         finally:
             if not destroyed:
                 for callback in root.tk.call("after", "info"):
@@ -220,6 +246,34 @@ class DirectPanelTest(unittest.TestCase):
     def test_unexpected_remote_pairing_is_rejected_even_if_local_pairing_is_valid(self):
         self.exercise(remote=True,mismatch=True)
         self.exercise(mismatch=True)
+
+    def test_optional_features_require_distinct_masked_key_and_clear_after_launch(self):
+        self.exercise(features=True)
+
+    def test_failed_launch_clears_both_keys_without_echo(self):
+        root = tk.Tk()
+        root.withdraw()
+        output = io.StringIO()
+        try:
+            with (redirect_stdout(output),
+                  patch("subprocess.Popen", side_effect=OSError("fixture failure")) as start,
+                  patch("webbrowser.open") as browser):
+                panel_class = runpy.run_path(str(ROOT / "scripts" / "direct-panel.py"))["DirectPanel"]
+                panel = panel_class(root, "node.exe")
+                panel.key.set(KEY); panel.search_key.set(SEARCH_KEY)
+                panel.music_toggle.invoke(); panel.websearch_toggle.invoke()
+                panel.allow.invoke(); panel.pay.invoke(); panel.launch()
+                self.assertEqual(start.call_count, 1)
+                self.assertTrue(panel.key.get() == "" and panel.search_key.get() == "")
+                self.assertTrue(KEY not in output.getvalue() and SEARCH_KEY not in output.getvalue())
+                browser.assert_not_called()
+        finally:
+            for callback in root.tk.call("after", "info"):
+                try:
+                    root.after_cancel(callback)
+                except tk.TclError:
+                    pass
+            root.destroy()
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,8 +5,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setTimeout as delay} from 'node:timers/promises';
-import {delivery,defaults,Overlap} from '../src/delivery.ts';
-import {seedOptions,createSession} from '../src/seed.ts';
+import {delivery,defaults,Overlap,speakerId} from '../src/delivery.ts';
+import {seedOptions,createSession,supportsMusic,validKey} from '../src/seed.ts';
 import {parsePersona,PersonaPlan} from '../src/persona.ts';
 import {binding} from './persona-fixture.mjs';
 import {Realtime} from '../src/realtime.ts';
@@ -15,6 +15,58 @@ import {until} from './fake-media.mjs';
 import {bytes} from '../src/pcm.ts';
 
 const balanced={tone:'vivi',speed:-4,loudness:0,normalize:true,interruption:'balanced'};
+test('官方内置音色与唱歌兼容性按实际音色守卫，不误启复刻或 TTS3',()=>{
+  for(const [tone,id] of [['vivi','zh_female_vv_jupiter_bigtts'],['xiaohe','zh_female_xiaohe_jupiter_bigtts'],
+    ['yunzhou','zh_male_yunzhou_jupiter_bigtts'],['xiaotian','zh_male_xiaotian_jupiter_bigtts']]){
+    assert.equal(delivery({...defaults,tone}).tone,tone);
+    assert.equal(speakerId('S_fixture_clone',tone),id);
+    assert.equal(supportsMusic('S_fixture_clone',tone,'doubao-seed-tts-3.0'),true);
+    const packet=createSession('S_fixture_clone',undefined,{...defaults,tone},'doubao-seed-tts-3.0',{enableMusic:true});
+    assert.equal(packet.extension.dialog.extra.enable_music,true);
+    assert.equal(packet.extension.tts.extra.model_id,undefined);
+  }
+  for(const [voice,model,expected] of [['built_in_s2s',undefined,true],['S_fixture_clone',undefined,false],
+    ['built_in_s2s','doubao-seed-tts-3.0',false],['S_fixture_clone','doubao-seed-tts-3.0',false]]){
+    assert.equal(supportsMusic(voice,'configured',model),expected);
+    const packet=createSession(voice,undefined,defaults,model,{enableMusic:true});
+    assert.equal(packet.extension.dialog.extra.enable_music,expected);
+    assert.equal(createSession(voice,undefined,defaults,model).extension.dialog.extra.enable_music,false);
+  }
+});
+test('联网搜索必须显式开启、使用独立有效密钥，JSON 不容许嵌入密钥',()=>{
+  const raw={enabled:true,provider:'seeduplex',voice:'fixture_voice'},key='fixture-voice-key-123456',
+    search='fixture-search-key-123456';
+  assert.equal(validKey(key),true);assert.equal(validKey('short'),false);assert.equal(validKey('x'.repeat(513)),false);
+  assert.equal(validKey('x'.repeat(16)+' '),false);assert.equal(validKey(null),false);
+  for(const type of ['web_custom_api','web_global_api']){
+    const model=seedOptions({...raw,enableMusic:true,webSearch:{enabled:true,type}},key,search);
+    assert.equal(model.webSearch.type,type);assert.ok(model.webSearch.apiKey===search);
+    const extra=createSession(model.voice,undefined,model.delivery,model.ttsModel,model).extension.dialog.extra;
+    assert.equal(extra.enable_music,true);assert.equal(extra.enable_volc_websearch,true);
+    assert.equal(extra.volc_websearch_type,type);assert.ok(extra.volc_websearch_api_key===search);
+  }
+  assert.equal(seedOptions({...raw,webSearch:{enabled:true}},key,search).webSearch.type,'web_custom_api');
+  for(const searchKey of [undefined,'short',key])assert.throws(()=>seedOptions({...raw,webSearch:{enabled:true}},key,searchKey));
+  for(const webSearch of [{enabled:true,apiKey:search},{enabled:'true'},{enabled:true,type:'invalid'},null,[]]){
+    assert.throws(()=>seedOptions({...raw,webSearch},key,search),e=>!e.message.includes(search));
+  }
+  assert.throws(()=>seedOptions({...raw,enableMusic:null},key));
+  assert.equal(seedOptions({...raw,webSearch:{enabled:false}},key,search).webSearch,undefined);
+  assert.equal(createSession('fixture_voice').extension.dialog.extra.volc_websearch_api_key,undefined);
+});
+
+test('Realtime 将额外开关仅转发到本地模拟的会话建立数据',async t=>{
+  const f=await fakeSeed(t),search='fixture-realtime-search-987654';
+  const voice=new Realtime({...f.options,enableMusic:true,webSearch:{type:'web_custom_api',apiKey:search}},
+    {write:()=>false,clear:()=>true,pending:()=>0});
+  t.after(()=>voice.stop());
+  voice.start();await until(()=>voice.status().phase==='listening');
+  const extra=f.events('session.create')[0].extension.dialog.extra;
+  assert.equal(extra.enable_music,true);assert.equal(extra.enable_volc_websearch,true);
+  assert.equal(extra.volc_websearch_type,'web_custom_api');assert.ok(extra.volc_websearch_api_key===search);
+  assert.ok(!JSON.stringify(voice.status()).includes(search));
+  voice.stop();assert.equal(await voice.whenClosed(),true);
+});
 test('声音参数限于已支持音色及小幅调整，旧配置保留原始音色和立即打断',()=>{
   const cfg={enabled:true,provider:'seeduplex',voice:'explicit_voice'};
   const opts=seedOptions(cfg,'a'.repeat(32));

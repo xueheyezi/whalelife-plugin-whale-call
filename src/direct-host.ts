@@ -5,7 +5,7 @@
 import type {Context} from 'whalelife';
 import {randomUUID} from 'node:crypto';
 import {defaults,delivery,type Delivery} from './delivery.ts';
-import type {SeedOptions} from './seed.ts';
+import {supportsMusic,type SeedOptions} from './seed.ts';
 import {createDirectServer,type DirectServerOptions,type DirectStatus,type DirectServer} from './direct-server.ts';
 import {DirectPersonaPlan,type DirectConfig} from './direct-persona.ts';
 import type {DirectMetrics} from './direct-session.ts';
@@ -92,6 +92,11 @@ export class DirectHost{
     return {phase:'direct' as const,revision:this.revision,actions,message,direct:{phase:this.phase,
       port:this.port,maxSeconds:this.config.maxSeconds,hasRemote:!!this.config.publicOrigin,
       eotMode:this.config.eotMode,bargeIn:this.config.bargeIn,persona:this.persona.status(),
+      features:{enableMusic:Boolean(this.opts.model.enableMusic),
+        musicEffective:Boolean(this.opts.model.enableMusic&&supportsMusic(this.opts.model.voice,
+          (this.activeDelivery??this.baseDelivery).tone,this.opts.model.ttsModel)),
+        webSearchEnabled:Boolean(this.opts.model.webSearch),webSearchType:this.opts.model.webSearch?.type??null,
+        voiceKind:this.opts.model.ttsModel==='doubao-seed-tts-3.0'?'tts3':/^S_/.test(this.opts.model.voice)?'cloned':'s2s'},
       delivery:{...this.baseDelivery},...(this.activeDelivery?{activeDelivery:{...this.activeDelivery}}:{}),
       ...(this.lastResult?{lastResult:{...this.lastResult,...(this.lastResult.metrics?{metrics:{...this.lastResult.metrics}}:{})}}:{})}};
   }

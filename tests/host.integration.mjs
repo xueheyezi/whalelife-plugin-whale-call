@@ -5,7 +5,7 @@
 import { test as nodeTest } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request } from 'node:http';
-import { randomInt } from 'node:crypto';
+import { randomInt,randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { cp, mkdir, writeFile, readFile, mkdtemp, realpath, lstat, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -31,6 +31,12 @@ const test=(name,options,fn)=>{
   return nodeTest(name,{...options,skip:hostAvailable?options.skip:'WHALELIFE_ROOT independent source fixture unavailable'},fn);
 };
 const fromHost = name => import(pathToFileURL(join(host, 'core', name + '.ts')).href);
+// Fresh headless profiles only. Each page additionally intercepts every
+// request outside its exact loopback fixture URL.
+const safeChrome=chromium=>chromium.launch({channel:'chrome',headless:true,args:[
+  '--disable-background-networking','--disable-sync','--disable-component-update','--no-first-run',
+  '--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost',
+]});
 
 async function isolatedDirectory(t){
   const project=await realpath(process.cwd()),parent=join(project,'.artifacts','tests');
@@ -65,7 +71,7 @@ async function disposablePackage(t){
   const data=join(plugin,'data');await mkdir(data);
   return {root,plugin,data};
 }
-async function seedFixture(data,seed,noKey=false){
+async function seedFixture(data,seed,noKey=false,fresh=false){
   // Only a disposable copy may connect, and only to a loopback mock.
   const source=join(data,'..','src','seed.ts'),code=await readFile(source,'utf8');
   const target='wss://openspeech.bytedance.com/api/v3/duplex/realtime/dialogue';
@@ -73,8 +79,10 @@ async function seedFixture(data,seed,noKey=false){
   assert.equal(code.split(target).length,2);
   const local=code.replace(target,seed.url);assert.ok(!local.includes('wss://'));
   await writeFile(source,local);
-  await writeFile(join(data,'realtime.json'),JSON.stringify({enabled:true,provider:'seeduplex'}));
-  if(!noKey)await writeFile(join(data,'realtime.key'),seed.key);
+  if(!fresh){
+    await writeFile(join(data,'realtime.json'),JSON.stringify({enabled:true,provider:'seeduplex'}));
+    if(!noKey)await writeFile(join(data,'realtime.key'),seed.key);
+  }
 }
 
 test('按宿主导出的真实类型检查发布入口', async () => {
@@ -122,7 +130,7 @@ async function withHost(t, bridge, verify) {
       await writeFile(join(data,'media.token'),token);
     }
     if (bridge.seed) {
-      await seedFixture(data,bridge.seed,bridge.noKey);
+      await seedFixture(data,bridge.seed,bridge.noKey,bridge.freshSetup);
       if (bridge.profile) await writeFile(join(data,'persona.json'),JSON.stringify(bridge.profile));
     }
   }
@@ -168,7 +176,7 @@ async function withHost(t, bridge, verify) {
       }
     }
     const base = 'http://127.0.0.1:' + server.address().port + '/plugins/whale-call/';
-    await verify(base,memory);
+    await verify(base,memory,{data});
     await runtime.stop('whale-call');
     if (bridge?.afterStop) await bridge.afterStop();
     assert.equal(routes.pages().length, 0);
@@ -177,6 +185,8 @@ async function withHost(t, bridge, verify) {
     assert.equal((await fetch(base + 'state',{method:'POST'})).status, 404);
     assert.equal((await fetch(base + 'action',{method:'POST'})).status, 404);
     assert.equal((await fetch(base + 'direct-pairing',{method:'POST',headers:{'X-Whale-Call':'control'}})).status,404);
+    assert.equal((await fetch(base + 'setup-view',{method:'POST',headers:{'X-Whale-Call':'control'}})).status,404);
+    assert.equal((await fetch(base + 'setup-save',{method:'POST',headers:{'X-Whale-Call':'control'}})).status,404);
   } finally {
     try{await runtime.stop('whale-call');}catch{/* Also revoke a failed disposable test. */}
     server.close();
@@ -280,7 +290,7 @@ if (process.env.WHALECALL_PLAYWRIGHT) test('Chrome 小屏通话面板二次确�
   const bridge = await fakeBridge(t);
   const {chromium} = await import(pathToFileURL(process.env.WHALECALL_PLAYWRIGHT).href);
   await withHost(t,bridge, async base => {
-    const browser = await chromium.launch({channel:'chrome',headless:true});
+    const browser = await safeChrome(chromium);
     try {
       const page = await browser.newPage({viewport:{width:365,height:760}});
       const errors = [];
@@ -354,7 +364,7 @@ if (process.env.WHALECALL_PLAYWRIGHT) test('Chrome 音频面板显示接收进�
   b.state.call={...b.incoming,phase:'connected'};
   const {chromium}=await import(pathToFileURL(process.env.WHALECALL_PLAYWRIGHT).href);
   await withHost(t,b,async base=>{
-    const browser=await chromium.launch({channel:'chrome',headless:true});
+    const browser=await safeChrome(chromium);
     const timer=setInterval(()=>f.capture(),20);
     try {
       const page=await browser.newPage({viewport:{width:365,height:760}});
@@ -541,12 +551,16 @@ test('真实隔离宿主直连配对、完整播放记忆和私有跨次恢复�
 // tests above: all context/config/memory dependencies below are in-memory.
 async function withMockDirectHost(t,settings,verify){
   const {plugin,data}=await disposablePackage(t);
-  if(settings.seed)await seedFixture(data,settings.seed,settings.noKey);
+  if(settings.seed)await seedFixture(data,settings.seed,settings.noKey,settings.freshSetup);
   const abort=new AbortController(),routes=new Map(),cleanups=[],docs=new Map(),experiences=[];
   const configs={'direct.json':settings.direct,'call.json':settings.binding,'manual.json':settings.manual,
-    'realtime.json':settings.seed?{enabled:true,provider:'seeduplex'}:null};
+    'realtime.json':settings.seed&&!settings.freshSetup?{enabled:true,provider:'seeduplex'}:null};
   const ctx={signal:abort.signal,
-    config:{read:async name=>configs[name]??null,save:async()=>{throw Error('unexpected config write');}},
+    config:{read:async name=>configs[name]??null,save:async(name,value)=>{
+      if(!settings.freshSetup)throw Error('unexpected config write');
+      if(!['direct.json','realtime.json'].includes(name))throw Error('unexpected fixture config file');
+      await writeFile(join(data,name),JSON.stringify(value));configs[name]=value;
+    }},
     effect:setup=>{const cleanup=setup();cleanups.push(cleanup);return cleanup;},
     personas:{list:()=>[{id:'demo-persona',name:'小潮'}]},
     sessions:{list:async()=>[{id:'demo-session'}],context:async(id)=>({id,persona:'小潮',policy:{history_enabled:true},available_messages:8})},
@@ -576,7 +590,7 @@ async function withMockDirectHost(t,settings,verify){
       catch(error){if(attempt>=9||!['EADDRINUSE','EACCES'].includes(error.code))throw error;}
     }
     const base='http://127.0.0.1:'+server.address().port+'/plugins/whale-call/';
-    await verify(base,{docs,experiences});
+    await verify(base,{docs,experiences},{data});
   }finally{
     abort.abort();
     await Promise.all(cleanups.map(fn=>fn()));
@@ -604,7 +618,13 @@ nodeTest('发布副本入口 mock Context：实际环回配对、记忆文档、
     const scripts=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
     assert.equal(scripts.length,1);new Script(scripts[0][1]);
     for(const id of ['directStart','directStop','directInfoConsent','directPaidConsent','directConfirm',
-      'directOpen','directCopyCode','directCopyMobile','directMemoryStats','directResultTiming']){
+      'directOpen','directCopyCode','directCopyMobile','directMemoryStats','directResultTiming','directWebSearch','directMusic',
+      'directMusicHint','setupBox','setupSummary','setupFields','setupPersona','setupSession','setupVoiceKey',
+      'setupVoiceKeyState','setupClearVoiceWrap','setupClearVoiceKey','setupVoicePreset','setupVoiceId','setupTts3',
+      'setupSpeed','setupSpeedValue','setupLoudness','setupLoudnessValue','setupNormalize','setupWebSearch','setupWebSearchType',
+      'setupWebSearchKey','setupWebSearchKeyState','setupClearSearchWrap','setupClearWebSearchKey','setupMusic','setupMusicNote',
+      'setupStyle','setupBackground','setupRecentPairs','setupRememberCalls','setupShareWithChat','setupPort','setupMaxSeconds',
+      'setupEot','setupBargeIn','setupPublicOrigin','setupSave','setupDisable','setupReload','setupFeedback']){
       assert.equal(html.split('id="'+id+'"').length,2);
     }
     port=await directFlow(base,seed,async()=>{
@@ -618,20 +638,202 @@ nodeTest('发布副本入口 mock Context：实际环回配对、记忆文档、
   await assertReleased(seed,port);
 });
 
+const setupOrigin='https://setup.fixture.invalid:8443',setupStyle='合成设置风格',setupBackground='合成设置背景';
+const setupApi=base=>{
+  const post=(path,body)=>fetch(base+path,{method:'POST',headers:{'X-Whale-Call':'control',
+    ...(body!==undefined?{'Content-Type':'application/json'}:{})},...(body!==undefined?{body:JSON.stringify(body)}:{})});
+  const view=async()=>{const res=await post('setup-view');assert.equal(res.status,200);return res.json();};
+  return {post,view,save:body=>post('setup-save',body)};
+};
+const setupPayload=(revision,patch={})=>({revision,enabled:true,personaId:'demo-persona',sessionId:'demo-session',
+  port:0,maxSeconds:60,publicOrigin:setupOrigin,style:setupStyle,background:setupBackground,
+  recentPairs:0,rememberCalls:false,shareWithChat:false,eotMode:'client',bargeIn:true,
+  voice:'zh_female_vv_jupiter_bigtts',ttsModel:'',
+  delivery:{tone:'configured',speed:0,loudness:0,normalize:false,interruption:'instant'},
+  enableMusic:true,webSearch:{enabled:true,type:'web_custom_api'},...patch});
+async function assertFeatureCall(base,seed,search){
+  const api=directApi(base),pairResponse=await api.pairing();
+  assert.equal(pairResponse.status,200);const pair=await pairResponse.json();
+  const c=await directClient(pair);
+  const ready=await c.wait(m=>m.type==='ready');assert.equal(ready.personaName,'小潮');
+  c.send({type:'start'});await c.wait(m=>m.kind==='ready');
+  const packet=seed.events('session.create').at(-1),extra=packet.extension.dialog.extra;
+  assert.equal(extra.enable_music,true);assert.equal(extra.enable_volc_websearch,true);
+  assert.equal(extra.volc_websearch_type,'web_custom_api');assert.ok(extra.volc_websearch_api_key===search);
+  assert.ok(seed.sessions.at(-1).authorized);
+  safe([await api.state(),c.events],seed.key,search,pair.token,setupOrigin);
+  c.send({type:'stop'});assert.equal((await c.wait(m=>m.type==='ended')).closed,true);
+  await api.wait(v=>v.direct?.phase==='running');
+  return pair;
+}
+async function setupRoundtrip(base,seed,fixture){
+  const api=setupApi(base),direct=directApi(base),search=randomUUID();
+  assert.equal((await direct.state()).phase,'disabled');
+  const initial=await api.view();
+  assert.equal(initial.available,true);assert.equal(initial.hasVoiceKey,false);assert.equal(initial.hasWebSearchKey,false);
+  assert.ok(initial.personas.some(p=>p.name==='小潮')&&initial.sessions.some(s=>s.id==='demo-session'));
+  const first=await api.save(setupPayload(initial.revision,{voiceKey:seed.key,webSearchKey:search}));
+  assert.equal(first.status,200);const result=await first.json();
+  assert.equal(result.state.phase,'direct');assert.equal(result.state.direct.features.musicEffective,true);
+  assert.equal(result.state.direct.features.webSearchEnabled,true);safe(result,seed.key,search);
+  assert.equal((await direct.act('directStart',result.state.revision)).status,200);
+  await direct.wait(v=>v.direct?.phase==='running');await assertFeatureCall(base,seed,search);
+  const active=await direct.state();assert.equal((await direct.act('directStop',active.revision)).status,200);
+  await direct.wait(v=>v.direct?.phase==='idle');
+  const second=await api.save(setupPayload(result.setup.revision,{voice:'S_test_clone',ttsModel:'doubao-seed-tts-3.0'}));
+  assert.equal(second.status,200);const next=await second.json();
+  assert.equal(next.state.direct.features.musicEffective,false);assert.equal(next.state.direct.features.voiceKind,'tts3');
+  assert.ok(next.setup.hasVoiceKey&&next.setup.hasWebSearchKey);
+  assert.ok(await readFile(join(fixture.data,'realtime.key'),'utf8')===seed.key);
+  assert.ok(await readFile(join(fixture.data,'websearch.key'),'utf8')===search);
+  safe(next,seed.key,search);
+}
+nodeTest('发布副本 mock Context：新装设置保存、可选能力和复刻守卫闭环',async t=>{
+  const seed=await fakeSeed(t);
+  await withMockDirectHost(t,{seed,freshSetup:true},(base,_memory,fixture)=>setupRoundtrip(base,seed,fixture));
+});
+test('真实隔离宿主：新装设置保存、可选能力和复刻守卫闭环',{timeout:30000},async t=>{
+  const seed=await fakeSeed(t);
+  await withHost(t,{seed,freshSetup:true},(base,_memory,fixture)=>setupRoundtrip(base,seed,fixture));
+});
+
+async function setupBrowserRoundtrip(base,seed,fixture,chromium){
+  const browser=await safeChrome(chromium),search=randomUUID();
+  let step='fresh setup';
+  try{
+    const page=await browser.newPage({viewport:{width:320,height:720},serviceWorkers:'block'}),errors=[];
+    page.setDefaultTimeout(8500);
+    page.on('pageerror',()=>errors.push(1));page.on('console',msg=>{
+      if(msg.type()==='error'&&!(step==='stale revision and disable'&&/Failed to load resource.*409/.test(msg.text())))errors.push(1);
+    });
+    let views=0;
+    await page.route('**/*',route=>{
+      const url=route.request().url();
+      if(url===base+'setup-view')views++;
+      return url.startsWith(base)?route.continue():route.abort();
+    });
+    await page.goto(base+'settings');
+    await page.locator('#setupVoiceId').waitFor({state:'visible'});
+    await page.waitForFunction(()=>document.getElementById('setupPersona').options.length>0);
+    assert.equal(views,1);assert.equal(await page.locator('#setupPersona').inputValue(),'demo-persona');
+    assert.equal(await page.locator('#setupSession').inputValue(),'demo-session');
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    assert.equal(await page.locator('#setupVoiceKey').getAttribute('type'),'password');
+    assert.equal(await page.locator('#setupWebSearchKey').getAttribute('type'),'password');
+    step='save official voice';
+    await page.fill('#setupVoiceKey',seed.key);
+    await page.selectOption('#setupVoicePreset','zh_female_vv_jupiter_bigtts');
+    await page.check('#setupWebSearch');await page.selectOption('#setupWebSearchType','web_custom_api');
+    await page.fill('#setupWebSearchKey',search);await page.check('#setupMusic');
+    await page.fill('#setupPort','0');await page.fill('#setupPublicOrigin',setupOrigin);
+    await page.fill('#setupStyle',setupStyle);await page.fill('#setupBackground',setupBackground);
+    await page.click('#setupSave');await page.locator('#direct').waitFor({state:'visible'});
+    await page.waitForFunction(()=>document.getElementById('directMusic').textContent==='已开启');
+    assert.equal(await page.locator('#directWebSearch').innerText(),'已开启（Custom）');
+    assert.equal(await page.locator('#directMusic').innerText(),'已开启');
+    assert.equal(await page.locator('#setupBox').evaluate(e=>e.open),false);
+    assert.equal(await page.locator('#setupVoiceKey').inputValue(),'');
+    assert.equal(await page.locator('#setupWebSearchKey').inputValue(),'');
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    safe(await page.content(),seed.key,search,setupOrigin,setupStyle,setupBackground,'demo-persona','demo-session');
+    await delay(850);assert.equal(views,1);
+    step='start and busy';
+    await page.click('#directStart');await page.check('#directInfoConsent');await page.check('#directPaidConsent');
+    assert.match(await page.locator('#directConsentText').innerText(),/额外的搜索 API 费用/);
+    await page.click('#directConfirm');await page.getByText('直连服务就绪',{exact:true}).waitFor();
+    step='running settings lock';
+    await page.click('#setupSummary');await page.waitForFunction(()=>document.getElementById('setupPersona').options.length>0);
+    // Fieldset's native disabled property is authoritative; Playwright's
+    // isDisabled() recognises the disabled descendant controls instead.
+    assert.ok(await page.locator('#setupFields').evaluate(e=>e.disabled)&&await page.locator('#setupPersona').isDisabled()&&
+      await page.locator('#setupSave').isDisabled()&&await page.locator('#setupDisable').isDisabled());
+    assert.match(await page.locator('#setupLock').innerText(),/请先停止服务/);
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    step='running settings scrub';
+    await page.click('#setupSummary');
+    await page.waitForFunction(()=>document.getElementById('setupPersona').options.length===0);
+    safe(await page.content(),seed.key,search,setupOrigin,setupStyle,setupBackground,'demo-persona','demo-session');
+    step='loopback feature call';
+    await assertFeatureCall(base,seed,search);
+    await page.click('#directStop');await page.getByText('等待启动',{exact:true}).waitFor();
+    step='switch clone';
+    await page.click('#setupSummary');await page.waitForFunction(()=>document.getElementById('setupPersona').options.length>0);
+    assert.match(await page.locator('#setupVoiceKeyState').innerText(),/已保存/);
+    assert.match(await page.locator('#setupWebSearchKeyState').innerText(),/已保存/);
+    await page.fill('#setupVoiceId','S_test_clone');assert.equal(await page.locator('#setupVoicePreset').inputValue(),'custom');
+    await page.check('#setupTts3');assert.match(await page.locator('#setupMusicNote').innerText(),/自动跳过/);
+    await page.check('#setupRememberCalls');await page.check('#setupShareWithChat');await page.uncheck('#setupRememberCalls');
+    assert.ok(await page.locator('#setupShareWithChat').isDisabled());assert.equal(await page.locator('#setupShareWithChat').isChecked(),false);
+    await page.click('#setupSave');
+    await page.waitForFunction(()=>document.getElementById('directMusic').textContent.includes('复刻/TTS3 自动跳过'));
+    assert.equal(await page.locator('#setupBox').evaluate(e=>e.open),false);
+    assert.ok(await readFile(join(fixture.data,'realtime.key'),'utf8')===seed.key);
+    assert.ok(await readFile(join(fixture.data,'websearch.key'),'utf8')===search);
+    await page.click('#directDeliveryTitle');await page.selectOption('#directToneChoice','yunzhou');
+    assert.match(await page.locator('#directMusicHint').innerText(),/支持启用唱歌/);
+    await page.selectOption('#directToneChoice','configured');
+    assert.match(await page.locator('#directMusicHint').innerText(),/自动跳过唱歌/);
+    safe(await page.content(),seed.key,search,setupOrigin,setupStyle,setupBackground,'demo-persona','demo-session');
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    step='stale revision and disable';
+    await page.click('#setupSummary');await page.waitForFunction(()=>document.getElementById('setupPersona').options.length>0);
+    const latest=await setupApi(base).view();
+    const changed=await setupApi(base).save(setupPayload(latest.revision,{voice:'S_test_clone',ttsModel:'doubao-seed-tts-3.0'}));
+    assert.equal(changed.status,200);
+    await page.click('#setupSave');await page.getByText('配置状态已变化，请刷新后再保存。',{exact:true}).waitFor();
+    await page.click('#setupDisable');await page.getByText('已停用浏览器直连。',{exact:true}).first().waitFor();
+    assert.equal(await page.locator('#setupBox').evaluate(e=>e.open),true);
+    assert.ok(await page.locator('#direct').isHidden());
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    assert.equal(errors.length,0);
+  }catch(error){
+    const line=String(error?.stack??'').match(/tests\/host\.integration\.mjs:(\d+):\d+/)?.[1];
+    throw Error('headless setup fixture failed: '+step+(line?' at fixture line '+line:''));
+  }
+  finally{await browser.close();}
+}
+test('可选 Chrome 320px 商店全流程配置、延迟读取、能力徽章、忙碌锁与停用',
+  {timeout:45000,skip:!process.env.WHALECALL_PLAYWRIGHT?'preinstalled Playwright unavailable':false},async t=>{
+    const seed=await fakeSeed(t),{chromium}=await import(pathToFileURL(process.env.WHALECALL_PLAYWRIGHT).href);
+    await withHost(t,{seed,freshSetup:true},(base,_memory,fixture)=>setupBrowserRoundtrip(base,seed,fixture,chromium));
+  });
+nodeTest('可选 Chrome 320px 商店全流程（独立 mock Context）',
+  {timeout:45000,skip:!process.env.WHALECALL_PLAYWRIGHT?'preinstalled Playwright unavailable':false},async t=>{
+    const seed=await fakeSeed(t),{chromium}=await import(pathToFileURL(process.env.WHALECALL_PLAYWRIGHT).href);
+    await withMockDirectHost(t,{seed,freshSetup:true},(base,_memory,fixture)=>setupBrowserRoundtrip(base,seed,fixture,chromium));
+  });
+
 test('可选 Chrome 320px 直连设置面板二次授权、启动停止且无凭据泄露',
   {timeout:30000,skip:!process.env.WHALECALL_PLAYWRIGHT?'preinstalled Playwright unavailable':false},async t=>{
     const seed=await fakeSeed(t),bridge={direct:directConfig({recentPairs:0,rememberCalls:false,shareWithChat:false}),seed};
     const {chromium}=await import(pathToFileURL(process.env.WHALECALL_PLAYWRIGHT).href);
     await withHost(t,bridge,async base=>{
-      const browser=await chromium.launch({channel:'chrome',headless:true});
+      const browser=await safeChrome(chromium);
       try{
         const page=await browser.newPage({viewport:{width:320,height:720}}),errors=[];
+        let setupViews=0;
         page.on('pageerror',()=>errors.push(1));page.on('console',msg=>{if(msg.type()==='error')errors.push(1);});
-        await page.route('**/*',route=>route.request().url().startsWith(base)?route.continue():route.abort());
+        await page.route('**/*',route=>{
+          const url=route.request().url();if(url===base+'setup-view')setupViews++;
+          return url.startsWith(base)?route.continue():route.abort();
+        });
         await page.goto(base+'settings');await page.locator('#direct').waitFor({state:'visible'});
         assert.ok(await page.locator('#desk').isHidden()&&await page.locator('#automatic').isHidden()&&await page.locator('#diagnostics').isHidden());
         assert.equal(await page.locator('h1').innerText(),'直连语音通话');
         assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+        assert.equal(await page.locator('#setupBox').evaluate(e=>e.open),false);
+        await delay(850);assert.equal(setupViews,0);
+        safe(await page.content(),directOrigin,'demo-persona','demo-session',bridge.direct.style,bridge.direct.background);
+        await page.click('#setupSummary');await page.waitForFunction(()=>document.getElementById('setupPersona').options.length>0);
+        assert.equal(setupViews,1);assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+        await page.fill('#setupVoiceKey',seed.key);
+        await page.click('#setupSummary');
+        await page.waitForFunction(()=>document.getElementById('setupPersona').options.length===0);
+        assert.equal(await page.locator('#setupVoiceKey').inputValue(),'');
+        assert.equal(await page.locator('#setupPublicOrigin').inputValue(),'');
+        assert.equal(await page.locator('#setupStyle').inputValue(),'');
+        assert.equal(await page.locator('#setupBackground').inputValue(),'');
+        safe(await page.content(),seed.key,directOrigin,'demo-persona','demo-session',bridge.direct.style,bridge.direct.background);
         await page.click('#directStart');assert.ok(await page.locator('#directConfirm').isDisabled());
         await page.check('#directInfoConsent');assert.ok(await page.locator('#directConfirm').isDisabled());
         await page.click('#directCancel');assert.equal(seed.sessions.length,0);
@@ -720,13 +922,18 @@ if (process.env.WHALECALL_PLAYWRIGHT) test('手动设置页在 320px 仅显示�
   const b={manual:deskConfig()};
   const {chromium}=await import(pathToFileURL(process.env.WHALECALL_PLAYWRIGHT).href);
   await withHost(t,b,async base=>{
-    const browser=await chromium.launch({channel:'chrome',headless:true});
+    const browser=await safeChrome(chromium);
     try {
       const page=await browser.newPage({viewport:{width:320,height:568}});
       page.setDefaultTimeout(4500);
-      await page.route('**/*',route=>route.request().url().startsWith(base)?route.continue():route.abort());
+      let setupViews=0;
+      await page.route('**/*',route=>{
+        const url=route.request().url();if(url===base+'setup-view')setupViews++;
+        return url.startsWith(base)?route.continue():route.abort();
+      });
       await page.goto(base+'settings');
       await page.getByText('等待打开小窗',{exact:true}).waitFor();
+      assert.ok(await page.locator('#setupBox').isHidden());assert.equal(setupViews,0);
       for(const id of ['automatic','diagnostics','voiceStart','confirmDial']) assert.ok(await page.locator('#'+id).isHidden());
       const text=await page.locator('body').innerText();
       for(const phrase of ['本机演练','打开实时通话小窗','停止并关闭小窗','双方同意','A 线声音','最多 30 秒','不写记忆'])
@@ -835,7 +1042,7 @@ if (process.env.WHALECALL_PLAYWRIGHT) test('Chrome 小屏核对语音授权、�
   b.state.call={...b.incoming,phase:'connected'};
   const {chromium}=await import(pathToFileURL(process.env.WHALECALL_PLAYWRIGHT).href);
   await withHost(t,b,async base=>{
-    const browser=await chromium.launch({channel:'chrome',headless:true});
+    const browser=await safeChrome(chromium);
     const timer=setInterval(()=>f.capture(),20);
     try {
       const page=await browser.newPage({viewport:{width:365,height:760}});
@@ -1031,7 +1238,7 @@ if (process.env.WHALECALL_PLAYWRIGHT) test('Chrome 授权范围展示、取消�
   b.onContext=()=>{reads++;};
   const {chromium}=await import(pathToFileURL(process.env.WHALECALL_PLAYWRIGHT).href);
   await withHost(t,b,async base=>{
-    const browser=await chromium.launch({channel:'chrome',headless:true});
+    const browser=await safeChrome(chromium);
     try {
       const page=await browser.newPage({viewport:{width:365,height:760}});
       const errors=[];
@@ -1078,7 +1285,7 @@ if (process.env.WHALECALL_PLAYWRIGHT) test('Chrome 小屏调整本次声音，�
     }
     assert.equal((await act('tone',ready.revision,{delivery:valid})).status,400);
     assert.equal(model.sessions.length,0);
-    const browser=await chromium.launch({channel:'chrome',headless:true});
+    const browser=await safeChrome(chromium);
     try {
       const page=await browser.newPage({viewport:{width:365,height:780}});
       page.setDefaultTimeout(5000);

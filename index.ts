@@ -17,6 +17,10 @@ import { diagnose } from './src/diagnostics.ts';
 import { fileURLToPath } from 'node:url';
 import { DirectHost, directActions, type DirectAction } from './src/direct-host.ts';
 import { parseDirectConfig } from './src/direct-persona.ts';
+import { randomUUID } from 'node:crypto';
+import { readSecret,readSetupView,saveSetup,type SetupState } from './src/setup.ts';
+
+const dataDir=fileURLToPath(new URL('./data/',import.meta.url));
 
 function send(res: ServerResponse, status: number, body: unknown) {
   if (res.destroyed || res.writableEnded) return;
@@ -26,21 +30,27 @@ function send(res: ServerResponse, status: number, body: unknown) {
 
 async function voiceConfig(ctx:Context, tokens:string[]):Promise<SeedOptions|'invalid'|undefined> {
   try {
-    const config=await ctx.config.read('realtime.json') as {enabled?:boolean}|null;
+    const config=await ctx.config.read('realtime.json') as {enabled?:boolean;webSearch?:unknown}|null;
     if (config?.enabled!==true) return;
-    const key=(await readFile(new URL('./data/realtime.key',import.meta.url),
-      {encoding:'utf8',signal:ctx.signal})).trim();
-    if (tokens.includes(key)) return 'invalid';
-    return seedOptions(config,key);
+    const key=await readSecret(dataDir,'realtime.key');
+    if (!key||tokens.includes(key)) return 'invalid';
+    let searchKey:string|undefined;
+    if(config.webSearch&&typeof config.webSearch==='object'&&
+       (config.webSearch as {enabled?:unknown}).enabled===true){
+      searchKey=await readSecret(dataDir,'websearch.key');
+      if(!searchKey||tokens.includes(searchKey)||searchKey===key)return 'invalid';
+    }
+    ctx.signal.throwIfAborted();
+    return seedOptions(config,key,searchKey);
   } catch {
     ctx.signal.throwIfAborted();
     return 'invalid';
   }
 }
 
-async function start(ctx: Context): Promise<CallControl | ManualDesk | DirectHost | null> {
-  const [rawCall,rawDesk,rawDirect]=await Promise.all([ctx.config.read('call.json'),ctx.config.read('manual.json'),
-    ctx.config.read('direct.json')]);
+type Control=CallControl|ManualDesk|DirectHost;
+type Loaded={control:Control;dispose:()=>unknown;mode:'call'|'manual'|'direct'};
+async function start(ctx: Context,rawCall:unknown,rawDesk:unknown,rawDirect:unknown):Promise<Loaded|null> {
   const binding = parseBinding(rawCall ?? {});
   const configDesk=manualOptions(rawDesk);
   const configDirect=parseDirectConfig(rawDirect);
@@ -51,26 +61,14 @@ async function start(ctx: Context): Promise<CallControl | ManualDesk | DirectHos
     if(!model||model==='invalid')throw Error('直连语音设置无效');
     const host=new DirectHost({ctx,config:configDirect,model,
       staticDir:fileURLToPath(new URL('./web-call/',import.meta.url))});
-    ctx.effect(()=>{
-      const close=async()=>{await host.close();};
-      ctx.signal.addEventListener('abort',close,{once:true});
-      if(ctx.signal.aborted)void close();
-      return ()=>{ctx.signal.removeEventListener('abort',close);return close();};
-    });
-    return host;
+    return {control:host,dispose:()=>host.close(),mode:'direct'};
   }
   if (configDesk) {
     const desk=new ManualDesk(configDesk,async(id,name)=>{
       const matches=(await ctx.personas.list()).filter(p=>p.id===id);
       return matches.length===1 && matches[0].name===name;
     },openWindowsPanel);
-    ctx.effect(()=>{
-      const close=()=>desk.close();
-      ctx.signal.addEventListener('abort',close,{once:true});
-      if (ctx.signal.aborted) close();
-      return ()=>{ctx.signal.removeEventListener('abort',close);return close()};
-    });
-    return desk;
+    return {control:desk,dispose:()=>desk.close(),mode:'manual'};
   }
   if (!binding) return null;
   const token = (await readFile(new URL('./data/control.token', import.meta.url),
@@ -108,21 +106,15 @@ async function start(ctx: Context): Promise<CallControl | ManualDesk | DirectHos
     },
     persist: pending => ctx.config.save('control-state.json', pending ?? {}),
   }, restorePending(JSON.parse(saved)));
-  ctx.effect(() => {
-    let timer: NodeJS.Timeout | undefined;
-    let stopped = false;
-    const tick = async () => {
-      if (stopped || ctx.signal.aborted) return;
-      await control.poll();
-      const phase = control.status().phase;
-      if (!stopped && !ctx.signal.aborted && phase !== 'locked') {
-        timer = setTimeout(tick, phase === 'offline' ? 3000 : 650);
-      }
-    };
-    timer = setTimeout(tick, 0);
-    return () => { stopped = true; clearTimeout(timer); media?.close(); };
-  });
-  return control;
+  let timer: NodeJS.Timeout|undefined,stopped=false;
+  const tick=async()=>{
+    if(stopped||ctx.signal.aborted)return;
+    await control.poll();
+    const phase=control.status().phase;
+    if(!stopped&&!ctx.signal.aborted&&phase!=='locked')timer=setTimeout(tick,phase==='offline'?3000:650);
+  };
+  timer=setTimeout(tick,0);
+  return {control,mode:'call',dispose:()=>{stopped=true;clearTimeout(timer);media?.close();}};
 }
 
 async function readAction(req: IncomingMessage) {
@@ -148,6 +140,25 @@ async function readAction(req: IncomingMessage) {
 function isAudio(action:string):action is AudioAction { return audioActions.some(a=>a===action); }
 function isDesk(action:string):action is DeskAction { return deskActions.some(a=>a===action); }
 function isDirect(action:string):action is DirectAction { return directActions.some(a=>a===action); }
+const enabled=(raw:unknown)=>!!raw&&typeof raw==='object'&&(raw as {enabled?:unknown}).enabled===true;
+const emptyBody=(req:IncomingMessage)=>req.headers['transfer-encoding']===undefined&&
+  (req.headers['content-length']===undefined||req.headers['content-length']==='0');
+async function readSetupBody(req:IncomingMessage,signal:AbortSignal){
+  const chunks:Buffer[]=[];let size=0;
+  const abort=()=>{req.destroy();};
+  signal.addEventListener('abort',abort,{once:true});
+  try{
+    if(signal.aborted){abort();return undefined;}
+    for await(const chunk of req.iterator({destroyOnReturn:false})){
+      size+=chunk.length;
+      if(size>8192){chunk.fill(0);req.resume();return undefined;}
+      chunks.push(chunk);
+    }
+    const data=Buffer.concat(chunks);
+    try{return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(data)) as unknown;}
+    finally{data.fill(0);}
+  }finally{signal.removeEventListener('abort',abort);for(const chunk of chunks)chunk.fill(0);}
+}
 
 export async function apply(ctx: Context) {
   const [template,icon] = await Promise.all([
@@ -157,24 +168,115 @@ export async function apply(ctx: Context) {
   const html = template.replace('{{whaleIcon}}',icon.toString('base64'));
   const base = '/plugins/whale-call/';
   let busy = false;
-  let control: CallControl | ManualDesk | DirectHost | null = null;
+  let control:Control|null=null;
+  let activeMode:'none'|'direct'|'manual'|'call'|'locked'='none';
+  const modeTitle=()=>activeMode==='direct'?'鲸语 · 直连语音通话':'鲸语 · 通话设置';
+  let loaded:Loaded|null=null,otherMode:SetupState['otherMode']=null,scopeKnown=false;
+  let setupRevision=randomUUID(),setupBusy=false,stopping=false;
+  const lifetime=new AbortController();
+  let reloadTask:Promise<void>|undefined,setupTask:Promise<void>|undefined,shutdownTask:Promise<void>|undefined;
   const inactive: View = { phase:'disabled', actions:[], revision:'', message:'尚未启用。请选择浏览器直连、普通 QQ 手动接听或独立通话桥，再重新加载插件。' };
-  try { control = await start(ctx); }
-  catch {
-    ctx.signal.throwIfAborted();
-    inactive.phase = 'locked';
-    inactive.message = '请只启用一种通话模式，并核对本机配置后重新加载。';
-  }
+  const closeCurrent=async()=>{
+    const old=loaded;loaded=null;control=null;
+    if(old)await old.dispose();
+  };
+  const reload=()=>{
+    const task=(async()=>{
+      try{
+        scopeKnown=false;
+        await closeCurrent();
+        ctx.signal.throwIfAborted();
+        if(stopping)return;
+        const [rawCall,rawDesk,rawDirect]=await Promise.all([ctx.config.read('call.json'),
+          ctx.config.read('manual.json'),ctx.config.read('direct.json')]);
+        otherMode=enabled(rawCall)?'call':enabled(rawDesk)?'manual':null;
+        scopeKnown=true;
+        if([rawCall,rawDesk,rawDirect].filter(enabled).length>=2)throw Error();
+        const next=await start(ctx,rawCall,rawDesk,rawDirect);
+        if(stopping||ctx.signal.aborted){await next?.dispose();return;}
+        loaded=next;control=next?.control??null;activeMode=next?.mode??'none';
+        inactive.phase='disabled';
+        inactive.message='尚未启用。可在鲸语通话设置中配置浏览器直连，或使用其他 QQ 通话模式。';
+      }catch{
+        if(stopping||ctx.signal.aborted)return;
+        activeMode='locked';inactive.phase='locked';
+        inactive.message='请只启用一种通话模式，并核对通话设置。';
+      }
+    })();
+    reloadTask=task;
+    return task.finally(()=>{if(reloadTask===task)reloadTask=undefined;});
+  };
+  // One lifecycle registration owns every subsequent controller, including
+  // those created by the setup endpoint after a successful save.
+  const shutdown=()=>{
+    if(shutdownTask)return shutdownTask;
+    stopping=true;lifetime.abort();
+    return shutdownTask=(async()=>{
+      await setupTask?.catch(()=>{});await reloadTask?.catch(()=>{});await closeCurrent();
+    })();
+  };
+  ctx.effect(()=>{
+    const abort=()=>{void shutdown().catch(()=>{});};
+    ctx.signal.addEventListener('abort',abort,{once:true});
+    if(ctx.signal.aborted)abort();
+    return async()=>{ctx.signal.removeEventListener('abort',abort);await shutdown();};
+  });
+  await reload();
+  ctx.signal.throwIfAborted();
+  const isControlBusy=()=>control instanceof DirectHost&&
+    !['idle','failed','mismatch'].includes(control.status().direct.phase);
+  const setupState=(saving=false):SetupState=>({revision:setupRevision,
+    busy:(!saving&&setupBusy)||isControlBusy(),otherMode});
+  ctx.web.api(base+'setup-view',async(req,res)=>{
+    if(req.method!=='POST')return send(res,405,{error:'仅允许 POST。'});
+    if(req.headers['x-whale-call']!=='control'||!emptyBody(req)){
+      req.resume();return send(res,400,{error:'配置查询格式无效。'});}
+    // Do not expose a mixed snapshot while two separate host config files
+    // and the credential files are being switched.
+    await setupTask?.catch(()=>{});
+    if(stopping||!scopeKnown)return send(res,503,{error:'暂时无法核对通话模式。'});
+    try{send(res,200,await readSetupView(ctx,dataDir,setupState()));}
+    catch{send(res,503,{error:'暂时无法读取配置，请核对本机文件权限。'});}
+  });
+  ctx.web.api(base+'setup-save',async(req,res,{signal})=>{
+    if(req.method!=='POST')return send(res,405,{error:'仅允许 POST。'});
+    if(req.headers['x-whale-call']!=='control'||req.headers['content-type']!=='application/json'){
+      req.resume();return send(res,400,{error:'配置请求格式无效。'});
+    }
+    if(setupBusy){req.resume();return send(res,409,{error:'配置正在保存，请刷新后再试。'});}
+    if(stopping||!scopeKnown){req.resume();return send(res,503,{error:'暂时无法核对通话模式。'});}
+    if(otherMode!==null){req.resume();return send(res,409,{ok:false,error:'当前已启用其他 QQ 通话模式，请先停用后再配置直连。'});}
+    if(isControlBusy()){req.resume();return send(res,409,{ok:false,error:'请先停止直连服务，再修改配置。'});}
+    setupBusy=true;
+    const task=(async()=>{
+      try{
+        const input=await readSetupBody(req,AbortSignal.any([signal,ctx.signal,lifetime.signal])).catch(()=>undefined);
+        if(input===undefined)return send(res,400,{error:'配置请求格式无效。'});
+        if(signal.aborted||ctx.signal.aborted||stopping)return;
+        const saved=await saveSetup(ctx,dataDir,input,setupState(true));
+        if(!saved.ok)return send(res,saved.status,{ok:false,error:saved.error});
+        await reload();setupRevision=randomUUID();
+        if(!stopping&&!ctx.signal.aborted&&scopeKnown){
+          const setup=await readSetupView(ctx,dataDir,setupState(true));
+          send(res,200,{ok:true,state:control?.status()??inactive,setup});
+        }else if(!stopping&&!ctx.signal.aborted)send(res,503,{error:'配置已保存，请重新加载后核对通话模式。'});
+      }catch{if(!stopping&&!ctx.signal.aborted)send(res,503,{error:'未能更新通话配置，请刷新核对。'});}
+    })();
+    setupTask=task;
+    try{await task;}finally{if(setupTask===task)setupTask=undefined;setupBusy=false;}
+  });
   ctx.web.api(base + 'state', (req, res) => {
     if (req.headers['transfer-encoding'] || Number(req.headers['content-length'] ?? 0)!==0)
       return send(res,400,{error:'查询状态无需提交数据。'});
     send(res, 200, control?.status() ?? inactive);
   });
   ctx.web.api(base + 'action', async (req, res, { signal }) => {
+    if(setupBusy||stopping)return send(res,409,{error:'配置正在更新，请稍后再试。'});
     if (!control) return send(res, 409, inactive);
     const input = await readAction(req).catch(() => null);
     if (!input) return send(res, 400, { error: '操作格式无效。' });
     if (signal.aborted || ctx.signal.aborted) return;
+    if(setupBusy||stopping||!control)return send(res,409,{error:'配置状态已变化，请刷新。'});
     if(control instanceof DirectHost){
       const accepted=isDirect(input.action)&&control.act(input.action,input.revision,input.delivery);
       return send(res,accepted?200:409,control.status());
@@ -196,16 +298,17 @@ export async function apply(ctx: Context) {
     if(req.headers['x-whale-call']!=='control'||req.headers['transfer-encoding']!==undefined||
        (req.headers['content-length']!==undefined&&req.headers['content-length']!=='0'))
       return send(res,400,{error:'配对请求格式无效。'});
-    if(!(control instanceof DirectHost))return send(res,409,{error:'直连服务未就绪。'});
+    if(setupBusy||stopping||!(control instanceof DirectHost))return send(res,409,{error:'直连服务未就绪。'});
     const pair=control.pairing();
     return pair?send(res,200,pair):send(res,409,{error:'直连服务未就绪。'});
   });
   ctx.web.page(base + 'settings', (_req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(html);
-  }, { title: control instanceof DirectHost?'鲸语 · 直连语音通话':'鲸语 · QQ 通话', settings: true });
+  }, { title: modeTitle(), settings: true });
 
   ctx.web.api(base + 'diagnose', async (req, res, { signal }) => {
+    if(setupBusy||stopping)return send(res,409,{error:'配置正在更新，请稍后再试。'});
     if (control instanceof DirectHost) return send(res,409,{error:'直连语音无需 QQ 或虚拟线路检查。'});
     if (control instanceof ManualDesk) return send(res,409,{error:'本机手动模式请在小窗核对线路。'});
     if (req.headers['transfer-encoding'] || Number(req.headers['content-length'] ?? 0) !== 0) {

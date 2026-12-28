@@ -5,6 +5,7 @@
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {createDirectServer,validatePublicOrigin} from '../src/direct-server.ts';
 import {readPreset,oneCall} from './manual-seed.mjs';
+import {validKey} from '../src/seed.ts';
 
 const integer=(value,min,max)=>Number.isInteger(value)&&value>=min&&value<=max;
 
@@ -26,7 +27,7 @@ export function confirmDirect(stream,controller,timeout=5000){
     stream.on('data',chunk=>{
       if(signal.aborted)return;
       if(accepted){stop();return;}
-      if(bytes.length+chunk.length>1024){fail();return;}
+      if(bytes.length+chunk.length>4096){fail();return;}
       const prior=bytes;bytes=Buffer.concat([prior,chunk]);prior.fill(0);
       const newline=bytes.indexOf(10);
       if(newline<0)return;
@@ -34,14 +35,23 @@ export function confirmDirect(stream,controller,timeout=5000){
       try{
         const value=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(bytes));
         if(!value || typeof value!=='object' || Array.isArray(value) ||
-           Object.keys(value).some(k=>!['direct','paid','key','maxSeconds','port','publicOrigin'].includes(k)) ||
-           value.direct!==true || value.paid!==true || typeof value.key!=='string' ||
-           !/^[\x21-\x7e]{16,512}$/.test(value.key) ||
+           Object.keys(value).some(k=>!['direct','paid','key','maxSeconds','port','publicOrigin',
+             'webSearchKey','enableMusic','webSearchEnabled','webSearchType'].includes(k)) ||
+           value.direct!==true || value.paid!==true || !validKey(value.key) ||
+           (Object.hasOwn(value,'webSearchKey')&&(!validKey(value.webSearchKey)||value.webSearchKey===value.key)) ||
+           (Object.hasOwn(value,'enableMusic')&&typeof value.enableMusic!=='boolean') ||
+           (Object.hasOwn(value,'webSearchEnabled')&&typeof value.webSearchEnabled!=='boolean') ||
+           (value.webSearchEnabled===true&&!validKey(value.webSearchKey)) ||
+           (Object.hasOwn(value,'webSearchType')&&!['web_custom_api','web_global_api'].includes(value.webSearchType)) ||
            (Object.hasOwn(value,'maxSeconds')&&!integer(value.maxSeconds,10,600)) ||
            (Object.hasOwn(value,'port')&&!integer(value.port,0,65535))){fail();return;}
         const publicOrigin=Object.hasOwn(value,'publicOrigin')?validatePublicOrigin(value.publicOrigin):undefined;
         accepted=true;clearTimeout(timer);
         resolve({key:value.key,maxSeconds:value.maxSeconds??120,port:value.port??6130,
+          ...(value.webSearchKey!==undefined?{webSearchKey:value.webSearchKey}:{}),
+          ...(value.enableMusic!==undefined?{enableMusic:value.enableMusic}:{}),
+          ...(value.webSearchEnabled!==undefined?{webSearchEnabled:value.webSearchEnabled}:{}),
+          ...(value.webSearchType!==undefined?{webSearchType:value.webSearchType}:{}),
           ...(publicOrigin?{publicOrigin}:{})});
       }catch{fail();}
       finally{bytes.fill(0);bytes=Buffer.alloc(0);}
@@ -59,10 +69,18 @@ export async function runDirect(stream,controller,report,deps={}){
     signal.throwIfAborted();
     const preset=await (deps.readPreset??readPreset)();
     signal.throwIfAborted();
-    const {model,prepared}=(deps.oneCall??oneCall)(preset,grant.key);
-    grant.key='';
+    const options={...preset.options};
+    if(grant.enableMusic!==undefined)options.enableMusic=grant.enableMusic;
+    if(grant.webSearchEnabled!==undefined||grant.webSearchType!==undefined){
+      options.webSearch={enabled:grant.webSearchEnabled??options.webSearch?.enabled??false,
+        type:grant.webSearchType??options.webSearch?.type??'web_custom_api'};
+    }
+    let call;
+    try{call=(deps.oneCall??oneCall)({...preset,options},grant.key,grant.webSearchKey);}
+    finally{grant.key='';grant.webSearchKey=undefined;}
+    const {model,prepared}=call;
     server=(deps.createServer??createDirectServer)({model,instructions:prepared?.instructions,
-      personaName:'小雪鱼',staticDir:fileURLToPath(new URL('../web-call/',import.meta.url)),
+      personaName:preset.name??'鲸语',staticDir:fileURLToPath(new URL('../web-call/',import.meta.url)),
       port:grant.port,maxSeconds:grant.maxSeconds,publicOrigin:grant.publicOrigin,onStatus:report});
     const info=await server.start();
     signal.throwIfAborted();

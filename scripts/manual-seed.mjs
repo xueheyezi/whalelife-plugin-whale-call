@@ -7,7 +7,7 @@ import {setTimeout as wait} from 'node:timers/promises';
 import {Realtime} from '../src/realtime.ts';
 import {pathToFileURL} from 'node:url';
 import {record} from '../src/bridge.ts';
-import {seedOptions} from '../src/seed.ts';
+import {seedOptions,webSearchConfig} from '../src/seed.ts';
 import {delivery} from '../src/delivery.ts';
 import {prepareStyle} from '../src/persona.ts';
 import {deskPreset} from '../src/manual.ts';
@@ -17,17 +17,20 @@ function voiceOptions(rawVoice) {
   if(settings.provider!=='seeduplex' ||
     typeof settings.voice!=='string' || !/^[a-zA-Z0-9_-]{1,96}$/.test(settings.voice) ||
     (settings.ttsModel!==undefined && settings.ttsModel!=='doubao-seed-tts-3.0') ||
-    Object.keys(settings).some(k=>!['provider','enabled','voice','delivery','ttsModel'].includes(k)))
+    (settings.enableMusic!==undefined&&typeof settings.enableMusic!=='boolean') ||
+    Object.keys(settings).some(k=>!['provider','enabled','voice','delivery','ttsModel','enableMusic','webSearch'].includes(k)))
     throw Error('预设不匹配');
   return {provider:'seeduplex',voice:settings.voice,
     ...(settings.ttsModel?{ttsModel:settings.ttsModel}:{}),
+    ...(settings.enableMusic!==undefined?{enableMusic:settings.enableMusic}:{}),
+    ...(settings.webSearch!==undefined?{webSearch:webSearchConfig(settings.webSearch)}:{}),
     delivery:delivery(settings.delivery)};
 }
 
 export function manualPreset(rawVoice,rawPersona) {
   const {matchName,style}=record(rawPersona);
   if(matchName!=='小雪鱼')throw Error('通话人格不匹配');
-  return {options:voiceOptions(rawVoice),prepared:prepareStyle(matchName,style)};
+  return {name:matchName,options:voiceOptions(rawVoice),prepared:prepareStyle(matchName,style)};
 }
 
 const read=async file=>JSON.parse(await readFile(new URL('../config/小雪鱼通话/'+file,import.meta.url),'utf8'));
@@ -36,9 +39,9 @@ export async function readPreset() {
   return manualPreset(await read('realtime.json'),await read('persona.json'));
 }
 
-export function oneCall({options,prepared},key) {
+export function oneCall({options,prepared},key,webSearchKey) {
   if(typeof key!=='string')throw Error('缺少本次密钥');
-  return {model:seedOptions({...options,enabled:true},key),prepared};
+  return {model:seedOptions({...options,enabled:true},key,webSearchKey),prepared};
 }
 
 function hostedCall(raw,key) {

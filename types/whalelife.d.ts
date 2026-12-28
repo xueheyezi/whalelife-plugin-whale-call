@@ -14,7 +14,7 @@ export interface Context {
   effect<T extends () => void>(setup: () => T): T;
   personas: { list(): { id: string; name: string }[] };
   sessions: {
-    list(): Promise<{ id: string }[]>;
+    list(): Promise<{ id: string; name?: string }[]>;
     context(id:string, persona:string):Promise<{id:string;persona:string;policy:{history_enabled:boolean};available_messages:number}>;
   };
   memory: {

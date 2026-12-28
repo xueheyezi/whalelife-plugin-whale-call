@@ -85,6 +85,10 @@ class DirectPanel:
         self.seconds = tk.StringVar(value="120")
         self.remote = tk.BooleanVar()
         self.origin = tk.StringVar()
+        self.music = tk.BooleanVar(value=False)
+        self.websearch = tk.BooleanVar(value=False)
+        self.search_type = tk.StringVar(value="web_custom_api")
+        self.search_key = tk.StringVar()
         self.state = tk.StringVar(value="等待本次授权")
         self.detail = tk.StringVar(value="不会打开 QQ 或虚拟线路。")
         body = ttk.Frame(root, padding=22)
@@ -94,7 +98,23 @@ class DirectPanel:
                   "不保存密钥、录音或聊天记录；可能产生费用。", justify="left").pack(anchor="w", pady=(10, 15))
         ttk.Label(body, text="本次 API Key（仅临时使用）").pack(anchor="w")
         self.entry = ttk.Entry(body, textvariable=self.key, show="●", exportselection=False, width=43)
-        self.entry.pack(fill="x", pady=(4, 14))
+        self.entry.pack(fill="x", pady=(4, 8))
+        self.music_toggle = ttk.Checkbutton(body, text="启用唱歌能力（仅 S2S 官方音色生效）",
+                                             variable=self.music, command=self.enable)
+        self.music_toggle.pack(anchor="w", pady=(2, 4))
+        self.websearch_toggle = ttk.Checkbutton(body, text="启用豆包内置联网搜索（需独立搜索 Key，可能单独计费）",
+                                                variable=self.websearch, command=self.enable)
+        self.websearch_toggle.pack(anchor="w", pady=(2, 4))
+        search_row = ttk.Frame(body)
+        search_row.pack(fill="x")
+        ttk.Label(search_row, text="搜索类型").pack(side="left")
+        self.search_type_box = ttk.Combobox(search_row, textvariable=self.search_type,
+                                            values=("web_custom_api", "web_global_api"), state="disabled", width=19)
+        self.search_type_box.pack(side="right")
+        ttk.Label(body, text="独立搜索 API Key（仅临时使用）").pack(anchor="w", pady=(5, 0))
+        self.search_entry = ttk.Entry(body, textvariable=self.search_key, show="●", exportselection=False, width=43,
+                                      state="disabled")
+        self.search_entry.pack(fill="x", pady=(4, 12))
         limit = ttk.Frame(body)
         limit.pack(fill="x")
         ttk.Label(limit, text="最长通话（秒）").pack(side="left")
@@ -131,17 +151,27 @@ class DirectPanel:
         ttk.Label(body, text="剪贴板可能被其他应用读取，配对后请手动清除。", wraplength=350).pack(anchor="w", pady=(6, 0))
         self.key.trace_add("write", lambda *_: self.enable())
         self.origin.trace_add("write", lambda *_: self.enable())
+        for var in (self.search_key, self.search_type, self.websearch, self.music):
+            var.trace_add("write", lambda *_: self.enable())
         self.enable()
         self.poll_id = root.after(60, self.poll)
 
     def enable(self):
+        idle = not self.closing and self.proc is None
+        search_valid = (not self.websearch.get() or
+                        (self.search_type.get() in ("web_custom_api", "web_global_api")
+                         and valid_key(self.search_key.get()) and self.search_key.get() != self.key.get()))
         allowed = (not self.closing and self.proc is None and self.consent.get() and self.billing.get()
                    and self.seconds.get() in ("60", "120", "300") and valid_key(self.key.get())
-                   and (not self.remote.get() or valid_public_origin(self.origin.get())))
+                   and (not self.remote.get() or valid_public_origin(self.origin.get())) and search_valid)
         self.start.configure(state="normal" if allowed else "disabled")
         self.open.configure(state="normal" if self.launch_url and self.stop_at is None else "disabled")
         self.mobile.configure(state="normal" if self.proc is None and not self.closing else "disabled")
         self.origin_entry.configure(state="normal" if self.proc is None and self.remote.get() and not self.closing else "disabled")
+        self.music_toggle.configure(state="normal" if idle else "disabled")
+        self.websearch_toggle.configure(state="normal" if idle else "disabled")
+        self.search_type_box.configure(state="readonly" if idle and self.websearch.get() else "disabled")
+        self.search_entry.configure(state="normal" if idle and self.websearch.get() else "disabled")
         can_copy = self.mobile_url is not None and self.pairing_code is not None and self.stop_at is None and self.proc is not None
         self.copy_link.configure(state="normal" if can_copy else "disabled")
         self.copy_code.configure(state="normal" if can_copy else "disabled")
@@ -168,9 +198,17 @@ class DirectPanel:
         # Recheck authorization independently of the widget state.
         if (self.proc is not None or self.closing or not self.consent.get() or not self.billing.get()
                 or self.seconds.get() not in ("60", "120", "300") or not valid_key(self.key.get())
-                or (self.remote.get() and not valid_public_origin(self.origin.get()))):
+                or (self.remote.get() and not valid_public_origin(self.origin.get()))
+                or (self.websearch.get() and (self.search_type.get() not in ("web_custom_api", "web_global_api")
+                    or not valid_key(self.search_key.get()) or self.search_key.get() == self.key.get()))):
             return
         grant = {"direct": True, "paid": True, "maxSeconds": int(self.seconds.get()), "key": self.key.get()}
+        if self.music.get():
+            grant["enableMusic"] = True
+        if self.websearch.get():
+            grant["webSearchEnabled"] = True
+            grant["webSearchType"] = self.search_type.get()
+            grant["webSearchKey"] = self.search_key.get()
         self.forget_pairing()
         if self.remote.get():
             self.expected_public = self.origin.get()
@@ -199,6 +237,7 @@ class DirectPanel:
         finally:
             grant.clear()
             self.key.set("")
+            self.search_key.set("")
             self.consent.set(False)
             self.billing.set(False)
             self.enable()

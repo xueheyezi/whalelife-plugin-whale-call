@@ -99,6 +99,29 @@ meter{display:block;width:100%;height:14px;accent-color:var(--accent)}
 #directConsent input{margin-top:6px;flex:0 0 auto;accent-color:var(--accent)}
 #directResult{font-variant-numeric:tabular-nums}
 #directPairNotice{font-size:12px}
+#directMusicHint,#setupMusicNote,#setupLock{color:var(--wait);font-size:13px;overflow-wrap:anywhere}
+#setupBox{border-top:1px solid var(--line);padding-top:14px;margin-top:16px;min-width:0;font-size:14px}
+#setupSummary{cursor:pointer;font-weight:700;color:var(--accent);overflow-wrap:anywhere}
+#setupFields{border:0;margin:12px 0 0;padding:0;min-width:0;max-width:100%}
+.setupGroup{background:var(--bg);border-radius:13px;padding:12px;margin:10px 0;min-width:0}
+.setupGroup h3{font-size:15px;margin:0 0 8px;color:var(--ink)}
+.setupGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,205px),1fr));gap:10px 12px}
+#setupFields label{display:block;font-weight:600;min-width:0;overflow-wrap:anywhere}
+#setupFields input:not([type=checkbox]),#setupFields select,#setupFields textarea{display:block;width:100%;max-width:100%;min-width:0;font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:7px;margin-top:4px}
+#setupFields select{overflow:hidden;text-overflow:ellipsis}
+#setupFields textarea{resize:vertical;min-height:66px}
+#setupFields input[type=range]{padding:0;border:0;accent-color:var(--accent);height:22px}
+#setupFields input[type=checkbox]{accent-color:var(--accent);margin:3px 6px 0 0;flex:0 0 auto}
+#setupFields .setupCheck{display:flex;align-items:flex-start;font-weight:500;line-height:1.5;margin:7px 0}
+#setupFields output{color:var(--accent);font-variant-numeric:tabular-nums}
+#setupFields small{display:block;white-space:normal;font-size:12px;font-weight:400;overflow-wrap:anywhere;margin:4px 0}
+#setupBox p{margin:5px 0;overflow-wrap:anywhere}
+#setupButtons{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+#setupButtons button{flex:1 1 min(100%,145px);white-space:normal;min-width:0;padding:9px 10px}
+#setupDisable{background:#aa344a}
+#setupReload{background:var(--bg);color:var(--accent);box-shadow:inset 0 0 0 1px var(--line)}
+#setupFeedback{color:var(--wait)}
+#setupFields:disabled{opacity:.72}
 .timings{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));gap:4px 22px;border-top:1px solid var(--line);padding-top:8px;margin-top:8px}
 .timings>span{display:flex;justify-content:space-between;align-items:baseline;gap:6px}
 .timings b{color:var(--ink);white-space:nowrap}
@@ -137,6 +160,8 @@ button:disabled{cursor:default}
 <div><dt>手机 HTTPS 兼容</dt><dd id="directRemote">—</dd></div>
 <div><dt>默认判停</dt><dd id="directEot">—</dd></div>
 <div><dt>默认自然插话</dt><dd id="directBarge">—</dd></div>
+<div><dt>联网搜索</dt><dd id="directWebSearch">—</dd></div>
+<div><dt>唱歌能力</dt><dd id="directMusic">—</dd></div>
 </dl>
 <div id="directMemory">
 <b>人格与直连通话记忆</b>
@@ -147,11 +172,12 @@ button:disabled{cursor:default}
 <details id="directDelivery" hidden>
 <summary id="directDeliveryTitle">本次声音</summary>
 <fieldset id="directDeliveryFields">
-<label>音色<select id="directToneChoice"><option value="configured">沿用配置</option><option value="vivi">Vivi · 灵动</option><option value="xiaohe">小何 · 甜美</option></select></label>
+<label>音色<select id="directToneChoice"><option value="configured">沿用配置</option><option value="vivi">Vivi · 灵动</option><option value="xiaohe">小何 · 甜美</option><option value="yunzhou">云舟 · 沉稳</option><option value="xiaotian">小天 · 清爽</option></select></label>
 <label>语速 <output id="directSpeedValue" for="directSpeed"></output><input type="range" min="-25" max="25" value="0" id="directSpeed"></label>
 <label>回复音量 <output id="directLoudnessValue" for="directLoudness"></output><input type="range" min="-25" max="25" value="0" id="directLoudness"></label>
 <label><input id="directNormalize" type="checkbox"> 平衡不同句子的响度</label>
 </fieldset>
+<p id="directMusicHint" hidden></p>
 <button type="button" id="directResetDelivery">恢复配置值</button>
 </details>
 <p id="directActiveDelivery" hidden></p>
@@ -174,6 +200,70 @@ button:disabled{cursor:default}
 <div id="directResult" hidden><b>最近一次通话</b><p id="directResultText"></p><div id="directResultTiming"></div></div>
 <p>网页启动后仍需手动开始通话。停止服务会结束云端会话；手机连接需已配置的 HTTPS 反向代理，不会自动创建隧道。</p>
 </div>
+<details id="setupBox" hidden>
+<summary id="setupSummary">配置直连语音（人格 · 音色 · 联网 · 唱歌）</summary>
+<p>设置保存在本机插件数据目录。保存配置不会开始通话；仍需在本机服务启动前确认资料发送和计费。</p>
+<p id="setupLock" role="status" hidden></p>
+<fieldset id="setupFields" disabled>
+  <div class="setupGroup">
+    <h3>01 · 人格与会话</h3>
+    <div class="setupGrid">
+      <label>通话人格<select id="setupPersona"></select><small>对话角色名称与系统提示词会自动对应所选 WhaleLife 人格的当前名称。</small></label>
+      <label>绑定会话<select id="setupSession"></select><small>近期聊天及通话记忆仅限明确绑定的会话。</small></label>
+    </div>
+  </div>
+  <div class="setupGroup">
+    <h3>02 · 豆包实时语音（Seeduplex 3.0）</h3>
+    <label>语音密钥<input id="setupVoiceKey" type="password" autocomplete="off" spellcheck="false" maxlength="512" placeholder="输入豆包语音 API Key"></label>
+    <small id="setupVoiceKeyState"></small>
+    <label class="setupCheck" id="setupClearVoiceWrap" hidden><input id="setupClearVoiceKey" type="checkbox"><span>清除已存语音密钥</span></label>
+    <div class="setupGrid">
+      <label>音色预设<select id="setupVoicePreset"></select></label>
+      <label>音色 ID<input id="setupVoiceId" type="text" autocomplete="off" spellcheck="false" maxlength="96" placeholder="例如 zh_female_vv_jupiter_bigtts 或复刻 ID"></label>
+    </div>
+    <label class="setupCheck"><input id="setupTts3" type="checkbox"><span>TTS 3.0 复刻音色（附加 model_id: doubao-seed-tts-3.0）</span></label>
+    <div class="setupGrid">
+      <label>语速 <output id="setupSpeedValue" for="setupSpeed"></output><input id="setupSpeed" type="range" min="-25" max="25"></label>
+      <label>回复音量 <output id="setupLoudnessValue" for="setupLoudness"></output><input id="setupLoudness" type="range" min="-25" max="25"></label>
+    </div>
+    <label class="setupCheck"><input id="setupNormalize" type="checkbox"><span>平衡不同句子的响度</span></label>
+  </div>
+  <div class="setupGroup">
+    <h3>03 · 能力开关</h3>
+    <label class="setupCheck"><input id="setupWebSearch" type="checkbox"><span>启用豆包内置联网搜索（需在火山引擎另开通融合信息搜索 API，可能单独计费）</span></label>
+    <label>搜索类型<select id="setupWebSearchType"><option value="web_custom_api">Custom 版（低延迟，推荐实时语音）</option><option value="web_global_api">Global 版（全球站点覆盖更广）</option></select></label>
+    <label>独立搜索密钥<input id="setupWebSearchKey" type="password" autocomplete="off" spellcheck="false" maxlength="512" placeholder="输入融合信息搜索 API Key（与语音密钥分开）"></label>
+    <small id="setupWebSearchKeyState"></small>
+    <label class="setupCheck" id="setupClearSearchWrap" hidden><input id="setupClearWebSearchKey" type="checkbox"><span>清除已存搜索密钥</span></label>
+    <label class="setupCheck"><input id="setupMusic" type="checkbox"><span>启用唱歌能力（enable_music）</span></label>
+    <p id="setupMusicNote"></p>
+  </div>
+  <div class="setupGroup">
+    <h3>04 · 通话设定与记忆</h3>
+    <label>通话风格<textarea id="setupStyle" rows="2" maxlength="480" placeholder="可选：补充声音语气、口癖或通话风格"></textarea></label>
+    <label>共同背景<textarea id="setupBackground" rows="2" maxlength="480" placeholder="可选：补充共同背景（请勿填入密钥、链接或敏感号码）"></textarea></label>
+    <label>参考近期聊天<select id="setupRecentPairs"><option value="0">0 轮（不读取）</option><option value="1">1 轮</option><option value="2">2 轮</option><option value="3">3 轮</option><option value="4">4 轮</option><option value="5">5 轮</option></select></label>
+    <label class="setupCheck"><input id="setupRememberCalls" type="checkbox"><span>保存最近 4 轮已播完的通话记忆</span></label>
+    <label class="setupCheck"><input id="setupShareWithChat" type="checkbox"><span>将通话摘录写入会话经历（供文字聊天参考）</span></label>
+  </div>
+  <div class="setupGroup">
+    <h3>05 · 直连与手机访问</h3>
+    <div class="setupGrid">
+      <label>本机端口<input id="setupPort" type="number" min="0" max="65535" step="1"><small>0 自动分配，或使用 1024–65535。</small></label>
+      <label>单次通话上限（秒）<input id="setupMaxSeconds" type="number" min="10" max="600" step="1"></label>
+    </div>
+    <label>判停方式<select id="setupEot"><option value="client">网页本地判停（更低延迟）</option><option value="server">云端判停</option></select></label>
+    <label class="setupCheck"><input id="setupBargeIn" type="checkbox"><span>允许自然插话打断</span></label>
+    <label>手机 HTTPS Origin<input id="setupPublicOrigin" type="url" autocomplete="off" spellcheck="false" placeholder="可选，如 https://your-host.ts.net（不含路径）"><small>仅用于你已配置的 HTTPS 反向代理，不自动创建隧道。</small></label>
+  </div>
+</fieldset>
+<div id="setupButtons">
+  <button type="button" id="setupSave" disabled>保存并生效</button>
+  <button type="button" id="setupDisable" hidden disabled>停用直连</button>
+  <button type="button" id="setupReload">刷新选项</button>
+</div>
+<p id="setupFeedback" role="status"></p>
+</details>
 <div id="automatic" hidden>
 <div id="actions">
 <button type="button" data-op="accept" hidden>接听</button>
@@ -201,7 +291,7 @@ button:disabled{cursor:default}
 <details id="delivery" hidden>
 <summary id="deliveryTitle">本次声音与插话</summary>
 <fieldset id="deliveryFields">
-<label>音色<select id="toneChoice"><option value="configured">沿用配置</option><option value="vivi">Vivi · 灵动</option><option value="xiaohe">小何 · 甜美</option></select></label>
+<label>音色<select id="toneChoice"><option value="configured">沿用配置</option><option value="vivi">Vivi · 灵动</option><option value="xiaohe">小何 · 甜美</option><option value="yunzhou">云舟 · 沉稳</option><option value="xiaotian">小天 · 清爽</option></select></label>
 <label>插话方式<select id="interruption"><option value="instant">立即打断</option><option value="balanced">区分附和</option></select></label>
 <label>语速 <output id="speedValue" for="speed"></output><input type="range" min="-25" max="25" value="0" id="speed"></label>
 <label>回复音量 <output id="loudnessValue" for="loudness"></output><input type="range" min="-25" max="25" value="0" id="loudness"></label>
@@ -290,12 +380,14 @@ let view, confirming = false, voiceConfirming = false, directConfirming = false,
 const consent=byId('voiceConsent').textContent;
 let deliveryRevision;
 let directDeliveryRevision;
+let setupData=null,setupModeSeen=null,setupLoading=false,setupSaving=false,setupFetch=null,setupEpoch=0,setupWasRunning=false;
+const setupBox=byId('setupBox');
 function selectedDelivery() {
   return {tone:byId('toneChoice').value,speed:Number(byId('speed').value),loudness:Number(byId('loudness').value),
     normalize:byId('normalize').checked,interruption:byId('interruption').value};
 }
 function deliveryLabel(d) {
-  return ({configured:'配置音色',vivi:'Vivi',xiaohe:'小何'})[d.tone]+' · '+(100+d.speed)+'% 语速 · '+
+  return ({configured:'配置音色',vivi:'Vivi',xiaohe:'小何',yunzhou:'云舟',xiaotian:'小天'})[d.tone]+' · '+(100+d.speed)+'% 语速 · '+
     (d.interruption==='balanced'?'区分附和':'立即打断');
 }
 function describeDelivery() {
@@ -323,13 +415,21 @@ function selectedDirectDelivery(){
     interruption:view.direct.delivery.interruption};
 }
 function directDeliveryLabel(d){
-  return ({configured:'配置音色',vivi:'Vivi',xiaohe:'小何'})[d.tone]+' · '+(100+d.speed)+'% 语速 · '+(100+d.loudness)+'% 音量'+(d.normalize?' · 响度均衡':'');
+  return ({configured:'配置音色',vivi:'Vivi',xiaohe:'小何',yunzhou:'云舟',xiaotian:'小天'})[d.tone]+' · '+(100+d.speed)+'% 语速 · '+(100+d.loudness)+'% 音量'+(d.normalize?' · 响度均衡':'');
+}
+function directMusicHint(){
+  const f=view?.direct?.features,hint=byId('directMusicHint');
+  hint.hidden=!f?.enableMusic;
+  hint.textContent=!f?.enableMusic?'':byId('directToneChoice').value==='configured'&&f.voiceKind!=='s2s'
+    ?'当前复刻/TTS3 音色会自动跳过唱歌；切换到 Vivi / 小何 / 云舟 / 小天 2.0 可启用。'
+    :'本次所选音色支持启用唱歌能力。';
 }
 function describeDirectDelivery(){
   const d=selectedDirectDelivery();
   byId('directSpeedValue').textContent=(100+d.speed)+'%';
   byId('directLoudnessValue').textContent=(100+d.loudness)+'%';
   byId('directDeliveryTitle').textContent='本次声音 · '+directDeliveryLabel(d);
+  directMusicHint();
 }
 function setDirectDelivery(d){
   byId('directToneChoice').value=d.tone;
@@ -339,7 +439,7 @@ function setDirectDelivery(d){
 byId('directDeliveryFields').oninput=describeDirectDelivery;
 byId('directResetDelivery').onclick=()=>{if(view?.direct?.delivery)setDirectDelivery(view.direct.delivery);};
 function directConsentState(){
-  byId('directConfirm').disabled=sending||!directConfirming||!byId('directInfoConsent').checked||!byId('directPaidConsent').checked;
+  byId('directConfirm').disabled=sending||setupSaving||!directConfirming||!byId('directInfoConsent').checked||!byId('directPaidConsent').checked;
 }
 byId('directInfoConsent').onchange=byId('directPaidConsent').onchange=directConsentState;
 const directRunning=v=>v?.phase==='direct'&&['running','connected','calling'].includes(v.direct?.phase)&&!v.unreachable;
@@ -358,6 +458,9 @@ function renderDirect(){
   byId('directRemote').textContent=d?(d.hasRemote?'已启用（需自备代理）':'未启用'):'—';
   byId('directEot').textContent=d?(d.eotMode==='client'?'网页本地判停':'云端判停'):'—';
   byId('directBarge').textContent=d?(d.bargeIn?'启用':'关闭'):'—';
+  const f=d?.features;
+  byId('directWebSearch').textContent=f?(f.webSearchEnabled?(f.webSearchType==='web_global_api'?'已开启（Global）':'已开启（Custom）'):'未开启'):'—';
+  byId('directMusic').textContent=f?(!f.enableMusic?'未开启':f.musicEffective?'已开启':'已开启（复刻/TTS3 自动跳过）'):'—';
   const n=value=>Number.isSafeInteger(value)&&value>=0?value:'—';
   const flags=p?'最多 '+n(p.recentPairs)+' 轮近期聊天 · '+(p.rememberCalls?'保存最多 4 轮通话':'不保存通话')+
     ' · '+(p.shareWithChat?'分享为会话经历':'不写入会话经历'):'记忆授权待核对。';
@@ -370,18 +473,20 @@ function renderDirect(){
   if(d?.delivery&&view.revision!==directDeliveryRevision){
     directDeliveryRevision=view.revision;setDirectDelivery(d.delivery);byId('directDelivery').open=false;
   }
-  byId('directDeliveryFields').disabled=byId('directResetDelivery').disabled=sending||directConfirming;
+  directMusicHint();
+  byId('directDeliveryFields').disabled=byId('directResetDelivery').disabled=sending||setupSaving||directConfirming;
   byId('directActiveDelivery').hidden=!d?.activeDelivery;
   byId('directActiveDelivery').textContent=d?.activeDelivery?directDeliveryLabel(d.activeDelivery):'';
-  byId('directStart').hidden=!canStart||directConfirming;byId('directStart').disabled=sending||!canStart;
-  byId('directStop').hidden=!canStop;byId('directStop').disabled=sending||!canStop;
+  byId('directStart').hidden=!canStart||directConfirming;byId('directStart').disabled=sending||setupSaving||!canStart;
+  byId('directStop').hidden=!canStop;byId('directStop').disabled=sending||setupSaving||!canStop;
   byId('directConsent').hidden=!directConfirming;
   byId('directConsentText').textContent='启动的仅是电脑本机服务。网页上手动开始后才向火山引擎发送麦克风音频、人格名称、通话设定和声音参数。'+flags+
-    '。若启用记忆，仅在浏览器确认完整播放后保存简短转写；分享的会话经历可能被有权访问的人格读取。';
+    '。若启用记忆，仅在浏览器确认完整播放后保存简短转写；分享的会话经历可能被有权访问的人格读取。'+
+    (f?.webSearchEnabled?' 本次已开启内置联网搜索，可能产生额外的搜索 API 费用。':'');
   directConsentState();
   byId('directPairButtons').hidden=byId('directPairNotice').hidden=!running;
   byId('directCopyMobile').hidden=!d?.hasRemote;
-  for(const id of ['directOpen','directCopyCode','directCopyMobile'])byId(id).disabled=!running||sending||pairingBusy;
+  for(const id of ['directOpen','directCopyCode','directCopyMobile'])byId(id).disabled=!running||sending||setupSaving||pairingBusy;
   const r=d?.lastResult,m=r?.metrics;
   byId('directResult').hidden=!r;
   byId('directResultText').textContent=r?(r.closed?'云端关闭已确认':'云端关闭未确认')+
@@ -400,7 +505,7 @@ function renderDirect(){
   }
 }
 async function directPair(operation){
-  if(!directRunning(view)||pairingBusy||sending)return;
+  if(!directRunning(view)||pairingBusy||sending||setupSaving)return;
   const revision=view.revision;pairingBusy=true;renderDirect();
   try{
     const response=await fetch('/plugins/whale-call/direct-pairing',{method:'POST',
@@ -430,6 +535,211 @@ async function directPair(operation){
   }catch{byId('feedback').textContent='配对信息暂不可用，请核对服务状态或浏览器权限。';}
   finally{pairingBusy=false;if(view?.phase==='direct'||view?.directOffline)renderDirect();}
 }
+
+// Settings contain sensitive configuration, not status. Keep neither the
+// returned view nor any populated input/option after collapse or mode loss.
+const setupMode=v=>{
+  if(!v||v.unreachable||v.phase==='manual'||v.deskOffline||v.directOffline)return null;
+  if(v.phase==='direct')return 'direct';
+  if((v.phase==='disabled'||v.phase==='locked')&&!v.peer&&!v.audio&&!v.persona)return v.phase;
+  return null;
+};
+const setupServiceBusy=v=>v?.phase==='direct'&&!['idle','failed','mismatch'].includes(v.direct?.phase);
+const setupSet=(id,value)=>{byId(id).value=value??'';};
+const setupCheck=(id,value)=>{byId(id).checked=value===true;};
+const setupValue=id=>byId(id).value;
+const setupChecked=id=>byId(id).checked;
+function clearSetupKeys(){
+  setupSet('setupVoiceKey','');setupSet('setupWebSearchKey','');
+  setupCheck('setupClearVoiceKey',false);setupCheck('setupClearWebSearchKey',false);
+}
+function scrubSetupForm(){
+  setupData=null;clearSetupKeys();
+  for(const id of ['setupPersona','setupSession','setupVoicePreset'])byId(id).replaceChildren();
+  for(const id of ['setupVoiceId','setupStyle','setupBackground','setupPublicOrigin','setupPort','setupMaxSeconds'])setupSet(id,'');
+  for(const id of ['setupTts3','setupNormalize','setupWebSearch','setupMusic','setupRememberCalls','setupShareWithChat','setupBargeIn'])setupCheck(id,false);
+  setupSet('setupSpeed','0');setupSet('setupLoudness','0');setupSet('setupRecentPairs','0');
+  setupSet('setupWebSearchType','web_custom_api');setupSet('setupEot','client');
+  for(const id of ['setupVoiceKeyState','setupWebSearchKeyState','setupMusicNote','setupSpeedValue','setupLoudnessValue','setupFeedback'])byId(id).textContent='';
+  byId('setupClearVoiceWrap').hidden=byId('setupClearSearchWrap').hidden=byId('setupDisable').hidden=true;
+}
+function discardSetup(hide=false,close=false){
+  setupEpoch++;setupFetch?.abort();setupFetch=null;setupLoading=false;
+  scrubSetupForm();
+  if(close)setupBox.open=false;
+  if(hide)setupBox.hidden=true;
+  setupControls();
+}
+function optionList(id,items,selected){
+  const select=byId(id);select.replaceChildren();
+  for(const [value,label] of items){
+    if(typeof value!=='string'||typeof label!=='string')continue;
+    const option=document.createElement('option');option.value=value;option.textContent=label;select.append(option);
+  }
+  if(items.some(([value])=>value===selected))select.value=selected;
+}
+function populateSetup(data){
+  setupData=data;clearSetupKeys();
+  const d=data.direct,r=data.realtime;
+  optionList('setupPersona',data.personas.map(p=>[p.id,p.name]),d.personaId);
+  optionList('setupSession',data.sessions.map(s=>[s.id,s.name===s.id?s.id:s.name+' · '+s.id]),d.sessionId);
+  const presets=data.voicePresets.map(p=>[p.id,p.label]);
+  optionList('setupVoicePreset',[...presets,['custom','自定义 / 复刻音色 ID']],
+    presets.some(([id])=>id===r.voice)?r.voice:'custom');
+  setupSet('setupVoiceId',r.voice);setupCheck('setupTts3',r.ttsModel==='doubao-seed-tts-3.0');
+  setupSet('setupSpeed',r.delivery.speed);setupSet('setupLoudness',r.delivery.loudness);
+  setupCheck('setupNormalize',r.delivery.normalize);
+  setupCheck('setupWebSearch',r.webSearch.enabled);setupSet('setupWebSearchType',r.webSearch.type);
+  setupCheck('setupMusic',r.enableMusic);
+  byId('setupVoiceKeyState').textContent=data.hasVoiceKey?'已保存（留空保持不变）':'未配置（启用必填）';
+  byId('setupWebSearchKeyState').textContent=data.hasWebSearchKey?'已保存（留空保持不变）':'未配置（开启搜索时必填）';
+  byId('setupClearVoiceWrap').hidden=!data.hasVoiceKey;byId('setupClearSearchWrap').hidden=!data.hasWebSearchKey;
+  setupSet('setupStyle',d.style);setupSet('setupBackground',d.background);setupSet('setupRecentPairs',d.recentPairs);
+  setupCheck('setupRememberCalls',d.rememberCalls);setupCheck('setupShareWithChat',d.shareWithChat);
+  setupSet('setupPort',d.port);setupSet('setupMaxSeconds',d.maxSeconds);setupSet('setupEot',d.eotMode);
+  setupCheck('setupBargeIn',d.bargeIn);setupSet('setupPublicOrigin',d.publicOrigin);
+  byId('setupDisable').hidden=!d.enabled;
+}
+function setupControls(){
+  const serviceBusy=setupServiceBusy(view),locked=setupLoading||setupSaving||sending||serviceBusy||!!setupData?.busy||!setupData;
+  byId('setupFields').disabled=byId('setupSave').disabled=byId('setupDisable').disabled=locked;
+  byId('setupReload').disabled=setupLoading||setupSaving;
+  const hint=byId('setupLock');
+  hint.hidden=!(serviceBusy||setupData?.busy||setupSaving);
+  hint.textContent=serviceBusy?'直连服务运行期间不可修改配置，请先停止服务。':
+    setupSaving?'正在保存配置，请稍候。':setupData?.busy?'配置正在使用或更新，请刷新选项后再试。':'';
+  const web=setupChecked('setupWebSearch'),remember=setupChecked('setupRememberCalls');
+  byId('setupWebSearchType').disabled=locked||!web;
+  byId('setupVoiceKey').disabled=locked||setupChecked('setupClearVoiceKey');
+  byId('setupWebSearchKey').disabled=locked||!web||setupChecked('setupClearWebSearchKey');
+  byId('setupShareWithChat').disabled=locked||!remember;
+  if(!remember)setupCheck('setupShareWithChat',false);
+  if(setupData){
+    byId('setupSpeedValue').textContent=100+Number(setupValue('setupSpeed'))+'%';
+    byId('setupLoudnessValue').textContent=100+Number(setupValue('setupLoudness'))+'%';
+    byId('setupMusicNote').textContent=!setupChecked('setupMusic')?'唱歌能力默认关闭。':
+      setupChecked('setupTts3')||/^S_/.test(setupValue('setupVoiceId').trim())
+      ?'唱歌仅支持 Vivi / 小何 / 云舟 / 小天 2.0 等 S2S 官方音色。复刻/TTS 3.0 会自动跳过；可在「本次声音」临时切换。'
+      :'将为支持的 S2S 音色启用唱歌能力。';
+  }
+}
+function validSetupView(data){
+  return data?.available===true&&typeof data.revision==='string'&&Array.isArray(data.personas)&&Array.isArray(data.sessions)&&
+    Array.isArray(data.voicePresets)&&data.direct&&data.realtime?.delivery&&data.realtime?.webSearch;
+}
+function showSetup(data){
+  populateSetup(data);setupBox.hidden=false;setupBox.open=true;
+  if(setupMode(view)!=='direct')byId('automatic').hidden=byId('diagnostics').hidden=true;
+  setupControls();
+}
+async function loadSetup(automatic=false){
+  const mode=setupMode(view);
+  if(!mode||setupLoading||(!automatic&&!setupBox.open))return;
+  const epoch=++setupEpoch,controller=new AbortController();
+  setupFetch=controller;setupLoading=true;scrubSetupForm();setupControls();
+  if(!setupBox.hidden)byId('setupFeedback').textContent='正在读取配置选项…';
+  try{
+    const res=await fetch('/plugins/whale-call/setup-view',{method:'POST',headers:{'X-Whale-Call':'control'},
+      cache:'no-store',signal:AbortSignal.any([controller.signal,AbortSignal.timeout(6500)])});
+    const data=await res.json();
+    if(epoch!==setupEpoch||setupMode(view)!==mode||(!automatic&&!setupBox.open))return;
+    if(!res.ok)throw Error();
+    if(data?.available===false){discardSetup(true,true);return;}
+    if(!validSetupView(data))throw Error();
+    showSetup(data);byId('setupFeedback').textContent='';
+  }catch{
+    if(epoch===setupEpoch&&setupMode(view)===mode){
+      const message='暂时无法读取配置，请刷新后重试。';
+      byId(setupBox.hidden?'feedback':'setupFeedback').textContent=message;
+    }
+  }finally{
+    if(epoch===setupEpoch){setupLoading=false;setupFetch=null;setupControls();}
+  }
+}
+function renderSetup(){
+  const mode=setupMode(view),running=setupServiceBusy(view);
+  if(mode!==setupModeSeen){
+    setupModeSeen=mode;discardSetup(true,true);
+    if(mode==='direct')setupBox.hidden=false; // collapsed; never fetch on normal polling
+    else if(mode)void loadSetup(true);
+  }else if(mode&&setupData&&mode!=='direct'){
+    byId('automatic').hidden=byId('diagnostics').hidden=true;
+  }
+  if(running&&!setupWasRunning)clearSetupKeys();
+  if(!running&&setupWasRunning&&setupBox.open&&setupData?.busy)void loadSetup();
+  setupWasRunning=running;
+  setupControls();
+}
+setupBox.addEventListener('toggle',()=>{
+  if(!setupBox.open){discardSetup();return;}
+  if(!setupMode(view)){discardSetup(true,true);return;}
+  if(!setupData&&!setupLoading)void loadSetup();
+});
+byId('setupVoicePreset').onchange=()=>{
+  const selected=setupValue('setupVoicePreset');
+  if(selected!=='custom'){setupSet('setupVoiceId',selected);setupCheck('setupTts3',false);}
+  setupControls();
+};
+byId('setupVoiceId').oninput=()=>{
+  const value=setupValue('setupVoiceId').trim();
+  setupSet('setupVoicePreset',setupData?.voicePresets.some(p=>p.id===value)?value:'custom');
+  setupControls();
+};
+byId('setupFields').oninput=setupControls;
+byId('setupWebSearch').onchange=()=>{if(!setupChecked('setupWebSearch'))setupSet('setupWebSearchKey','');setupControls();};
+byId('setupClearVoiceKey').onchange=()=>{if(setupChecked('setupClearVoiceKey'))setupSet('setupVoiceKey','');setupControls();};
+byId('setupClearWebSearchKey').onchange=()=>{if(setupChecked('setupClearWebSearchKey'))setupSet('setupWebSearchKey','');setupControls();};
+byId('setupReload').onclick=()=>{if(setupBox.open)void loadSetup();};
+function setupPayload(enabled){
+  return {revision:setupData.revision,enabled,personaId:setupValue('setupPersona'),sessionId:setupValue('setupSession'),
+    port:Number(setupValue('setupPort')),maxSeconds:Number(setupValue('setupMaxSeconds')),publicOrigin:setupValue('setupPublicOrigin').trim(),
+    style:setupValue('setupStyle'),background:setupValue('setupBackground'),recentPairs:Number(setupValue('setupRecentPairs')),
+    rememberCalls:setupChecked('setupRememberCalls'),shareWithChat:setupChecked('setupShareWithChat'),
+    eotMode:setupValue('setupEot'),bargeIn:setupChecked('setupBargeIn'),voice:setupValue('setupVoiceId').trim(),
+    ttsModel:setupChecked('setupTts3')?'doubao-seed-tts-3.0':'',
+    delivery:{tone:'configured',speed:Number(setupValue('setupSpeed')),loudness:Number(setupValue('setupLoudness')),
+      normalize:setupChecked('setupNormalize'),interruption:setupData.realtime.delivery.interruption},
+    enableMusic:setupChecked('setupMusic'),webSearch:{enabled:setupChecked('setupWebSearch'),type:setupValue('setupWebSearchType')},
+    voiceKey:setupValue('setupVoiceKey'),clearVoiceKey:setupChecked('setupClearVoiceKey'),
+    webSearchKey:setupValue('setupWebSearchKey'),clearWebSearchKey:setupChecked('setupClearWebSearchKey')};
+}
+async function submitSetup(enabled){
+  if(!setupMode(view)||!setupBox.open||!setupData||setupSaving||setupLoading||sending||setupServiceBusy(view)||setupData.busy)return;
+  const payload=setupPayload(enabled),n=++sequence;clearTimeout(timer);
+  setupSaving=true;directConfirming=false;render(view);
+  byId('setupFeedback').textContent='正在保存配置…';
+  try{
+    const res=await fetch('/plugins/whale-call/setup-save',{method:'POST',cache:'no-store',
+      headers:{'Content-Type':'application/json','X-Whale-Call':'control'},
+      body:JSON.stringify(payload),signal:AbortSignal.timeout(20000)});
+    const result=await res.json();
+    if(n!==sequence)return;
+    if(!res.ok){
+      const message=typeof result?.error==='string'&&result.error.length<=180&&
+        ![payload.voiceKey,payload.webSearchKey].some(key=>key&&result.error.includes(key))
+        ?result.error:'未能保存配置，请核对后重试。';
+      if(res.status===409&&setupBox.open)await loadSetup();
+      byId('setupFeedback').textContent=message;return;
+    }
+    if(result?.ok!==true||!Array.isArray(result.state?.actions)||!validSetupView(result.setup))throw Error();
+    clearSetupKeys();setupSaving=false;discardSetup(false,true);
+    setupModeSeen=setupMode(result.state);
+    if(setupModeSeen==='direct')setupBox.hidden=false;
+    if(setupModeSeen&&setupModeSeen!=='direct')showSetup(result.setup);
+    render(result.state);
+    const message=enabled?'配置已保存并生效。':'已停用浏览器直连。';
+    byId('feedback').textContent=byId('setupFeedback').textContent=message;
+  }catch{
+    clearSetupKeys();
+    if(n===sequence)byId('setupFeedback').textContent='未收到保存结果，请刷新核对状态，避免重复操作。';
+  }finally{
+    payload.voiceKey=payload.webSearchKey='';
+    if(n===sequence){setupSaving=false;render(view);schedulePoll();}
+  }
+}
+byId('setupSave').onclick=()=>submitSetup(true);
+byId('setupDisable').onclick=()=>submitSetup(false);
+window.addEventListener('pagehide',()=>discardSetup(true,true));
 function renderDelivery(a,available) {
   const v=a?.voice;
   byId('delivery').hidden=!available || !a?.delivery;
@@ -540,6 +850,7 @@ function render(next) {
   byId('automatic').hidden=byId('diagnostics').hidden=!!manual || !!direct || view.unreachable;
   byId('intro').textContent=direct?'从本机浏览器或已配置的手机 HTTPS 页面直接通话，无需 QQ。':manual?'请在电脑 QQ 手动接听，网页不会拨号、接听或挂断。':
     view.unreachable || ['disabled','locked'].includes(view.phase)?'':'仅限绑定好友的私聊语音。接通后可检查线路，或为本次通话开启 AI 对话。';
+  renderSetup();
   if(direct){renderDirect();return;}
   if (manual) {
     const names={idle:'等待打开小窗',starting:'正在打开小窗',waiting:'等待本机确认',routed:'A/B 线路就绪',
@@ -589,8 +900,13 @@ function render(next) {
   }
   byId('confirmDial').hidden = byId('cancelDial').hidden = !confirming;
 }
+function schedulePoll(){
+  clearTimeout(timer);
+  if(!sending&&!setupSaving&&!['disabled','locked','stopped'].includes(view?.phase))
+    timer=setTimeout(()=>update(),view?.audio?.phase==='ready'?160:750);
+}
 async function update(action) {
-  if (sending) return;
+  if (sending||setupSaving) return;
   clearTimeout(timer);
   const n = ++sequence;
   const options = {method:'POST', signal:AbortSignal.timeout(action ? 20000 : 4500)};
@@ -619,7 +935,7 @@ async function update(action) {
     render({phase:'offline',actions:[],unreachable:true,deskOffline:view?.phase==='manual' || view?.deskOffline,
       directOffline:view?.phase==='direct'||view?.directOffline,message:'页面暂时无法获取状态。'});
   } finally {
-    if (n === sequence && !['disabled','locked','stopped'].includes(view?.phase)) timer = setTimeout(() => update(), view?.audio?.phase==='ready' ? 160 : 750);
+    if (n === sequence) schedulePoll();
   }
 }
 for (const el of controls) el.onclick = () => {
@@ -628,7 +944,7 @@ for (const el of controls) el.onclick = () => {
 };
 for (const op of ['deskDrill','deskVoice','deskStop']) byId(op).onclick=()=>update(op);
 byId('directStart').onclick=()=>{
-  if(!view?.actions.includes('directStart'))return;
+  if(setupSaving||!view?.actions.includes('directStart'))return;
   directConfirming=true;byId('directInfoConsent').checked=byId('directPaidConsent').checked=false;render(view);
 };
 byId('directCancel').onclick=()=>{directConfirming=false;render(view);};

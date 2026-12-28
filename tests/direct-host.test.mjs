@@ -167,6 +167,37 @@ async function client(pair){
   return {ws,messages,frames,wait,send:msg=>ws.send(JSON.stringify(msg))};
 }
 
+test('direct host exposes only non-secret optional feature flags and sends opt-in flags to loopback provider',async t=>{
+  const seed=await fakeSeed(t),f=personaFixture({port:0}),search='fixture-distinct-search-key-987654';
+  const model={...seed.options,voice:'S_fixture_clone',ttsModel:'doubao-seed-tts-3.0',
+    enableMusic:true,webSearch:{type:'web_global_api',apiKey:search}};
+  const host=new DirectHost({ctx:f.ctx,config:f.cfg,model,staticDir:'unused',
+    createServer:opts=>createDirectServer({...opts,readAsset:async()=>''})});
+  t.after(()=>host.close());
+  const initial=host.status();
+  assert.deepEqual(initial.direct.features,{enableMusic:true,musicEffective:false,webSearchEnabled:true,
+    webSearchType:'web_global_api',voiceKind:'tts3'});
+  noLeak(initial,search,seed.key,model.voice);
+  assert.equal(host.act('directStart',initial.revision,{...defaults,tone:'yunzhou'}),true);
+  await until(()=>host.pairing()!==null);
+  assert.equal(host.status().direct.features.musicEffective,true);
+  const c=await client(host.pairing());c.send({type:'start'});await c.wait(m=>m.kind==='ready');
+  const packet=seed.events('session.create')[0],extra=packet.extension.dialog.extra;
+  assert.equal(packet.session.audio.output.voice,'zh_male_yunzhou_jupiter_bigtts');
+  assert.equal(packet.extension.tts.extra.model_id,undefined);
+  assert.equal(extra.enable_music,true);assert.equal(extra.enable_volc_websearch,true);
+  assert.equal(extra.volc_websearch_type,'web_global_api');assert.ok(extra.volc_websearch_api_key===search);
+  noLeak([host.status(),c.messages],search,seed.key,model.voice);
+  assert.equal(await host.close(),true);
+  assert.equal(seed.events('session.close').length,1);
+  for(const voice of ['S_fixture_clone','fixture_voice']){
+    const other=new DirectHost({ctx:f.ctx,config:f.cfg,model:{...seed.options,voice},staticDir:'unused'});
+    assert.deepEqual(other.status().direct.features,{enableMusic:false,musicEffective:false,webSearchEnabled:false,
+      webSearchType:null,voiceKind:voice.startsWith('S_')?'cloned':'s2s'});
+    await other.close();
+  }
+});
+
 test('host revisions, custom delivery, pairing-only secret, per-call prepare and authenticated played receipt integrate on loopback',async t=>{
   const seed=await fakeSeed(t),f=personaFixture({port:0,publicOrigin,recentPairs:2,rememberCalls:true});
   const host=new DirectHost({ctx:f.ctx,config:f.cfg,model:seed.options,staticDir:'unused',
