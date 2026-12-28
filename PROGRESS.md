@@ -1,5 +1,22 @@
 # 鲸语开发记录
 
+## 2026-12-28 · 方案 A 第 2 步：手机竖屏 PWA、HTTPS 远程隧道直连与移动端弱网保护（`feat/mobile-pwa`）
+
+**手机端通过 Tailscale Serve HTTPS 完成约 12 分钟 Wi-Fi 与 4G/5G 实机通话测试，用户确认效果良好。** 服务端始终仅监听本机回环 `127.0.0.1`，通过显式受控的 `publicOrigin` 兼容独立 HTTPS 反向代理，未开放 `0.0.0.0` 或明文 HTTP。密钥仅留在本机后端内存，未保存录音或转写。
+
+- **后端远程反代与 PWA 静态资产（`src/direct-server.ts`、`scripts/direct-voice.mjs`、`scripts/build.mjs`）**
+  - 新增可选 `publicOrigin`（仅接受规范 `https://` Origin，无路径/查询/凭据），精准放行对应 `Host`、`Origin` 与 CSP `wss://`，同时保留 `manifest-src 'self'` 与严格零内联 CSP。
+  - 新增 `/manifest.webmanifest`、`/icon.svg` 及大肥鱼拟人主题三档本地 PNG 图标（`icon-192.png`、`icon-512.png`、`apple-touch-icon.png`），同步纳入 `dist/whale-call` 构建白名单（70 文件）。
+- **手机竖屏 PWA 与移动端音频加固（`web-call/`）**
+  - 支持「添加到主屏幕」竖屏独立窗口、独立打开时内存配对码/同源链接手动粘贴、`hashchange` 同标签页自动配对与地址栏即时擦除、刘海/手势条安全区留白及窄屏默认折叠时延卡片。
+  - `WhalePlayback` 支持 `40 ms / 80 ms / 120 ms` 缓冲档位，播放中连续两次非 `flushed` 欠载自动平滑升档（上限 120 ms）以适应 4G/5G 抖动。
+  - 兼容 `webkitAudioContext` 与 `onstatechange` 自动恢复、通话期 `Wake Lock` 亮屏保活、切后台满 15 秒墙钟自动挂断防空跑计费。
+- **启动小窗与配置指引（`scripts/direct-panel.py`、`docs/手机远程直连指引.md`）**
+  - 小窗新增可选「兼容已配置的手机 HTTPS 反向代理」开关与 Origin 校验，启动后提供一键「复制手机链接」与「复制配对码」（stdout 绝不输出密钥或令牌）；配套编写 [手机远程直连指引](docs/手机远程直连指引.md)（覆盖 Tailscale Serve 与 Cloudflare Quick Tunnel）。
+- **实机测试与合并前双版本回归**
+  - 用户使用 Tailscale Serve 私人 HTTPS 入口完成约 12 分 02 秒手机实测并干净退出（退出码 0），反馈效果不错。
+  - 合并前双版本回归全部通过：`npm run check`、`npm run build`（`dist/whale-call · 0.10.0`，70 文件 SHA-256 校验 0 偏差）、17 项 Python 小窗测试（`manual-panel` 11 项 + `direct-panel` 6 项），以及 Node 26.13.0 与 Node 24.24.0 各 228 项项目测试（含 390px 竖屏无头 Chrome 端到端）与 17 项上游 Windows 测试，0 失败、0 跳过。
+
 ## 2026-12-28 · 方案 A 第 1 步：本地浏览器 AudioWorklet 直连 MVP（`feat/web-voice`）
 
 **电脑浏览器直连实测通过（单次连续使用约 5 分 28 秒），用户确认接话与打断体验良好。** 保留现有普通 QQ 手动接听及独立控制桥代码不变，新增低延迟浏览器直连通道，绕过 QQ VoIP 双向转发、VB-CABLE 虚拟声卡、PortAudio 与 48 kHz 重采样，实现 16 kHz 直采上行与 24 kHz 原生直通播放。实测仅在本机小窗输入临时 API Key，未保存密钥、录音或通话转写，未部署正式宿主。
