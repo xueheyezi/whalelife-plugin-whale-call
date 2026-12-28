@@ -1,5 +1,22 @@
 # 鲸语开发记录
 
+## 2026-12-28 · 方案 A 第 1 步：本地浏览器 AudioWorklet 直连 MVP（`feat/web-voice`）
+
+**电脑浏览器直连实测通过（单次连续使用约 5 分 28 秒），用户确认接话与打断体验良好。** 保留现有普通 QQ 手动接听及独立控制桥代码不变，新增低延迟浏览器直连通道，绕过 QQ VoIP 双向转发、VB-CABLE 虚拟声卡、PortAudio 与 48 kHz 重采样，实现 16 kHz 直采上行与 24 kHz 原生直通播放。实测仅在本机小窗输入临时 API Key，未保存密钥、录音或通话转写，未部署正式宿主。
+
+- **1A 直连核心引擎与本地配对服务（提交 `2a987de`）**
+  - 新增 `src/direct-session.ts`（`DirectSession`）：单次豆包 Seeduplex 3.0 会话管理，16 kHz Int16 PCM 直接上行（背压丢帧保护），24 kHz 原生 PCM 零重采样下行（句首最多跳过 200 ms 全零静音，保留微弱首音），支持 `commitInput()` 200 ms 防抖主动判停、基于 `turnId` 与 `retired`/`ambiguous` 集合的防串话打断及非隐私分段计时。
+  - 新增 `src/direct-server.ts`（`DirectServer`）：仅监听回环地址（默认 `127.0.0.1:6130`），白名单提供 4 个静态前端文件并附严格 CSP（零内联脚本/样式、禁止外链），WS `/ws` 升级校验同源 `Origin`，3 秒内须经 `timingSafeEqual` 完成 256-bit 随机配对令牌鉴权，单活连接锁，下行二进制音频带 4 字节小端 `turnId` 头，断连、闲置（15 秒）、到达单次限时或停服均立即关闭豆包并等待 `session.closed` 确认。
+  - 新增 `scripts/direct-voice.mjs`：独立 `--direct` 单帧 stdin 授权启动进程，复用本机小雪鱼精简语气预设，API Key 与指令绝不下发浏览器或写入日志。
+- **1B 浏览器 AudioWorklet 前端、本机启动器与无头 Chrome 端到端验收（提交 `6eb5ca0`）**
+  - 新增 `web-call/worklet.js`：四阶 Butterworth 低通抗混叠 + 线性重采样至 16 kHz / 640 B Transferable 帧；24 kHz 30 秒上限环形播放缓冲、40 ms 低水位起播、收到 `clear` 后做 3 ms 平滑淡出归零并立即丢弃旧轮次音频。
+  - 新增 `web-call/index.html`、`web-call/styles.css`、`web-call/app.js`：从 URL fragment 读取 `#token=` 后立即用 `history.replaceState` 擦除地址栏，支持深/浅色响应式界面、麦克风硬件 AEC/NS/AGC、三档判停（云端自动 / 本地快速 280 ms / 本地自然 450 ms）+ 手动「说完了」/「打断回复」/「静音」、自适应本地 VAD（修复 `commit` 后云端未回复时的开口解锁回归）、本地 0 ms 瞬时清空打断与全链路时延观察卡片。
+  - 新增 `scripts/direct-panel.py` 与 `scripts/voice-start.ps1` 选项 `6`：独立本机掩码授权小窗（60/120/300 秒限时选择、一键打开本机浏览器、实时显示连接与云端关闭确认状态、零 stdout 密钥/令牌输出）。
+  - 验收中发现并修复 Chrome 对 CSP `connect-src` 中 `ws://[::1]` 的报错、未回复 `commit` 后的 VAD 活锁、360px/960px 预览中「麦克风」标签换行及 Tk 关闭时 `after` 回调清理；真实无头 Chrome 端到端测试（含假麦采集、AudioWorklet 24 kHz 播放、打断、主动 `commit`、挂断关闭）实现 0 控制台错误通过。
+- **电脑实机测试与合并前回归**
+  - 用户使用本机「鲸语 · 浏览器直连」小窗与桌面浏览器完成约 5 分 28 秒实机通话测试，反馈效果不错，小窗正常停止退出（退出码 0）。
+  - 合并前双版本回归全部通过：`npm run check`、`npm run build`（`dist/whale-call · 0.10.0`，65 文件 SHA-256 校验 0 偏差）、14 项 Python 小窗测试（`manual-panel` 11 项 + `direct-panel` 3 项），以及 Node 26.13.0 与 Node 24.24.0 各 223 项项目测试（含无头 Chrome 端到端）与 17 项上游 Windows 测试，0 失败、0 跳过。
+
 ## 2026-12-28 · 豆包主动判停（`input_audio_buffer.commit`）无 QQ 实证对比
 
 **实证确认豆包 Seeduplex 3.0（`1.2.6.1`）支持客户端主动判停，可缩短约 335 毫秒回复首包延迟且零重复回复。** 本轮不打开 QQ、不使用麦克风或虚拟声卡、不读取人格卡与聊天记录，通过独立测试小窗分别运行模式 `4`（`--sample`，云端自动判停基线）与模式 `5`（`--sample-commit`，末个有声帧后补 240 ms 零帧并发送一次 `input_audio_buffer.commit`），使用相同 Windows 内存合成短句「鲸语测试。一，二。」对照。密钥仅在单次小窗掩码输入，未保存密钥、音频或转写。
