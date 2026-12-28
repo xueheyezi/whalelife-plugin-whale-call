@@ -11,7 +11,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import WebSocket from 'ws';
 import {fakeSeed,asr,tts} from './fake-seed.mjs';
 import {DirectSession} from '../src/direct-session.ts';
-import {createDirectServer} from '../src/direct-server.ts';
+import {createDirectServer,validatePublicOrigin} from '../src/direct-server.ts';
 import {confirmDirect,runDirect} from '../scripts/direct-voice.mjs';
 
 const marker='fixture-private-marker';
@@ -161,8 +161,8 @@ async function serverFixture(t,options={}){
   t.after(()=>server.close());
   return {seed,server,info,origin:'http://127.0.0.1:'+info.port,ws:'ws://127.0.0.1:'+info.port+'/ws'};
 }
-async function client(f,origin=f.origin){
-  const ws=new WebSocket(f.ws,{origin}),messages=[],frames=[];
+async function client(f,origin=f.origin,host){
+  const ws=new WebSocket(f.ws,{origin,headers:host?{Host:host}:undefined}),messages=[],frames=[];
   ws.on('message',(raw,binary)=>{if(binary)frames.push(Buffer.from(raw));else messages.push(JSON.parse(raw.toString()));});
   ws.on('error',()=>{});
   await once(ws,'open');
@@ -177,9 +177,9 @@ function http(f,path,method='GET',host){
     });req.on('error',reject);req.end();
   });
 }
-function rejectedUpgrade(f,origin,url=f.ws){
+function rejectedUpgrade(f,origin,url=f.ws,host){
   return new Promise((resolve,reject)=>{
-    const ws=new WebSocket(url,{origin});
+    const ws=new WebSocket(url,{origin,headers:host?{Host:host}:undefined});
     ws.on('error',()=>{});
     ws.once('unexpected-response',(_req,res)=>{const code=res.statusCode;res.resume();ws.terminate();resolve(code);});
     ws.once('open',()=>{ws.terminate();reject(Error('unexpected upgrade'));});
@@ -208,6 +208,43 @@ test('HTTP exposes only exact static paths and loopback host; WS checks origin, 
   assert.equal(f.seed.sessions.length,0);
   assert.throws(()=>createDirectServer({model:f.seed.options,personaName:'test',staticDir:'unused',host:'0.0.0.0'}));
   for(const value of [9,601,10.5])assert.throws(()=>createDirectServer({model:f.seed.options,personaName:'test',staticDir:'unused',maxSeconds:value}));
+});
+
+test('public HTTPS origin is opt-in, canonical and loopback-only; mock Host/Origin and WSS CSP remain exact',async t=>{
+  const origin='https://voice.fixture.invalid:8443',host='voice.fixture.invalid:8443';
+  for(const bad of [null,1,'','http://voice.fixture.invalid','https://voice.fixture.invalid/',
+    'https://voice.fixture.invalid/path','https://voice.fixture.invalid?x=1','https://voice.fixture.invalid#token=x',
+    'https://name:password@voice.fixture.invalid','https://VOICE.fixture.invalid','https://voice.fixture.invalid:443',
+    'https://[2001:db8::zz]','https://[2001:0db8::1]','https://*.fixture.invalid','https://fixture.invalid;evil',
+    ' https://voice.fixture.invalid'])assert.throws(()=>validatePublicOrigin(bad),/invalid public origin/);
+  assert.equal(validatePublicOrigin(origin),origin);
+  assert.equal(validatePublicOrigin('https://[2001:db8::1]:8443'),'https://[2001:db8::1]:8443');
+  const ordinary=await serverFixture(t);
+  assert.equal(Object.hasOwn(ordinary.info,'publicUrl'),false);
+  assert.equal((await http(ordinary,'/','GET',host)).status,403);
+  assert.equal(await rejectedUpgrade(ordinary,origin,ordinary.ws,host),403);
+  const f=await serverFixture(t,{publicOrigin:origin});
+  assert.equal(f.info.publicUrl,origin+'/');assert.ok(f.info.url.startsWith('http://127.0.0.1:'));
+  assert.throws(()=>createDirectServer({model:f.seed.options,personaName:'test',staticDir:'unused',
+    host:'localhost',publicOrigin:origin}),/loopback/);
+  const page=await http(f,'/','GET',host);
+  assert.equal(page.status,200);
+  assert.ok(page.headers['content-security-policy'].includes('wss://'+host));
+  assert.ok(page.headers['content-security-policy'].includes("manifest-src 'self'"));
+  assert.equal(page.headers['cache-control'],'no-store');
+  const manifest=await http(f,'/manifest.webmanifest','GET',host),icon=await http(f,'/icon.svg','GET',host);
+  assert.equal(manifest.status,200);assert.equal(manifest.headers['content-type'],'application/manifest+json;charset=utf-8');
+  assert.equal(icon.status,200);assert.equal(icon.headers['content-type'],'image/svg+xml;charset=utf-8');
+  for(const path of ['/manifest.webmanifest?x=1','/../icon.svg','/%2e%2e/icon.svg'])assert.equal((await http(f,path,'GET',host)).status,404);
+  assert.equal((await http(f,'/','GET','voice.fixture.invalid.evil:8443')).status,403);
+  for(const wrong of ['http://'+host,'https://voice.fixture.invalid','https://voice.fixture.invalid.evil:8443','null'])
+    assert.equal(await rejectedUpgrade(f,wrong,f.ws,host),403);
+  assert.equal(await rejectedUpgrade(f,origin,f.ws,'voice.fixture.invalid.evil:8443'),403);
+  // URL stays ws://127.0.0.1; the proxy headers are synthetic. No DNS,
+  // certificate/TLS setup, reverse-proxy deployment or external request.
+  const c=await client(f,origin,host);c.auth();await c.wait(m=>m.type==='ready');
+  assert.equal(f.seed.sessions.length,0);secretFree(c.messages,[f.info.token,f.seed.key,marker]);
+  c.ws.close();await until(()=>!f.server.status().connected);
 });
 
 test('auth is first, token comparison is exact, and one authenticated client owns the lock',async t=>{
@@ -306,6 +343,9 @@ test('auth timeout, idle and configured maxSeconds close through the local provi
 test('single-frame direct consent is isolated from other modes and revoked by any subsequent bytes',async()=>{
   const valid={direct:true,paid:true,key:marker};
   for(const [body,accepted] of [[valid,true],[{...valid,maxSeconds:10,port:0},true],
+    [{...valid,publicOrigin:'https://voice.fixture.invalid:8443'},true],
+    [{...valid,publicOrigin:'http://voice.fixture.invalid'},false],
+    [{...valid,publicOrigin:'https://voice.fixture.invalid/'},false],[{...valid,publicOrigin:null},false],
     [{sample:true,paid:true,key:marker},false],[{sampleCommit:true,paid:true,key:marker},false],
     [{peer:true,upload:true,paid:true,key:marker},false],[{scope:'hosted-call',paid:true,key:marker},false],
     [{...valid,paid:false},false],[{...valid,extra:true},false],
@@ -315,6 +355,7 @@ test('single-frame direct consent is isolated from other modes and revoked by an
     if(accepted){
       const grant=await pending;assert.ok(grant.key===marker);
       assert.equal(grant.maxSeconds,body.maxSeconds??120);assert.equal(grant.port,body.port??6130);
+      assert.equal(grant.publicOrigin,body.publicOrigin);
       pipe.write('x');assert.equal(ctl.signal.aborted,true);
     }else await assert.rejects(pending);
     pipe.destroy();
@@ -339,4 +380,23 @@ test('direct CLI path uses injected preset only after consent and reports only e
   pipe.write('stop');await running;
   assert.deepEqual(reports.at(-1),{phase:'finished',reason:'user',closed:true});
   secretFree(reports.at(-1),[marker,seed.key,ready.token]);pipe.destroy();
+});
+
+test('explicit publicOrigin consent advertises only the approved HTTPS URL and still opens no provider or tunnel',async t=>{
+  const seed=await fakeSeed(t),pipe=new PassThrough(),ctl=new AbortController(),reports=[];
+  const origin='https://voice.fixture.invalid:8443';let server;
+  const running=runDirect(pipe,ctl,data=>reports.push(data),{
+    readPreset:async()=>({}),
+    oneCall:(_preset,key)=>{assert.ok(key===marker);return {model:seed.options,prepared:{instructions:marker}};},
+    createServer:opts=>{
+      assert.equal(opts.publicOrigin,origin);
+      return server=createDirectServer({...opts,readAsset:async()=>''});
+    }
+  });
+  pipe.write(JSON.stringify({direct:true,paid:true,key:marker,port:0,publicOrigin:origin})+'\n');
+  await until(()=>reports.some(r=>r.phase==='ready'));
+  const ready=reports.find(r=>r.phase==='ready');
+  assert.equal(ready.publicUrl,origin+'/');assert.ok(ready.url.startsWith('http://127.0.0.1:'));
+  secretFree([server.status(),reports],[marker,seed.key]);assert.equal(seed.sessions.length,0);
+  pipe.write('stop');await running;assert.equal(reports.at(-1).closed,true);pipe.destroy();
 });

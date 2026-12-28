@@ -3,7 +3,7 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import {fileURLToPath,pathToFileURL} from 'node:url';
-import {createDirectServer} from '../src/direct-server.ts';
+import {createDirectServer,validatePublicOrigin} from '../src/direct-server.ts';
 import {readPreset,oneCall} from './manual-seed.mjs';
 
 const integer=(value,min,max)=>Number.isInteger(value)&&value>=min&&value<=max;
@@ -34,13 +34,15 @@ export function confirmDirect(stream,controller,timeout=5000){
       try{
         const value=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(bytes));
         if(!value || typeof value!=='object' || Array.isArray(value) ||
-           Object.keys(value).some(k=>!['direct','paid','key','maxSeconds','port'].includes(k)) ||
+           Object.keys(value).some(k=>!['direct','paid','key','maxSeconds','port','publicOrigin'].includes(k)) ||
            value.direct!==true || value.paid!==true || typeof value.key!=='string' ||
            !/^[\x21-\x7e]{16,512}$/.test(value.key) ||
            (Object.hasOwn(value,'maxSeconds')&&!integer(value.maxSeconds,10,600)) ||
            (Object.hasOwn(value,'port')&&!integer(value.port,0,65535))){fail();return;}
+        const publicOrigin=Object.hasOwn(value,'publicOrigin')?validatePublicOrigin(value.publicOrigin):undefined;
         accepted=true;clearTimeout(timer);
-        resolve({key:value.key,maxSeconds:value.maxSeconds??120,port:value.port??6130});
+        resolve({key:value.key,maxSeconds:value.maxSeconds??120,port:value.port??6130,
+          ...(publicOrigin?{publicOrigin}:{})});
       }catch{fail();}
       finally{bytes.fill(0);bytes=Buffer.alloc(0);}
     });
@@ -61,12 +63,13 @@ export async function runDirect(stream,controller,report,deps={}){
     grant.key='';
     server=(deps.createServer??createDirectServer)({model,instructions:prepared?.instructions,
       personaName:'小雪鱼',staticDir:fileURLToPath(new URL('../web-call/',import.meta.url)),
-      port:grant.port,maxSeconds:grant.maxSeconds,onStatus:report});
+      port:grant.port,maxSeconds:grant.maxSeconds,publicOrigin:grant.publicOrigin,onStatus:report});
     const info=await server.start();
     signal.throwIfAborted();
     // The pairing token is ephemeral, local-only and separate from provider
     // authorization. It is not written to files or included in status.
-    report({phase:'ready',url:info.url,port:info.port,token:info.token});
+    report({phase:'ready',url:info.url,port:info.port,token:info.token,
+      ...(info.publicUrl?{publicUrl:info.publicUrl}:{})});
     await new Promise(resolve=>{
       if(signal.aborted)resolve();
       else signal.addEventListener('abort',resolve,{once:true});

@@ -17,6 +17,7 @@ const files = ['index.ts', 'plugin.yaml', 'page.html', 'src/diagnostics.ts',
   'scripts/voice-launch.ps1','scripts/voice-start.ps1','scripts/voice-sample.mjs',
   'scripts/direct-voice.mjs','scripts/direct-panel.py',
   'web-call/index.html','web-call/styles.css','web-call/app.js','web-call/worklet.js',
+  'web-call/manifest.webmanifest','web-call/icon.svg',
   ...['package.json','LICENSE','index.js','wrapper.mjs','browser.js',
     ...['buffer-util','constants','event-target','extension','limiter','permessage-deflate','receiver',
       'sender','stream','subprotocol','validation','websocket-server','websocket'].map(n=>'lib/'+n+'.js')

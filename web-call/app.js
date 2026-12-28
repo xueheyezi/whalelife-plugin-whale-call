@@ -53,23 +53,79 @@ class LocalVad{
   }
 }
 
+const validPairing=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{43}$/.test(value);
+function fragmentPairing(fragment){
+  const params=new URLSearchParams(fragment.replace(/^#/,''));
+  const values=params.getAll('token');
+  return values.length===1&&[...params.keys()].length===1&&validPairing(values[0])?values[0]:'';
+}
+function parsePairing(value,origin){
+  if(typeof value!=='string'||value.length>2048)return '';
+  const text=value.trim();
+  if(validPairing(text))return text;
+  if(text.startsWith('#'))return fragmentPairing(text);
+  try{
+    const url=new URL(text);
+    // Never forward a pairing token from another site's link to this origin.
+    if(url.origin!==origin||url.pathname!=='/'||url.search||url.username||url.password)return '';
+    return fragmentPairing(url.hash);
+  }catch{return '';}
+}
+
+// Wall-clock deadline also handles mobile browsers which suspend timers in
+// the background: on foreground, an already expired call is stopped first.
+class HiddenDeadline{
+  constructor(expire,now=()=>Date.now(),schedule=(fn,ms)=>setTimeout(fn,ms),cancel=id=>clearTimeout(id)){
+    this.expire=expire;this.now=now;this.schedule=schedule;this.cancel=cancel;this.since=null;this.timer=null;
+  }
+  reset(){
+    if(this.timer!==null)this.cancel(this.timer);
+    this.since=this.timer=null;
+  }
+  check(){
+    if(this.since===null)return;
+    const left=15000-(this.now()-this.since);
+    if(left<=0){this.reset();this.expire();}
+    else this.timer=this.schedule(()=>this.check(),left);
+  }
+  update(hidden,active){
+    if(!active){this.reset();return;}
+    if(hidden){
+      if(this.since===null){this.since=this.now();this.check();}
+    }else if(this.since!==null&&this.now()-this.since>=15000){
+      this.reset();this.expire();
+    }else this.reset();
+  }
+}
+
 if(typeof window!=='undefined')(()=>{
   // Strip the fragment before any connection/media request. Pairing stays in
-  // this page's memory only (no input box, storage, console, or query string).
-  const token=new URLSearchParams(location.hash.slice(1)).get('token')??'';
+  // this page's memory only (the optional password field is cleared on use).
+  let token=fragmentPairing(location.hash);
   history.replaceState(null,'','/');
-  const canPair=/^[A-Za-z0-9_-]{43}$/.test(token);
+  const loopback=['127.0.0.1','localhost','[::1]','::1'].includes(location.hostname);
+  const securePage=loopback||location.protocol==='https:';
+  if(!securePage)token='';
+  let canPair=validPairing(token);
   const $=id=>document.getElementById(id);
   const ui={orb:$('orb'),persona:$('persona'),state:$('state'),hint:$('hint'),clock:$('clock'),
     level:$('level'),start:$('start'),hangup:$('hangup'),mute:$('mute'),interrupt:$('interrupt'),
-    commit:$('commit'),eot:$('eot'),barge:$('barge'),summary:$('summary')};
+    commit:$('commit'),eot:$('eot'),barge:$('barge'),summary:$('summary'),
+    pairForm:$('pairForm'),pairCode:$('pairCode'),pairSubmit:$('pairSubmit'),
+    buffer:$('buffer'),bufferState:$('bufferState'),protocol:$('protocol'),timings:$('timings')};
+  ui.protocol.textContent=loopback?'本机直连':securePage?'远程 · HTTPS 加密':'远程 · 未加密';
+  ui.protocol.parentElement.dataset.remote=String(!loopback&&securePage);
+  if(window.matchMedia('(max-width: 440px)').matches)ui.timings.open=false;
   const timing={rtt:null,connect:null,commitAck:null,asrPacket:null,firstAudio:null,clearMs:null};
   const zero=new ArrayBuffer(640),vad=new LocalVad();
   let socket=null,authReady=false,pairing=null,pingAt=null,maxSeconds=120;
   let phase='pairing',media=null,operation=0,callActive=false,ending=false,muted=false;
   let callBegan=null,startSent=null,speechEndAt=null,asrAt=null,commitAt=null,packetMeasured=false;
   let currentTurn=0,minTurn=0,playing=false,serverSpeaking=false,replyPending=false,clearAt=null,clearRequest=0;
-  let finishTimer=null;
+  let finishTimer=null,wakeLock=null,wakePending=false,localEndReason=null;
+  const hidden=new HiddenDeadline(()=>{
+    if(callActive||phase==='connecting')hangup('网页在后台超过 15 秒，已自动挂断');
+  });
   const stateNames={pairing:'正在配对',ready:'等待开始',preparing:'准备麦克风',connecting:'连接语音服务',
     listening:'正在听',speaking:'正在回答',ending:'正在结束',ended:'通话已结束',offline:'未连接'};
   const reasons={user:'已手动结束',limit:'已到时间上限',idle:'连接闲置超时',closed:'本机服务已关闭',
@@ -96,6 +152,8 @@ if(typeof window!=='undefined')(()=>{
   function refresh(){
     const busy=['pairing','preparing','connecting','listening','speaking','ending'].includes(phase);
     ui.start.disabled=!canPair||busy;
+    ui.pairForm.hidden=!securePage||canPair;
+    ui.pairSubmit.disabled=phase==='pairing';
     ui.hangup.disabled=!(callActive||['preparing','connecting'].includes(phase))||ending;
     ui.mute.disabled=ui.interrupt.disabled=!callActive||ending;
     ui.commit.disabled=!callActive||ending||muted||vad.committed;
@@ -114,9 +172,45 @@ if(typeof window!=='undefined')(()=>{
   const eotMode=()=>ui.eot.value==='server'?'server':'client';
   const eotMs=()=>eotMode()==='server'?0:Number(ui.eot.value);
   function config(){if(authReady)json({type:'config',eotMode:eotMode(),bargeIn:ui.barge.checked});}
+  function profile(){
+    const prebufferMs=Number(ui.buffer.value);
+    ui.bufferState.textContent='当前 '+prebufferMs+' ms';
+    media?.playout?.port.postMessage({type:'profile',prebufferMs});
+  }
+  function releaseWake(){
+    const lock=wakeLock;wakeLock=null;
+    if(lock&&!lock.released)try{void Promise.resolve(lock.release()).catch(()=>{});}catch{}
+  }
+  async function holdWake(){
+    if(!callActive||document.hidden||wakeLock||wakePending||!navigator.wakeLock?.request)return;
+    const run=operation;wakePending=true;let abandoned=false;
+    try{
+      const lock=await navigator.wakeLock.request('screen');
+      if(operation!==run||!callActive||document.hidden){abandoned=true;await lock.release();return;}
+      wakeLock=lock;
+      lock.addEventListener('release',()=>{if(wakeLock===lock)wakeLock=null;},{once:true});
+    }catch{/* Optional on older mobile browsers or low battery. */}
+    finally{
+      wakePending=false;
+      if((operation!==run||abandoned)&&callActive&&!document.hidden)void holdWake();
+    }
+  }
+  function resumeAudio(owner=media){
+    if(owner&&media===owner&&callActive&&!document.hidden&&
+       ['suspended','interrupted'].includes(owner.context.state)){
+      try{void Promise.resolve(owner.context.resume()).catch(()=>{});}catch{}
+    }
+  }
+  function visibility(){
+    hidden.update(document.hidden,callActive||phase==='connecting');
+    if(document.hidden)releaseWake();
+    else if(callActive){resumeAudio();void holdWake();}
+  }
   function releaseMedia(){
+    hidden.reset();releaseWake();
     const old=media;media=null;
     if(old){
+      old.context.onstatechange=null;
       old.stream?.getTracks().forEach(track=>track.stop());
       for(const node of [old.source,old.capture,old.playout])try{node?.disconnect();}catch{}
       if(old.context.state!=='closed')void old.context.close().catch(()=>{});
@@ -135,7 +229,8 @@ if(typeof window!=='undefined')(()=>{
     if(!metrics)ui.summary.textContent='未收到服务摘要；已保留本机测得的时延。';
     ui.level.value=0;callBegan=null;ui.clock.textContent='00:00';
     stopSocket();
-    state('ended',message+(closed===true?' · 云端关闭已确认':closed===false?' · 云端关闭未确认':'')+'。可再次开始。');
+    state('ended',(localEndReason??message)+(closed===true?' · 云端关闭已确认':closed===false?' · 云端关闭未确认':'')+'。可再次开始。');
+    localEndReason=null;
   }
   function clearLocal(turn,source){
     if(turn<minTurn)return;
@@ -187,6 +282,10 @@ if(typeof window!=='undefined')(()=>{
       if(message.requestId===clearRequest&&clearAt!==null)showTiming('clearMs',Math.round(performance.now()-clearAt));
       return;
     }
+    if(message.type==='jitter'){
+      if([40,80,120].includes(message.prebufferMs))ui.bufferState.textContent='当前 '+message.prebufferMs+' ms（网络波动，自动增加）';
+      return;
+    }
     if(message.turnId<minTurn||message.turnId!==currentTurn)return;
     if(message.type==='first_audio'){
       playing=true;
@@ -215,6 +314,7 @@ if(typeof window!=='undefined')(()=>{
       callActive=true;currentTurn=turn;minTurn=turn;
       if(timing.connect===null&&startSent!==null)showTiming('connect',Math.round(performance.now()-startSent));
       state('listening','说话即可；点击静音会持续发送无声帧。');
+      visibility();
       return;
     }
     if(!callActive||ending||turn<minTurn)return;
@@ -242,6 +342,7 @@ if(typeof window!=='undefined')(()=>{
     refresh();
   }
   function openSocket(){
+    if(!securePage||!canPair)return Promise.reject(Error('pairing'));
     if(socket?.readyState===WebSocket.OPEN&&authReady)return Promise.resolve();
     if(pairing)return pairing;
     let s;
@@ -274,7 +375,10 @@ if(typeof window!=='undefined')(()=>{
         }
         if(msg.type==='error'){
           clearTimeout(deadline);reject(Error('connection'));
-          if(!callActive){operation++;releaseMedia();stopSocket(s);state('offline',(reasons[msg.reason]??'连接失败')+'。请核对本机小窗。');}
+          if(!callActive){
+            if(msg.reason==='auth'){token='';canPair=false;}
+            operation++;releaseMedia();stopSocket(s);state('offline',(reasons[msg.reason]??'连接失败')+'。请核对电脑小窗。');
+          }
           return;
         }
         if(!authReady)return;
@@ -286,7 +390,10 @@ if(typeof window!=='undefined')(()=>{
     return pairing;
   }
   async function prepareAudio(run){
-    const context=new AudioContext({latencyHint:'interactive'});
+    const AudioCtor=window.AudioContext||window.webkitAudioContext;
+    if(!AudioCtor)throw Error();
+    let context;
+    try{context=new AudioCtor({latencyHint:'interactive'});}catch{context=new AudioCtor();}
     const owner={context,stream:null,source:null,capture:null,playout:null};media=owner;
     try{
       // Both calls are initiated directly by the user's start button.
@@ -302,12 +409,15 @@ if(typeof window!=='undefined')(()=>{
       owner.capture=new AudioWorkletNode(context,'whale-capture',{numberOfInputs:1,numberOfOutputs:1,outputChannelCount:[1]});
       owner.playout=new AudioWorkletNode(context,'whale-playback',{numberOfInputs:0,numberOfOutputs:1,outputChannelCount:[1]});
       owner.capture.port.onmessage=e=>captured(e.data,owner);owner.playout.port.onmessage=e=>played(e.data,owner);
+      owner.context.onstatechange=()=>resumeAudio(owner);
+      profile();
       owner.source.connect(owner.capture);owner.capture.connect(context.destination);owner.playout.connect(context.destination);
     }catch(error){if(media===owner)releaseMedia();throw error;}
   }
   async function startCall(){
     if(!canPair||ui.start.disabled||callActive||ending)return;
     const run=++operation;
+    localEndReason=null;
     muted=false;vad.reset();currentTurn=minTurn=0;playing=serverSpeaking=replyPending=false;
     speechEndAt=asrAt=commitAt=clearAt=null;packetMeasured=false;
     for(const key of Object.keys(timing))if(key!=='rtt')showTiming(key,null);
@@ -319,6 +429,7 @@ if(typeof window!=='undefined')(()=>{
       startSent=callBegan=performance.now();
       state('connecting','正在与已授权的语音服务建立会话。');
       if(!json({type:'start',eotMode:eotMode(),bargeIn:ui.barge.checked}))throw Error();
+      visibility();
     }catch{
       if(operation!==run)return;
       operation++;releaseMedia();stopSocket();callBegan=null;
@@ -327,6 +438,7 @@ if(typeof window!=='undefined')(()=>{
   }
   function hangup(hint='正在关闭语音会话'){
     if(ending)return;
+    if(hint!=='正在关闭语音会话')localEndReason=hint;
     const wasStarted=callActive||phase==='connecting';
     operation++;callActive=false;ending=true;releaseMedia();
     state('ending',hint+'…');
@@ -340,6 +452,18 @@ if(typeof window!=='undefined')(()=>{
   ui.interrupt.addEventListener('click',()=>interrupt('manual'));
   ui.commit.addEventListener('click',()=>commit(true));
   ui.eot.addEventListener('change',config);ui.barge.addEventListener('change',config);
+  ui.buffer.addEventListener('change',profile);
+  function pair(){
+    if(!securePage||phase==='pairing'||callActive||ending)return;
+    const candidate=parsePairing(ui.pairCode.value,location.origin);
+    ui.pairCode.value='';
+    if(!candidate){state('offline','配对码无效，或链接不是此网页对应的地址。');return;}
+    token=candidate;canPair=true;
+    state('pairing','正在与电脑上的服务配对。');
+    void openSocket().catch(()=>{if(phase==='pairing')state('offline','连接失败，请核对电脑小窗。');});
+  }
+  ui.pairSubmit.addEventListener('click',pair);
+  ui.pairCode.addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();pair();}});
   setInterval(()=>{
     if(authReady&&socket?.readyState===WebSocket.OPEN){
       if(pingAt===null||performance.now()-pingAt>8000){pingAt=performance.now();json({type:'ping'});}
@@ -352,7 +476,16 @@ if(typeof window!=='undefined')(()=>{
     }
   },250);
   const unload=()=>{if(socket?.readyState===WebSocket.OPEN)json({type:'stop'});operation++;releaseMedia();stopSocket();};
+  window.addEventListener('hashchange',()=>{
+    const next=fragmentPairing(location.hash);
+    history.replaceState(null,'','/');
+    if(!securePage||!next||callActive||ending||phase==='pairing')return;
+    stopSocket();token=next;canPair=true;
+    state('pairing','正在与电脑上的服务配对。');
+    void openSocket().catch(()=>{if(phase==='pairing')state('offline','连接失败，请核对电脑小窗。');});
+  });
+  document.addEventListener('visibilitychange',visibility);
   window.addEventListener('pagehide',unload);window.addEventListener('beforeunload',unload);
   if(canPair){state('pairing','正在与本机小窗配对。');void openSocket().catch(()=>{if(phase==='pairing')state('offline','配对失败。请从本机小窗重新打开或点击开始。');});}
-  else state('offline','没有有效的本机配对。请从电脑小窗打开此网页。');
+  else state('offline',securePage?'请输入电脑小窗提供的配对码或完整链接。':'远程通话必须使用 HTTPS。');
 })();

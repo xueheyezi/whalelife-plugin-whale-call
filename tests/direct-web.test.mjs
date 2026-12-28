@@ -31,7 +31,7 @@ const allowedLocal=async(t,extra={})=>{
 
 test('direct page serves only local CSP-protected assets with no inline script/style or remote code',async t=>{
   const {info}=await allowedLocal(t);
-  for(const path of ['/','/styles.css','/app.js','/worklet.js']){
+  for(const path of ['/','/styles.css','/app.js','/worklet.js','/manifest.webmanifest','/icon.svg']){
     const res=await fetch(new URL(path,info.url));assert.equal(res.status,200);
     const csp=res.headers.get('content-security-policy');
     assert.ok(csp.includes("script-src 'self'")&&csp.includes("style-src 'self'"));
@@ -45,6 +45,28 @@ test('direct page serves only local CSP-protected assets with no inline script/s
   assert.ok(app.indexOf("history.replaceState(null,'','/')")<app.indexOf('new WebSocket'));
   assert.doesNotMatch(app,/localStorage|sessionStorage|document\.cookie/);
   assert.equal((await fetch(new URL('/favicon.ico',info.url))).status,404);
+});
+
+test('portrait PWA manifest, icon and build allowlist include only local assets',async t=>{
+  const {info}=await allowedLocal(t);
+  const response=await fetch(new URL('/manifest.webmanifest',info.url));
+  assert.equal(response.headers.get('content-type'),'application/manifest+json;charset=utf-8');
+  const manifest=await response.json();
+  assert.equal(manifest.name,'鲸语 · 实时通话');assert.equal(manifest.short_name,'鲸语');
+  assert.equal(manifest.start_url,'/');assert.equal(manifest.display,'standalone');
+  assert.equal(manifest.orientation,'portrait');assert.equal(manifest.theme_color,'#137e89');
+  assert.equal(manifest.background_color,'#eef6fa');assert.ok(manifest.icons.some(i=>i.src==='/icon.svg'));
+  const icon=await fetch(new URL('/icon.svg',info.url));
+  assert.equal(icon.headers.get('content-type'),'image/svg+xml;charset=utf-8');
+  assert.doesNotMatch(await icon.text(),/<script\b|\son\w+=|(?:href|src)="https?:/i);
+  const html=await (await fetch(info.url)).text();
+  assert.match(html,/viewport-fit=cover/);assert.match(html,/name="apple-mobile-web-app-capable" content="yes"/);
+  assert.match(html,/rel="manifest" href="\/manifest\.webmanifest"/);
+  assert.match(html,/id="pairCode" type="password"/);assert.match(html,/details id="timings"/);
+  const css=await (await fetch(new URL('/styles.css',info.url))).text();
+  assert.match(css,/safe-area-inset-bottom/);
+  const build=await readFile(new URL('../scripts/build.mjs',import.meta.url),'utf8');
+  for(const file of ['web-call/manifest.webmanifest','web-call/icon.svg'])assert.ok(build.includes("'"+file+"'"));
 });
 
 function processors(rate){
@@ -128,6 +150,51 @@ test('clear empties the 30-second ring immediately, fades at most 3ms and reject
   assert.equal(events(p,'first_audio').at(-1).turnId,3);
 });
 
+test('40/80/120ms profiles prebuffer exact samples; two nonflushed underruns grow buffer up to 120ms',()=>{
+  for(const ms of [40,80,120]){
+    const p=processors(24000).play();message(p,{type:'profile',prebufferMs:ms});
+    message(p,{type:'audio',turnId:1,pcm:pcm(ms*24-1)});
+    assert.ok(render(p).every(x=>x===0));
+    message(p,{type:'audio',turnId:1,pcm:pcm(1)});
+    assert.ok(render(p).some(x=>x!==0));
+    message(p,{type:'flush',turnId:1});render(p,ms*24+128);
+    assert.equal(events(p,'jitter').length,0);assert.equal(events(p,'drained').length,1);
+  }
+  const p=processors(24000).play();
+  function underrun(){
+    message(p,{type:'audio',turnId:1,pcm:pcm(p.prebufferMs*24-p.size)});
+    render(p,p.prebufferMs*24+128);
+  }
+  underrun();assert.equal(p.prebufferMs,40);assert.equal(events(p,'jitter').length,0);
+  underrun();assert.equal(p.prebufferMs,80);assert.equal(events(p,'jitter').at(-1).prebufferMs,80);
+  underrun();underrun();assert.equal(p.prebufferMs,120);assert.equal(events(p,'jitter').at(-1).prebufferMs,120);
+  underrun();underrun();assert.equal(events(p,'jitter').length,2);
+  message(p,{type:'profile',prebufferMs:40});assert.equal(p.prebufferMs,40);assert.equal(p.underruns,0);
+  message(p,{type:'profile',prebufferMs:41});assert.equal(p.prebufferMs,40);
+});
+
+test('manual pairing extracts only a valid code or exact same-origin link; background deadline cancels or expires once',()=>{
+  const sandbox=vm.createContext({URL,URLSearchParams});vm.runInContext(app,sandbox);
+  const parse=vm.runInContext('parsePairing',sandbox),token='z'.repeat(43),origin='https://phone.fixture.invalid';
+  for(const input of [token,' '+token+' ','#token='+token,origin+'/#token='+token]){
+    assert.ok(parse(input,origin)===token);
+  }
+  for(const input of ['short','https://other.fixture.invalid/#token='+token,
+    origin+'/path#token='+token,origin+'/?secret=1#token='+token,origin+'/#token='+token+'&x=1',
+    '#token='+token+'&token='+token,'http://phone.fixture.invalid/#token='+token]){
+    assert.equal(parse(input,origin),'');
+  }
+  const Deadline=vm.runInContext('HiddenDeadline',sandbox);
+  let now=1000,expired=0,id=0;const jobs=new Map();
+  const guard=new Deadline(()=>expired++,()=>now,(fn,ms)=>{jobs.set(++id,{fn,ms});return id;},key=>jobs.delete(key));
+  guard.update(true,true);assert.equal([...jobs.values()][0].ms,15000);
+  now+=14999;guard.update(false,true);assert.equal(expired,0);assert.equal(jobs.size,0);
+  guard.update(true,true);now+=15000;const timer=[...jobs.values()][0];timer.fn();assert.equal(expired,1);
+  guard.update(false,true);assert.equal(expired,1);
+  guard.update(true,true);now+=18000;guard.update(false,true);assert.equal(expired,2);
+  guard.update(true,true);guard.update(true,false);assert.equal(jobs.size,0);
+});
+
 test('adaptive local VAD needs three opening frames, exactly one 280/450ms commit, or five high playback frames for barge-in',()=>{
   const sandbox=vm.createContext({});vm.runInContext(app,sandbox);
   const make=()=>vm.runInContext('new LocalVad()',sandbox);
@@ -184,23 +251,36 @@ if(playwrightPath){
     }
   }catch{/* Missing optional local installation: explicitly skipped. */}
 }
-test('optional headless Chrome: fragment erasure, fake microphone/provider, audio, commit, interrupt, hangup and no console errors',
+test('optional headless Chrome: 390px portrait, fragment and manual pairing, buffer switch, fake audio, interrupt, hangup and no console errors',
   {skip:chromium?false:'WHALECALL_PLAYWRIGHT with installed Chromium not available'},async t=>{
     const f=await allowedLocal(t);let browser;
     try{
       browser=await chromium.launch({...(browserChannel?{channel:browserChannel}:{}),headless:true,
         args:['--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream',
           '--autoplay-policy=no-user-gesture-required']});
-      const context=await browser.newContext({permissions:['microphone'],viewport:{width:360,height:740}});
+      const context=await browser.newContext({permissions:['microphone'],viewport:{width:390,height:844}});
       await context.route('**/*',route=>{
         const url=new URL(route.request().url());
         return url.origin===new URL(f.info.url).origin||url.protocol==='data:'?route.continue():route.abort();
       });
-      const page=await context.newPage(),errors=[];
-      page.on('console',msg=>{if(msg.type()==='error')errors.push(1);});page.on('pageerror',()=>errors.push(1));
-      await page.goto(f.info.url+'#token='+f.info.token);
+      const errors=[];
+      const observe=page=>{page.on('console',msg=>{if(msg.type()==='error')errors.push(1);});page.on('pageerror',()=>errors.push(1));};
+      const linked=await context.newPage();observe(linked);
+      await linked.goto(f.info.url+'#token='+f.info.token);
+      await linked.waitForSelector('#start:not([disabled])');
+      assert.equal(await linked.evaluate(()=>location.hash===''&&document.documentElement.scrollWidth<=innerWidth),true);
+      await linked.close();await until(()=>!f.server.status().connected);
+      const page=await context.newPage();observe(page);
+      await page.goto(f.info.url);
+      await page.waitForSelector('#pairCode:visible');
+      await page.fill('#pairCode',f.info.url+'#token='+f.info.token);await page.click('#pairSubmit');
       await page.waitForSelector('#start:not([disabled])');
-      assert.equal(await page.evaluate(()=>location.hash===''&&document.documentElement.scrollWidth<=innerWidth),true);
+      assert.equal(await page.evaluate(()=>location.hash===''&&document.querySelector('#pairCode').value===''&&document.documentElement.scrollWidth<=innerWidth),true);
+      await page.setViewportSize({width:360,height:780});
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+      await page.setViewportSize({width:390,height:844});
+      await page.selectOption('#buffer','80');
+      await page.waitForFunction(()=>document.querySelector('#bufferState').textContent.includes('80 ms'));
       await page.click('label[for="barge"]');await page.click('#start');
       await until(()=>f.seed.input.some(e=>e.type==='input_audio_buffer.append'));
       assert.ok(f.seed.input.filter(e=>e.type==='input_audio_buffer.append').every(e=>Buffer.from(e.audio,'base64').length===640));

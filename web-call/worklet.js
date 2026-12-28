@@ -1,7 +1,7 @@
 /*! Copyright (c) 2026 xueheyezi and WhaleCall contributors.
  * SPDX-License-Identifier: AGPL-3.0-only
  */
-const CAPTURE_RATE=16000,PLAY_RATE=24000,FRAME=320,PREBUFFER=960,CAPACITY=PLAY_RATE*30;
+const CAPTURE_RATE=16000,PLAY_RATE=24000,FRAME=320,CAPACITY=PLAY_RATE*30;
 const clamp=x=>Math.max(-1,Math.min(1,Number.isFinite(x)?x:0));
 
 // Continuous fourth-order low-pass before downsampling. Two Butterworth
@@ -62,6 +62,7 @@ class WhalePlayback extends AudioWorkletProcessor{
     super();
     this.ring=new Float32Array(CAPACITY);this.read=0;this.size=0;this.fraction=0;this.step=PLAY_RATE/sampleRate;
     this.turnId=0;this.minimum=0;this.running=false;this.flushed=false;this.first=false;this.drained=false;
+    this.prebufferMs=40;this.underruns=0;
     this.last=0;this.fade=0;this.fadeTotal=Math.max(1,Math.round(sampleRate*.003));this.fadeFrom=0;
     this.port.onmessage=event=>this.message(event.data);
   }
@@ -71,6 +72,12 @@ class WhalePlayback extends AudioWorkletProcessor{
     this.turnId=turnId;this.read=this.size=this.fraction=0;this.running=this.flushed=this.first=this.drained=false;
   }
   message(m){
+    if(m?.type==='profile'){
+      if([40,80,120].includes(m.prebufferMs)){
+        this.prebufferMs=m.prebufferMs;this.underruns=0;
+      }
+      return;
+    }
     if(!m || !Number.isInteger(m.turnId) || m.turnId<0 || m.turnId>0xffffffff)return;
     if(m.type==='clear'){
       if(m.turnId<this.minimum)return;
@@ -98,17 +105,29 @@ class WhalePlayback extends AudioWorkletProcessor{
     this.drained=true;this.running=false;
     this.port.postMessage({type:'drained',turnId:this.turnId});
   }
+  starved(){
+    if(!this.running)return;
+    this.running=false;
+    if(this.flushed)return;
+    if(++this.underruns>=2){
+      this.underruns=0;
+      if(this.prebufferMs<120){
+        this.prebufferMs+=40;
+        this.port.postMessage({type:'jitter',prebufferMs:this.prebufferMs});
+      }
+    }
+  }
   render(){
     if(this.fade){
       const value=this.fadeFrom*this.fade/this.fadeTotal;
       this.fade--;return value;
     }
     if(!this.running){
-      if(this.size>=PREBUFFER||(this.flushed&&this.size))this.running=true;
+      if(this.size>=this.prebufferMs*24||(this.flushed&&this.size))this.running=true;
       else{this.notifyDrained();return 0;}
     }
     if(!this.size || (this.size<2&&!this.flushed)){
-      this.running=false;this.notifyDrained();return 0;
+      this.starved();this.notifyDrained();return 0;
     }
     const a=this.ring[this.read],b=this.size>1?this.ring[(this.read+1)%CAPACITY]:a;
     const value=a+(b-a)*this.fraction;
@@ -118,7 +137,7 @@ class WhalePlayback extends AudioWorkletProcessor{
     this.fraction+=this.step;
     const consume=Math.min(this.size,Math.floor(this.fraction));
     this.read=(this.read+consume)%CAPACITY;this.size-=consume;this.fraction-=consume;
-    if(!this.size){this.running=false;this.fraction=0;this.notifyDrained();}
+    if(!this.size){this.starved();this.fraction=0;this.notifyDrained();}
     return value;
   }
   process(_inputs,outputs){

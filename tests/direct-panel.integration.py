@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 KEY = "fixture-direct-private-key"
 TOKEN = "x" * 43
 READY = {"phase": "ready", "url": "http://127.0.0.1:6130/", "port": 6130, "token": TOKEN}
+REMOTE = "https://voice.fixture.invalid:8443"
 
 class MockOutput:
     def __init__(self):
@@ -78,7 +79,7 @@ def until(root, predicate, seconds=3):
         time.sleep(.01)
 
 class DirectPanelTest(unittest.TestCase):
-    def exercise(self, *, window_close=False, invalid=False, confirmed=True):
+    def exercise(self, *, window_close=False, invalid=False, confirmed=True, remote=False, mismatch=False):
         root = tk.Tk()
         root.withdraw()
         destroyed = []
@@ -92,7 +93,8 @@ class DirectPanelTest(unittest.TestCase):
             return c
         try:
             with redirect_stdout(output), patch("subprocess.Popen", side_effect=child) as popen, \
-                    patch("webbrowser.open") as browser, patch.dict(sys.modules, {"sounddevice": None}):
+                    patch("webbrowser.open") as browser, patch.dict(sys.modules, {"sounddevice": None}), \
+                    patch.object(root,"clipboard_clear") as clip_clear, patch.object(root,"clipboard_append") as clip_append:
                 panel_class = runpy.run_path(str(ROOT / "scripts" / "direct-panel.py"))["DirectPanel"]
                 panel = panel_class(root, "node.exe")
                 self.assertEqual(str(panel.start["state"]), "disabled")
@@ -105,6 +107,15 @@ class DirectPanelTest(unittest.TestCase):
                 self.assertEqual(popen.call_count, 0)
                 panel.pay.invoke()
                 self.assertEqual(str(panel.start["state"]), "normal")
+                self.assertEqual(str(panel.copy_link["state"]), "disabled")
+                self.assertEqual(str(panel.copy_code["state"]), "disabled")
+                if remote:
+                    panel.mobile.invoke()
+                    for bad in ("", "http://voice.fixture.invalid", REMOTE+"/", REMOTE+"/path", REMOTE+"?x=1"):
+                        panel.origin.set(bad)
+                        self.assertEqual(str(panel.start["state"]), "disabled")
+                    panel.origin.set(REMOTE)
+                    self.assertEqual(str(panel.start["state"]), "normal")
                 panel.key.set("bad")
                 self.assertEqual(str(panel.start["state"]), "disabled")
                 panel.key.set(KEY)
@@ -113,25 +124,46 @@ class DirectPanelTest(unittest.TestCase):
                 proc = children[0]
                 self.assertEqual(proc.command, ["node.exe", "scripts/direct-voice.mjs", "--direct"])
                 self.assertTrue(KEY not in str(proc.command))
-                self.assertTrue(json.loads(proc.stdin.getvalue()) ==
-                                {"direct": True, "paid": True, "maxSeconds": 120, "key": KEY})
+                grant = {"direct": True, "paid": True, "maxSeconds": 120, "key": KEY}
+                if remote:
+                    grant["publicOrigin"] = REMOTE
+                self.assertTrue(json.loads(proc.stdin.getvalue()) == grant)
                 self.assertEqual(panel.key.get(), "")
                 self.assertFalse(panel.consent.get())
                 self.assertFalse(panel.billing.get())
                 browser.assert_not_called()
-                if invalid:
-                    proc.emit(dict(READY, url="https://fixture.invalid/"))
+                panel.copy_link.invoke();panel.copy_code.invoke()
+                clip_clear.assert_not_called();clip_append.assert_not_called()
+                if invalid or mismatch:
+                    if invalid:
+                        proc.emit(dict(READY, url="https://fixture.invalid/"))
+                    else:
+                        proc.emit(dict(READY, publicUrl="https://unexpected.fixture.invalid/"))
                     until(root, lambda: panel.proc is None)
                     self.assertTrue(proc.stopped and proc.waited)
                     browser.assert_not_called()
+                    clip_append.assert_not_called()
                 else:
-                    proc.emit(READY)
+                    proc.emit(dict(READY,publicUrl=REMOTE+"/") if remote else READY)
                     until(root, lambda: panel.launch_url is not None)
                     self.assertEqual(str(panel.open["state"]), "normal")
                     panel.open.invoke()
                     # Assert as booleans so even a failure cannot print the pairing value.
                     self.assertTrue(browser.call_count == 1)
                     self.assertTrue(browser.call_args.args[0] == READY["url"] + "#token=" + TOKEN)
+                    if remote:
+                        self.assertEqual(str(panel.copy_link["state"]), "normal")
+                        self.assertEqual(str(panel.copy_code["state"]), "normal")
+                        panel.copy_link.invoke();panel.copy_code.invoke()
+                        self.assertEqual(clip_clear.call_count,2)
+                        self.assertEqual(clip_append.call_count,2)
+                        self.assertTrue(clip_append.call_args_list[0].args[0] == REMOTE+"/#token="+TOKEN)
+                        self.assertTrue(clip_append.call_args_list[1].args[0] == TOKEN)
+                        self.assertIn("请手动清除",panel.detail.get())
+                    else:
+                        self.assertEqual(str(panel.copy_link["state"]), "disabled")
+                        self.assertEqual(str(panel.copy_code["state"]), "disabled")
+                        clip_append.assert_not_called()
                     proc.emit({"phase": "connected", "private": KEY})
                     proc.emit({"phase": "calling", "private": TOKEN})
                     until(root, lambda: panel.state.get() == "通话进行中")
@@ -146,6 +178,9 @@ class DirectPanelTest(unittest.TestCase):
                         panel.stop.invoke()
                         until(root, lambda: panel.proc is None)
                         self.assertIsNone(panel.launch_url)
+                        self.assertIsNone(panel.mobile_url)
+                        self.assertIsNone(panel.pairing_code)
+                        self.assertEqual(str(panel.copy_link["state"]), "disabled")
                         self.assertEqual(panel.closed, confirmed)
                     self.assertTrue(proc.stdin.getvalue().endswith(b"stop\n"))
                     self.assertTrue(proc.stopped and proc.waited)
@@ -153,6 +188,11 @@ class DirectPanelTest(unittest.TestCase):
                 self.assertTrue(KEY not in output.getvalue() and TOKEN not in output.getvalue())
         finally:
             if not destroyed:
+                for callback in root.tk.call("after", "info"):
+                    try:
+                        root.after_cancel(callback)
+                    except tk.TclError:
+                        pass
                 root.destroy()
 
     def test_double_consent_masked_key_pairing_and_confirmed_stop(self):
@@ -163,6 +203,23 @@ class DirectPanelTest(unittest.TestCase):
 
     def test_nonlocal_pairing_response_stops_without_opening_browser(self):
         self.exercise(invalid=True)
+
+    def test_canonical_origin_validation(self):
+        valid = runpy.run_path(str(ROOT/"scripts"/"direct-panel.py"))["valid_public_origin"]
+        for value in (REMOTE,"https://voice.fixture.invalid","https://[2001:db8::1]:8443"):
+            self.assertTrue(valid(value))
+        for value in (None,"",REMOTE+"/","https://VOICE.fixture.invalid","http://voice.fixture.invalid",
+                      "https://user:pass@voice.fixture.invalid","https://voice.fixture.invalid:443",
+                      "https://[2001:0db8::1]","https://[broken]","https://*.fixture.invalid",
+                      REMOTE+"?x=1",REMOTE+"#token=x","https://fixture.invalid;evil"):
+            self.assertFalse(valid(value))
+
+    def test_mobile_opt_in_authorizes_exact_origin_and_copies_only_on_explicit_click(self):
+        self.exercise(remote=True)
+
+    def test_unexpected_remote_pairing_is_rejected_even_if_local_pairing_is_valid(self):
+        self.exercise(remote=True,mismatch=True)
+        self.exercise(mismatch=True)
 
 if __name__ == "__main__":
     unittest.main()

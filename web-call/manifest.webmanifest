@@ -1,0 +1,14 @@
+{
+  "name": "鲸语 · 实时通话",
+  "short_name": "鲸语",
+  "lang": "zh-CN",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#137e89",
+  "background_color": "#eef6fa",
+  "icons": [
+    {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}
+  ]
+}

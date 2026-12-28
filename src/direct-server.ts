@@ -17,11 +17,12 @@ export type DirectStatus={
   reason?:string; closed?:boolean; metrics?:DirectMetrics;
 };
 type Packet=Record<string,unknown>;
-type Asset='index.html'|'app.js'|'worklet.js'|'styles.css';
+type Asset='index.html'|'app.js'|'worklet.js'|'styles.css'|'manifest.webmanifest'|'icon.svg';
 export type DirectServerOptions={
   model:SeedOptions; instructions?:string; personaName:string; staticDir:string;
   host?:'127.0.0.1'|'localhost'|'::1'; port?:number; maxSeconds?:number; idleMs?:number;
   allowedOrigins?:readonly string[]; eotMode?:EotMode; bargeIn?:boolean;
+  publicOrigin?:string;
   onStatus?:(status:DirectStatus)=>void;
   // In-memory static assets for deterministic tests; production uses staticDir.
   readAsset?:(name:Asset)=>Promise<Buffer|string>;
@@ -37,6 +38,8 @@ const assets:Record<string,{file:Asset;mime:string}>={
   '/app.js':{file:'app.js',mime:'text/javascript; charset=utf-8'},
   '/worklet.js':{file:'worklet.js',mime:'text/javascript; charset=utf-8'},
   '/styles.css':{file:'styles.css',mime:'text/css; charset=utf-8'},
+  '/manifest.webmanifest':{file:'manifest.webmanifest',mime:'application/manifest+json;charset=utf-8'},
+  '/icon.svg':{file:'icon.svg',mime:'image/svg+xml;charset=utf-8'},
 };
 const own=(obj:object,key:PropertyKey)=>Object.hasOwn(obj,key);
 const record=(value:unknown):Packet=>{
@@ -47,6 +50,18 @@ const exact=(msg:Packet,keys:string[])=>Object.keys(msg).every(k=>keys.includes(
 const mode=(value:unknown):value is EotMode=>value==='server'||value==='client';
 const uint=(value:unknown,min:number,max:number):value is number=>
   typeof value==='number' && Number.isInteger(value) && value>=min && value<=max;
+// Compatibility with an independently configured HTTPS reverse proxy only.
+// This never creates a tunnel, binds a LAN interface, or resolves DNS.
+export function validatePublicOrigin(value:unknown):string{
+  if(typeof value!=='string'||value.length>2048)throw Error('invalid public origin');
+  let u:URL;
+  try{u=new URL(value);}catch{throw Error('invalid public origin');}
+  const hostname=/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.?$/;
+  const validHost=u.hostname.length<=254&&(hostname.test(u.hostname)||/^\[[0-9a-f:]+\]$/.test(u.hostname));
+  if(u.protocol!=='https:'||u.origin!==value||!u.hostname||u.username||u.password||
+     u.pathname!=='/'||u.search||u.hash||!validHost)throw Error('invalid public origin');
+  return u.origin;
+}
 const metricsEmpty=():DirectMetrics=>({connectMs:null,uploadedFrames:0,droppedFrames:0,
   receivedChunks:0,interruptions:0,commitSentCount:0,committedCount:0,lastCommitAckMs:null,
   lastAsrToPacketMs:null,lastCommitToAsrMs:null,lastCommitToPacketMs:null});
@@ -64,6 +79,8 @@ export class DirectServer {
   private idleMs:number;
   private pairing=randomBytes(32).toString('base64url');
   private allowedOrigins:Set<string>;
+  private publicOrigin?:string;
+  private publicHost?:string;
   private delivery:Delivery;
   private eotMode:EotMode;
   private bargeIn:boolean;
@@ -91,6 +108,11 @@ export class DirectServer {
        typeof opts.personaName!=='string' || !opts.personaName.trim() || opts.personaName.length>80 ||
        /[\x00-\x1f\x7f]/.test(opts.personaName) || typeof opts.staticDir!=='string')throw Error('invalid direct settings');
     this.delivery=delivery(opts.model.delivery??defaults);
+    if(opts.publicOrigin!==undefined){
+      if(this.hostname!=='127.0.0.1')throw Error('public origin requires loopback');
+      this.publicOrigin=validatePublicOrigin(opts.publicOrigin);
+      this.publicHost=new URL(this.publicOrigin).host;
+    }
     this.allowedOrigins=new Set();
     for(const origin of opts.allowedOrigins??[]){
       const u=new URL(origin);
@@ -107,7 +129,7 @@ export class DirectServer {
     });
     this.http.on('clientError',(_error,socket)=>socket.destroy());
   }
-  async start():Promise<{url:string;port:number;token:string}>{
+  async start():Promise<{url:string;port:number;token:string;publicUrl?:string}>{
     if(this.started || this.closing)throw Error('direct server unavailable');
     this.started=true;
     await new Promise<void>((resolve,reject)=>{
@@ -122,7 +144,8 @@ export class DirectServer {
     this.port=address.port;
     this.url='http://'+(this.hostname==='::1'?'[::1]':this.hostname)+':'+this.port+'/';
     this.http.on('error',()=>{void this.close();});
-    return {url:this.url,port:this.port,token:this.pairing};
+    return {url:this.url,port:this.port,token:this.pairing,
+      ...(this.publicOrigin?{publicUrl:this.publicOrigin+'/'}:{})};
   }
   status(){return {active:!!this.active?.session?.status().active,
     connected:!!this.active,metrics:this.active?.session?.metrics()??metricsEmpty()};}
@@ -131,18 +154,19 @@ export class DirectServer {
   }
   private hostAllowed(req:IncomingMessage){
     const host=req.headers.host?.toLowerCase();
-    return !!host && ['127.0.0.1','localhost','[::1]'].some(h=>host===h+':'+this.port ||
-      (this.port===80&&host===h));
+    return !!host && (host===this.publicHost||['127.0.0.1','localhost','[::1]'].some(h=>host===h+':'+this.port ||
+      (this.port===80&&host===h)));
   }
   private originAllowed(origin:unknown){
     if(typeof origin!=='string')return false;
-    return ['127.0.0.1','localhost','[::1]'].some(h=>origin==='http://'+h+':'+this.port ||
+    return origin===this.publicOrigin||['127.0.0.1','localhost','[::1]'].some(h=>origin==='http://'+h+':'+this.port ||
       (this.port===80&&origin==='http://'+h)) || this.allowedOrigins.has(origin);
   }
   private headers(res:ServerResponse){
-    const connect=['ws://127.0.0.1:'+this.port,'ws://localhost:'+this.port].join(' ');
+    const connect=['ws://127.0.0.1:'+this.port,'ws://localhost:'+this.port,
+      ...(this.publicHost?['wss://'+this.publicHost]:[])].join(' ');
     res.setHeader('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'self'; "+
-      "connect-src 'self' "+connect+"; worker-src 'self'; media-src 'self' blob:; img-src 'self' data:; "+
+      "connect-src 'self' "+connect+"; manifest-src 'self'; worker-src 'self'; media-src 'self' blob:; img-src 'self' data:; "+
       "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
     res.setHeader('X-Content-Type-Options','nosniff');
     res.setHeader('Referrer-Policy','no-referrer');
