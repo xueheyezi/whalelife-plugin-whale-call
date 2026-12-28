@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>鲸语 · 实时通话</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/styles.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">◒</span><span>鲸语 <small>DIRECT CALL</small></span></div>
+      <div class="local-badge"><span class="dot"></span>本机直连</div>
+    </header>
+    <section class="call-card" aria-labelledby="persona">
+      <div id="orb" class="orb" data-state="waiting"><span class="orb-core" aria-hidden="true">◒</span></div>
+      <p class="eyebrow">ONE-TO-ONE VOICE</p>
+      <h1 id="persona">小雪鱼</h1>
+      <p id="state" class="state" role="status" aria-live="polite">正在配对</p>
+      <p id="hint" class="hint">在电脑上确认后，点击开始通话。</p>
+      <div class="clock"><span id="clock">--:--</span><span>剩余时间</span></div>
+      <div class="meter-row"><span>麦克风</span><meter id="level" min="0" max="1" value="0">0</meter></div>
+      <div class="main-actions">
+        <button id="start" class="primary" type="button" disabled><span aria-hidden="true">●</span> 开始通话</button>
+        <button id="hangup" class="danger" type="button" disabled><span aria-hidden="true">■</span> 挂断</button>
+      </div>
+      <div class="secondary-actions">
+        <button id="mute" type="button" aria-pressed="false" disabled>静音</button>
+        <button id="interrupt" type="button" disabled>打断回复</button>
+        <button id="commit" type="button" disabled>说完了</button>
+      </div>
+    </section>
+    <section class="settings" aria-label="通话设置">
+      <div>
+        <label for="eot">判停方式</label>
+        <select id="eot">
+          <option value="server">云端判停</option>
+          <option value="280">本地快速 · 280 ms</option>
+          <option value="450">本地自然 · 450 ms</option>
+        </select>
+      </div>
+      <label class="switch-row" for="barge"><span><strong>允许自然插话</strong><small>检测到开口，立即停止旧回复</small></span><input id="barge" type="checkbox" checked><span class="switch" aria-hidden="true"></span></label>
+    </section>
+    <section class="stats" aria-label="通话时延">
+      <header><h2>时延观察</h2><span>本机估计 · 非手机回执</span></header>
+      <dl class="metrics">
+        <div><dt>网页 RTT</dt><dd id="rtt">—</dd></div>
+        <div><dt>云端建连</dt><dd id="connect">—</dd></div>
+        <div><dt>提交确认</dt><dd id="commitAck">—</dd></div>
+        <div><dt>识别 → 首包</dt><dd id="asrPacket">—</dd></div>
+        <div><dt>说完 → 本机首音</dt><dd id="firstAudio">—</dd></div>
+        <div><dt>打断 → 清空</dt><dd id="clearMs">—</dd></div>
+      </dl>
+      <p id="summary" class="summary" aria-live="polite">通话结束后保留本次摘要。</p>
+    </section>
+    <footer>只在本机连接网页 · 音频发送给已授权的豆包服务 · 不录音、不保存转写</footer>
+  </main>
+</body>
+</html>

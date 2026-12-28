@@ -12,12 +12,17 @@ import type {SeedOptions} from './seed.ts';
 import {DirectSession,type DirectEvent,type DirectMetrics} from './direct-session.ts';
 
 export type EotMode='server'|'client';
+export type DirectStatus={
+  phase:'connected'|'calling'|'idle'|'ended';
+  reason?:string; closed?:boolean; metrics?:DirectMetrics;
+};
 type Packet=Record<string,unknown>;
 type Asset='index.html'|'app.js'|'worklet.js'|'styles.css';
 export type DirectServerOptions={
   model:SeedOptions; instructions?:string; personaName:string; staticDir:string;
   host?:'127.0.0.1'|'localhost'|'::1'; port?:number; maxSeconds?:number; idleMs?:number;
   allowedOrigins?:readonly string[]; eotMode?:EotMode; bargeIn?:boolean;
+  onStatus?:(status:DirectStatus)=>void;
   // In-memory static assets for deterministic tests; production uses staticDir.
   readAsset?:(name:Asset)=>Promise<Buffer|string>;
 };
@@ -66,7 +71,8 @@ export class DirectServer {
   private url='';
   private closing=false;
   private started=false;
-  private closingJob?:Promise<void>;
+  private closingJob?:Promise<boolean>;
+  private allClosed=true;
   private active?:Client;
   private clients=new Set<Client>();
   private http=createServer((req,res)=>{void this.serve(req,res);});
@@ -120,6 +126,9 @@ export class DirectServer {
   }
   status(){return {active:!!this.active?.session?.status().active,
     connected:!!this.active,metrics:this.active?.session?.metrics()??metricsEmpty()};}
+  private report(status:DirectStatus){
+    try{this.opts.onStatus?.(status);}catch{/* A local observer cannot block provider cleanup. */}
+  }
   private hostAllowed(req:IncomingMessage){
     const host=req.headers.host?.toLowerCase();
     return !!host && ['127.0.0.1','localhost','[::1]'].some(h=>host===h+':'+this.port ||
@@ -131,7 +140,7 @@ export class DirectServer {
       (this.port===80&&origin==='http://'+h)) || this.allowedOrigins.has(origin);
   }
   private headers(res:ServerResponse){
-    const connect=['ws://127.0.0.1:'+this.port,'ws://localhost:'+this.port,'ws://[::1]:'+this.port].join(' ');
+    const connect=['ws://127.0.0.1:'+this.port,'ws://localhost:'+this.port].join(' ');
     res.setHeader('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'self'; "+
       "connect-src 'self' "+connect+"; worker-src 'self'; media-src 'self' blob:; img-src 'self' data:; "+
       "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
@@ -196,6 +205,7 @@ export class DirectServer {
           this.refreshIdle(client);
           this.send(client,{type:'ready',personaName:this.opts.personaName,maxSeconds:this.maxSeconds,
             delivery:{...this.delivery},eotMode:client.eotMode});
+          this.report({phase:'connected'});
           return;
         }
         if(binary){
@@ -223,7 +233,7 @@ export class DirectServer {
   private event(client:Client,event:DirectEvent){
     if(event.kind==='stopped'){
       if(!client.finishing)void this.finish(client,event.issue??'stopped');
-    }else if(!client.finishing)this.send(client,{type:'event',...event});
+    }else if(!client.finishing)this.send(client,{type:'event',...event,metrics:client.session?.metrics()});
   }
   private audio(client:Client,turnId:number,pcm:Buffer){
     if(client.finishing)return;
@@ -244,7 +254,7 @@ export class DirectServer {
         client.session=new DirectSession({model:this.opts.model,instructions:this.opts.instructions,
           onEvent:event=>this.event(client,event),onAudio:(id,pcm)=>this.audio(client,id,pcm)});
         client.limitTimer=setTimeout(()=>{void this.finish(client,'limit');},this.maxSeconds*1000);
-        client.limitTimer.unref();client.session.start();return;
+        client.limitTimer.unref();this.report({phase:'calling'});client.session.start();return;
       case 'config':
         if(!this.config(client,msg))break;
         this.refreshIdle(client);this.send(client,{type:'config',eotMode:client.eotMode,bargeIn:client.bargeIn});return;
@@ -269,6 +279,8 @@ export class DirectServer {
       const session=client.session;
       session?.stop();
       const closed=await (session?.whenClosed()??Promise.resolve(false));
+      if(session && !closed)this.allClosed=false;
+      if(client.authenticated)this.report({phase:'ended',reason,closed,metrics:session?.metrics()??metricsEmpty()});
       if(client.authenticated && notify && client.socket.readyState===WebSocket.OPEN){
         // Let the final frame reach the transport before close/termination;
         // a stalled client must not hold the server or the call open forever.
@@ -280,12 +292,12 @@ export class DirectServer {
         });
       }
       if(client.socket.readyState===WebSocket.OPEN)client.socket.close(1000);
-      if(this.active===client)this.active=undefined;
+      if(this.active===client){this.active=undefined;if(!this.closing)this.report({phase:'idle'});}
       this.clients.delete(client);
     })();
     return client.done;
   }
-  close():Promise<void>{
+  close():Promise<boolean>{
     if(this.closingJob)return this.closingJob;
     this.closing=true;
     this.closingJob=(async()=>{
@@ -295,6 +307,7 @@ export class DirectServer {
       await new Promise<void>(resolve=>this.wss.close(()=>resolve()));
       await new Promise<void>(resolve=>{this.http.close(()=>resolve());this.http.closeAllConnections();});
       this.pairing='';
+      return this.allClosed;
     })();
     return this.closingJob;
   }

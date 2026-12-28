@@ -61,7 +61,7 @@ export async function runDirect(stream,controller,report,deps={}){
     grant.key='';
     server=(deps.createServer??createDirectServer)({model,instructions:prepared?.instructions,
       personaName:'小雪鱼',staticDir:fileURLToPath(new URL('../web-call/',import.meta.url)),
-      port:grant.port,maxSeconds:grant.maxSeconds});
+      port:grant.port,maxSeconds:grant.maxSeconds,onStatus:report});
     const info=await server.start();
     signal.throwIfAborted();
     // The pairing token is ephemeral, local-only and separate from provider
@@ -74,9 +74,9 @@ export async function runDirect(stream,controller,report,deps={}){
   }catch{
     if(!signal.aborted)controller.abort('failed');
   }finally{
-    if(server)await server.close();
+    const closed=server?await server.close():true;
     const reason=signal.reason==='consent'?'consent':signal.reason==='failed'?'failed':'user';
-    report({phase:'finished',reason,closed:true});
+    report({phase:'finished',reason,closed});
   }
 }
 

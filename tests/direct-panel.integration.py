@@ -1,0 +1,168 @@
+"""Hidden Tk, dummy authorization, mock child and browser; no real I/O."""
+import io
+import json
+import queue
+import runpy
+import sys
+import time
+import tkinter as tk
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+KEY = "fixture-direct-private-key"
+TOKEN = "x" * 43
+READY = {"phase": "ready", "url": "http://127.0.0.1:6130/", "port": 6130, "token": TOKEN}
+
+class MockOutput:
+    def __init__(self):
+        self.lines = queue.Queue()
+    def readline(self, _limit):
+        try:
+            return self.lines.get(timeout=4)
+        except queue.Empty:
+            return b""
+    def close(self):
+        self.lines.put(b"")
+
+class MockInput(io.BytesIO):
+    def __init__(self, child):
+        super().__init__()
+        self.child = child
+    def write(self, data):
+        out = super().write(data)
+        if data == b"stop\n":
+            self.child.stopped = True
+            self.child.emit({"phase": "finished", "reason": "user", "closed": self.child.confirmed})
+            self.child.stdout.lines.put(b"")
+            self.child.exited = True
+        return out
+    def close(self):
+        # Preserve the dummy wire for assertions after the panel waits.
+        pass
+
+class Child:
+    def __init__(self, command, **kwargs):
+        self.command = command
+        self.kwargs = kwargs
+        self.stdout = MockOutput()
+        self.stdin = MockInput(self)
+        self.stopped = self.exited = self.waited = self.terminated = False
+        self.confirmed = True
+    def emit(self, data):
+        self.stdout.lines.put((json.dumps(data, ensure_ascii=False) + "\n").encode("utf8"))
+    def poll(self):
+        return 0 if self.exited else None
+    def wait(self, timeout=None):
+        self.waited = True
+        return 0
+    def terminate(self):
+        self.terminated = True
+        self.exited = True
+    def kill(self):
+        self.exited = True
+
+def until(root, predicate, seconds=3):
+    end = time.monotonic() + seconds
+    while not predicate():
+        if time.monotonic() > end:
+            raise AssertionError("fixture deadline")
+        try:
+            root.update()
+        except tk.TclError:
+            if predicate():
+                return
+            raise
+        time.sleep(.01)
+
+class DirectPanelTest(unittest.TestCase):
+    def exercise(self, *, window_close=False, invalid=False, confirmed=True):
+        root = tk.Tk()
+        root.withdraw()
+        destroyed = []
+        root.bind("<Destroy>", lambda e: destroyed.append(True) if e.widget is root else None)
+        children = []
+        output = io.StringIO()
+        def child(command, **kwargs):
+            c = Child(command, **kwargs)
+            c.confirmed = confirmed
+            children.append(c)
+            return c
+        try:
+            with redirect_stdout(output), patch("subprocess.Popen", side_effect=child) as popen, \
+                    patch("webbrowser.open") as browser, patch.dict(sys.modules, {"sounddevice": None}):
+                panel_class = runpy.run_path(str(ROOT / "scripts" / "direct-panel.py"))["DirectPanel"]
+                panel = panel_class(root, "node.exe")
+                self.assertEqual(str(panel.start["state"]), "disabled")
+                self.assertEqual(panel.seconds.get(), "120")
+                self.assertTrue(panel.entry["show"])
+                panel.key.set(KEY)
+                panel.allow.invoke()
+                self.assertEqual(str(panel.start["state"]), "disabled")
+                panel.start.invoke()
+                self.assertEqual(popen.call_count, 0)
+                panel.pay.invoke()
+                self.assertEqual(str(panel.start["state"]), "normal")
+                panel.key.set("bad")
+                self.assertEqual(str(panel.start["state"]), "disabled")
+                panel.key.set(KEY)
+                panel.start.invoke()
+                self.assertEqual(len(children), 1)
+                proc = children[0]
+                self.assertEqual(proc.command, ["node.exe", "scripts/direct-voice.mjs", "--direct"])
+                self.assertTrue(KEY not in str(proc.command))
+                self.assertTrue(json.loads(proc.stdin.getvalue()) ==
+                                {"direct": True, "paid": True, "maxSeconds": 120, "key": KEY})
+                self.assertEqual(panel.key.get(), "")
+                self.assertFalse(panel.consent.get())
+                self.assertFalse(panel.billing.get())
+                browser.assert_not_called()
+                if invalid:
+                    proc.emit(dict(READY, url="https://fixture.invalid/"))
+                    until(root, lambda: panel.proc is None)
+                    self.assertTrue(proc.stopped and proc.waited)
+                    browser.assert_not_called()
+                else:
+                    proc.emit(READY)
+                    until(root, lambda: panel.launch_url is not None)
+                    self.assertEqual(str(panel.open["state"]), "normal")
+                    panel.open.invoke()
+                    # Assert as booleans so even a failure cannot print the pairing value.
+                    self.assertTrue(browser.call_count == 1)
+                    self.assertTrue(browser.call_args.args[0] == READY["url"] + "#token=" + TOKEN)
+                    proc.emit({"phase": "connected", "private": KEY})
+                    proc.emit({"phase": "calling", "private": TOKEN})
+                    until(root, lambda: panel.state.get() == "通话进行中")
+                    proc.emit({"phase": "ended", "reason": "user", "closed": confirmed,
+                               "metrics": {"uploadedFrames": 40, "commitSentCount": 1, "interruptions": 2, "raw": KEY}})
+                    until(root, lambda: "上传 40" in panel.detail.get())
+                    self.assertTrue(KEY not in panel.detail.get() and TOKEN not in panel.detail.get())
+                    if window_close:
+                        panel.window_close()
+                        until(root, lambda: bool(destroyed))
+                    else:
+                        panel.stop.invoke()
+                        until(root, lambda: panel.proc is None)
+                        self.assertIsNone(panel.launch_url)
+                        self.assertEqual(panel.closed, confirmed)
+                    self.assertTrue(proc.stdin.getvalue().endswith(b"stop\n"))
+                    self.assertTrue(proc.stopped and proc.waited)
+                    self.assertFalse(proc.terminated)
+                self.assertTrue(KEY not in output.getvalue() and TOKEN not in output.getvalue())
+        finally:
+            if not destroyed:
+                root.destroy()
+
+    def test_double_consent_masked_key_pairing_and_confirmed_stop(self):
+        self.exercise()
+
+    def test_window_close_waits_for_exit_and_never_echoes_pairing(self):
+        self.exercise(window_close=True, confirmed=False)
+
+    def test_nonlocal_pairing_response_stops_without_opening_browser(self):
+        self.exercise(invalid=True)
+
+if __name__ == "__main__":
+    unittest.main()
