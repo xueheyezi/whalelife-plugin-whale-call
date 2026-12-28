@@ -31,7 +31,7 @@ const allowedLocal=async(t,extra={})=>{
 
 test('direct page serves only local CSP-protected assets with no inline script/style or remote code',async t=>{
   const {info}=await allowedLocal(t);
-  for(const path of ['/','/styles.css','/app.js','/worklet.js','/manifest.webmanifest','/icon.svg']){
+  for(const path of ['/','/styles.css','/app.js','/worklet.js','/manifest.webmanifest','/icon.svg','/icon-192.png','/icon-512.png','/apple-touch-icon.png']){
     const res=await fetch(new URL(path,info.url));assert.equal(res.status,200);
     const csp=res.headers.get('content-security-policy');
     assert.ok(csp.includes("script-src 'self'")&&csp.includes("style-src 'self'"));
@@ -55,7 +55,14 @@ test('portrait PWA manifest, icon and build allowlist include only local assets'
   assert.equal(manifest.name,'鲸语 · 实时通话');assert.equal(manifest.short_name,'鲸语');
   assert.equal(manifest.start_url,'/');assert.equal(manifest.display,'standalone');
   assert.equal(manifest.orientation,'portrait');assert.equal(manifest.theme_color,'#137e89');
-  assert.equal(manifest.background_color,'#eef6fa');assert.ok(manifest.icons.some(i=>i.src==='/icon.svg'));
+  assert.equal(manifest.background_color,'#eef6fa');
+  assert.ok(manifest.icons.some(i=>i.src==='/icon-192.png'&&i.type==='image/png'));
+  assert.ok(manifest.icons.some(i=>i.src==='/icon-512.png'&&i.type==='image/png'));
+  assert.ok(manifest.icons.some(i=>i.src==='/icon.svg'));
+  const iconPng=await fetch(new URL('/icon-192.png',info.url));
+  assert.equal(iconPng.headers.get('content-type'),'image/png');
+  const pngBytes=new Uint8Array(await iconPng.arrayBuffer());
+  assert.deepEqual([...pngBytes.slice(0,4)],[0x89,0x50,0x4e,0x47]);
   const icon=await fetch(new URL('/icon.svg',info.url));
   assert.equal(icon.headers.get('content-type'),'image/svg+xml;charset=utf-8');
   assert.doesNotMatch(await icon.text(),/<script\b|\son\w+=|(?:href|src)="https?:/i);
@@ -66,7 +73,7 @@ test('portrait PWA manifest, icon and build allowlist include only local assets'
   const css=await (await fetch(new URL('/styles.css',info.url))).text();
   assert.match(css,/safe-area-inset-bottom/);
   const build=await readFile(new URL('../scripts/build.mjs',import.meta.url),'utf8');
-  for(const file of ['web-call/manifest.webmanifest','web-call/icon.svg'])assert.ok(build.includes("'"+file+"'"));
+  for(const file of ['web-call/manifest.webmanifest','web-call/icon.svg','web-call/icon-192.png','web-call/icon-512.png','web-call/apple-touch-icon.png'])assert.ok(build.includes("'"+file+"'"));
 });
 
 function processors(rate){

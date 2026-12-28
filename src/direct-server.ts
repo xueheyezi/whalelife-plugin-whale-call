@@ -17,7 +17,7 @@ export type DirectStatus={
   reason?:string; closed?:boolean; metrics?:DirectMetrics;
 };
 type Packet=Record<string,unknown>;
-type Asset='index.html'|'app.js'|'worklet.js'|'styles.css'|'manifest.webmanifest'|'icon.svg';
+type Asset='index.html'|'app.js'|'worklet.js'|'styles.css'|'manifest.webmanifest'|'icon.svg'|'icon-192.png'|'icon-512.png'|'apple-touch-icon.png';
 export type DirectServerOptions={
   model:SeedOptions; instructions?:string; personaName:string; staticDir:string;
   host?:'127.0.0.1'|'localhost'|'::1'; port?:number; maxSeconds?:number; idleMs?:number;
@@ -40,6 +40,9 @@ const assets:Record<string,{file:Asset;mime:string}>={
   '/styles.css':{file:'styles.css',mime:'text/css; charset=utf-8'},
   '/manifest.webmanifest':{file:'manifest.webmanifest',mime:'application/manifest+json;charset=utf-8'},
   '/icon.svg':{file:'icon.svg',mime:'image/svg+xml;charset=utf-8'},
+  '/icon-192.png':{file:'icon-192.png',mime:'image/png'},
+  '/icon-512.png':{file:'icon-512.png',mime:'image/png'},
+  '/apple-touch-icon.png':{file:'apple-touch-icon.png',mime:'image/png'},
 };
 const own=(obj:object,key:PropertyKey)=>Object.hasOwn(obj,key);
 const record=(value:unknown):Packet=>{
