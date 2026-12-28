@@ -5,6 +5,59 @@
 import {frameMs} from './pcm.ts';
 import type {Receipt} from './played.ts';
 
+// ASR item IDs and synthesis question IDs are separate namespaces. Bind only
+// one ordered, identified ASR start/completion to a fresh synthesis start.
+// Packet-to-play is independent: require that reply's own full-frame receipt.
+export class AnswerLatency {
+  private listening?:{item:string;end?:number};
+  private seen=new Set<string>();
+  private exhausted=false;
+  private generation=0;
+  private asrPacket:number|null=null;
+  private packetPlayed:number|null=null;
+
+  status() {return {asrPacketMs:this.asrPacket,packetPlayedMs:this.packetPlayed};}
+
+  started(item:string) {
+    const conflict=!!this.listening && this.listening.end===undefined;
+    this.listening=undefined;
+    if (this.exhausted || !item || this.seen.has(item)) return false;
+    if (this.seen.size>=8192) {this.exhausted=true;this.seen.clear();return false;}
+    this.seen.add(item);
+    if (!conflict) this.listening={item};
+    return !conflict;
+  }
+  completed(item:string,now:number) {
+    if (!this.listening || this.listening.item!==item || this.listening.end!==undefined)
+      this.listening=undefined;
+    else this.listening.end=now;
+  }
+  discard() {this.listening=undefined;}
+  reset(keepUtterance=false) {this.generation++;if (!keepUtterance) this.discard();}
+
+  failed() {this.reset();this.asrPacket=this.packetPlayed=null;}
+
+  reply() {
+    const end=this.listening?.end;
+    this.discard();
+    const generation=++this.generation;
+    this.asrPacket=this.packetPlayed=null;
+    let packet:number|undefined;
+    return {
+      paired:end!==undefined,
+      packet:(now:number,identified:boolean)=>{
+        if (generation!==this.generation || !identified || packet!==undefined) return;
+        packet=now;
+        if (end!==undefined) this.asrPacket=Math.round(now-end);
+      },
+      played:(full:boolean)=>{
+        if (full && generation===this.generation && packet!==undefined && this.packetPlayed===null)
+          this.packetPlayed=Math.round(performance.now()-packet);
+      },
+    };
+  }
+}
+
 export type Cut = {
   source:'speech'|'manual'|'server';
   queuedMs:number;

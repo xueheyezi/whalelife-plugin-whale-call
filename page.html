@@ -74,6 +74,9 @@ meter{display:block;width:100%;height:14px;accent-color:var(--accent)}
 #deskStop{background:#aa344a}
 #deskStop:disabled{background:var(--line);color:var(--muted);opacity:1}
 #deskResult{font-variant-numeric:tabular-nums;padding:10px;background:var(--bg);border-radius:10px}
+.timings{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));gap:4px 22px;border-top:1px solid var(--line);padding-top:8px;margin-top:8px}
+.timings>span{display:flex;justify-content:space-between;align-items:baseline;gap:6px}
+.timings b{color:var(--ink);white-space:nowrap}
 [hidden]{display:none!important}
 button:disabled{cursor:default}
 </style>
@@ -304,7 +307,8 @@ function renderVoice(a) {
   byId('voiceStats').hidden=!v || !(on || v.uploaded);
   if (v) byId('voiceStats').textContent='上行 '+v.uploaded+' 帧 · 丢弃 '+v.dropped+' 帧 · AI 待播 '+v.bufferedMs+
     ' ms · 打断 '+v.interruptions+' 次'+(v.connectMs==null?'':' · 建连 '+v.connectMs+' ms')+
-    (v.firstPacketMs==null?'':' · 识别结束到首包 '+v.firstPacketMs+' ms');
+    (v.firstPacketMs==null || Object.hasOwn(v,'asrPacketMs')?'':' · 识别结束到首包 '+v.firstPacketMs+' ms');
+  if (v) showTimings(byId('voiceStats'),v);
   const cut=v?.lastCut;
   byId('voiceCut').hidden=!cut;
   if (cut) {
@@ -319,6 +323,25 @@ function renderVoice(a) {
   byId('voiceInterrupt').hidden=!on || !playing || v.phase==='interrupting';
   byId('voiceStop').hidden=!on;
   for (const el of byId('voice').querySelectorAll('button')) el.disabled=sending;
+}
+function showTimings(container,v,manual=false) {
+  const rows=[['localDuckMs','估计开口 → 压低旧回复'],['localAsrMs','估计开口 → 识别开始'],
+    ['asrPacketMs','识别完成 → 语音首包'],['packetPlayedMs','首包 → 本机已播']];
+  if (manual) {
+    if (!Object.hasOwn(v,'asrPacketMs')) rows.push(['firstPacketMs','识别结束到首包']);
+    rows.push(['clearMs','决定停播 → 清空'],['resumeMs','决定停播 → 新回复已播']);
+  }
+  const list=document.createElement('span');
+  list.className='timings';
+  for (const [key,label] of rows) {
+    const n=v[key];
+    if (!Number.isSafeInteger(n) || n<0 || n>120000) continue;
+    const row=document.createElement('span'),value=document.createElement('b');
+    value.textContent=n+' ms';
+    row.append(label+' ',value);
+    list.append(row);
+  }
+  if (list.childElementCount) container.append(list);
 }
 function render(next) {
   if (next.revision !== view?.revision) confirming = voiceConfirming = false;
@@ -339,9 +362,8 @@ function render(next) {
     for (const op of ['deskDrill','deskVoice','deskStop']) byId(op).disabled=sending || !view.actions.includes(op);
     const r=view.desk?.result;
     byId('deskResult').hidden=!r;
-    byId('deskResult').textContent=r?['本机播放回执 '+r.played+' 帧','打断 '+r.interruptions+' 次',
-      ...[['firstPacketMs','识别结束到首包'],['clearMs','清空'],['resumeMs','接续']]
-        .filter(([k])=>r[k]!=null).map(([k,label])=>label+' '+r[k]+' ms')].join(' · '):'';
+    byId('deskResult').textContent=r?'本机已播 '+r.played+' 帧 · 打断 '+r.interruptions+' 次':'';
+    if (r) showTimings(byId('deskResult'),r,true);
     return;
   }
   byId('contact').textContent = view.peer ? '绑定好友 ' + view.peer + ' · 自动接听' + (view.autoAnswer ? '已启用' : '已关闭') : '私聊语音';

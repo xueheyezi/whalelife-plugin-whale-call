@@ -7,7 +7,8 @@ import { record } from './bridge.ts';
 import { frameMs } from './pcm.ts';
 import { Microphone, Speaker } from './resample.ts';
 import { PlayedTurns, type Receipt } from './played.ts';
-import { PlaybackProgress, type Cut } from './playback.ts';
+import { LocalSpeech } from './local-speech.ts';
+import { AnswerLatency, PlaybackProgress, type Cut } from './playback.ts';
 import { Overlap, defaults, type Delivery } from './delivery.ts';
 import type { Prepared } from './persona.ts';
 import { createSession, decodeAudio, disconnect, eventFailed, handshakeIssue, serviceIssue, type SeedOptions } from './seed.ts';
@@ -20,10 +21,12 @@ export type VoiceState={
   interruptions:number; firstPacketMs:number|null; connectMs:number|null;
   peakBufferedMs:number; pressure?:'upload'|'queue'|'playback'|'history';
   replyPlayedMs:number; lastCut?:Cut;
+  localDuckMs:number|null; localAsrMs:number|null; asrPacketMs:number|null; packetPlayedMs:number|null;
   issue?:'timeout'|'protocol'|'backlog'|ReturnType<typeof handshakeIssue>|ReturnType<typeof serviceIssue>;
   delivery?:Delivery; evaluating?:boolean; acknowledgments?:number;
 };
 export const voiceState=(phase:Phase):VoiceState=>({
+  localDuckMs:null,localAsrMs:null,asrPacketMs:null,packetPlayedMs:null,
   phase, active:false, uploaded:0, dropped:0, bufferedMs:0, peakBufferedMs:0, replyPlayedMs:0, interruptions:0, firstPacketMs:null, connectMs:null,
 });
 
@@ -62,7 +65,7 @@ function id(value:unknown) {
 }
 
 type Reply = { question:string; response:string };
-type Turn = Reply & { speaker:Speaker; received:boolean; receipt:Receipt; ambiguous?:boolean };
+type Turn = Reply & { speaker:Speaker; received:boolean; receipt:Receipt; owner:number; timing:ReturnType<AnswerLatency['reply']>; ambiguous?:boolean };
 function conflicts(a:Reply,b:Reply) {
   return !!((a.question && b.question && a.question!==b.question) ||
     (a.response && b.response && a.response!==b.response));
@@ -84,11 +87,15 @@ export class Realtime {
   private deadline?:NodeJS.Timeout;
   private mic=new Microphone();
   private input:{data:Buffer; at:number}[]=[];
-  private output:{pcm:Buffer;ack?:Receipt}[]=[];
+  private output:{pcm:Buffer;ack:Receipt;owner:number}[]=[];
   private instructions?:string;
   private played?:PlayedTurns;
   private progress=new PlaybackProgress();
   private overlap?:Overlap;
+  private local?:LocalSpeech;
+  private latency=new AnswerLatency();
+  private owner=0;
+  private flushEpoch=0;
   private sendClock=new Pacer();
   private playClock=new Pacer();
   private blockedAt?:number;
@@ -104,6 +111,7 @@ export class Realtime {
     this.instructions=prepared?.instructions;
     if (prepared?.remember) this.played=new PlayedTurns(prepared.remember);
     if (config.delivery?.interruption==='balanced') {
+      this.local=new LocalSpeech();
       this.overlap=new Overlap((item,began)=>{
         if (!this.state.active) return;
         this.interrupt(false,began);
@@ -113,7 +121,7 @@ export class Realtime {
   }
 
   status():VoiceState {
-    return {...this.state,...this.progress.status(),bufferedMs:this.output.length*frameMs,
+    return {...this.state,...this.progress.status(),...this.local?.status(),...this.latency.status(),bufferedMs:this.output.length*frameMs,
       delivery:{...(this.config.delivery??defaults)},...this.overlap?.stats()};
   }
 
@@ -163,7 +171,8 @@ export class Realtime {
 
   capture(data:Buffer) {
     if (!this.state.active || this.state.phase==='connecting') return;
-    this.input.push({data,at:performance.now()});
+    const at=performance.now();
+    this.input.push({data,at});
     this.sendClock.pump(()=>{
       while (this.input.length && performance.now()-this.input[0].at>75) {
         this.input.shift();
@@ -178,6 +187,8 @@ export class Realtime {
     // The same wake can bring both a new frame and an overdue send. Drop
     // only if three frames are still queued ahead of the new one after pumping.
     if (this.input.length>3) { this.input.shift(); this.state.dropped++; }
+    // Observe after upload scheduling; the detector has no write access to either queue.
+    if (this.state.active) this.local?.capture(data,at,!!(this.turn?.received || this.output.length || this.out.pending()));
   }
 
   private backlog(source:NonNullable<VoiceState['pressure']>) {
@@ -185,18 +196,31 @@ export class Realtime {
     this.stop('backlog');
   }
 
-  private play(frames:Buffer[],receipt:Receipt) {
+  private play(frames:Buffer[],turn:Turn) {
+    const {receipt,owner}=turn;
     if (this.output.length+frames.length>maxFrames) { this.backlog('queue'); return; }
     for (const pcm of frames) {
       const remember=this.played?.frame();
-      this.output.push({pcm,ack:remember ? played=>{receipt(played);remember(played)} : receipt});
+      this.output.push({pcm,owner,ack:remember ? played=>{receipt(played);remember(played)} : receipt});
     }
     this.state.peakBufferedMs=Math.max(this.state.peakBufferedMs,this.output.length*frameMs);
+    this.pumpOutput();
+  }
+
+  private pumpOutput() {
     if (!this.output.length) return;
     this.playClock.pump(()=>{
       if (!this.output.length || !this.state.active) return false;
-      const {pcm,ack}=this.output[0];
-      const sent=this.overlap ? this.overlap.write(pcm,data=>this.out.write(data,ack)) : this.out.write(pcm,ack);
+      const {pcm,ack,owner}=this.output[0];
+      let sent:boolean;
+      if (this.overlap && this.local) {
+        const local=this.local, gain=local.target(owner,performance.now());
+        sent=this.overlap.write(pcm,(data,localChanged)=>{
+          if (!this.out.write(data,ack)) return false;
+          local.sent(owner,data,performance.now(),localChanged ? gain : 1);
+          return true;
+        },gain);
+      } else sent=this.out.write(pcm,ack);
       if (sent) {
         this.blockedAt=undefined;
         this.output.shift();
@@ -222,7 +246,10 @@ export class Realtime {
     this.turn=undefined;
   }
 
-  private flush(cleared?:()=>void) {
+  private flush(cleared?:()=>void,keepUtterance=false) {
+    const epoch=++this.flushEpoch;
+    this.local?.reply(0);
+    this.latency.reset(keepUtterance);
     if (!cleared) this.progress.reset();
     this.draining=undefined;
     this.overlap?.clear(true);
@@ -230,7 +257,18 @@ export class Realtime {
     this.playClock.reset();
     this.blockedAt=undefined;
     this.output.length=0;
-    this.out.clear(cleared);
+    let confirmed=false;
+    this.out.clear(()=>{
+      if (confirmed || epoch!==this.flushEpoch) return;
+      confirmed=true;
+      cleared?.();
+      // Only a first write blocked by THIS clear may bypass its retry tick.
+      // Once a write succeeds, resume the ordinary absolute frame clock.
+      if (this.state.active && this.blockedAt!==undefined && this.output.length) {
+        this.playClock.reset();
+        this.pumpOutput();
+      }
+    });
   }
 
   interrupt(remote=false,began?:number) {
@@ -252,7 +290,7 @@ export class Realtime {
     if (!this.state.active) return true;
     const cleared=this.progress.interrupt(remote?'server':began===undefined?'manual':'speech',
       this.output.length*frameMs+this.out.pending(),began);
-    this.flush(cleared);
+    this.flush(cleared,began!==undefined);
     if (!this.state.active) return true;
     if (generating && !remote) {
       this.state.phase='interrupting';
@@ -275,6 +313,9 @@ export class Realtime {
     }
     if (msg.type==='conversation.item.input_audio_transcription.started') {
       this.endOfSpeech=undefined;
+      const item=id(msg.item_id);
+      const identified=this.latency.started(item);
+      this.local?.started(performance.now(),identified);
       if (this.overlap && (this.turn || this.output.length || this.out.pending())) {
         this.overlap.begin(id(msg.item_id));
         return;
@@ -288,13 +329,22 @@ export class Realtime {
       return;
     }
     if (msg.type==='conversation.item.input_audio_transcription.completed') {
-      if (this.overlap?.completed(id(msg.item_id),msg.transcript ?? msg.text)) return;
+      const item=id(msg.item_id);
+      if (this.overlap?.completed(item,msg.transcript ?? msg.text)) {
+        if (!this.overlap.stats().evaluating) this.local?.release(true);
+        this.latency.discard();return;
+      }
       this.endOfSpeech=performance.now();
+      this.latency.completed(item,this.endOfSpeech);
       this.played?.transcribed(id(msg.item_id),msg.transcript ?? msg.text);
       return;
     }
     if (msg.type==='conversation.item.input_audio_transcription.failed') {
-      if (this.overlap?.failed(id(msg.item_id))) return;
+      this.latency.discard();
+      if (this.overlap?.failed(id(msg.item_id))) {
+        if (!this.overlap.stats().evaluating) this.local?.release(true);
+        return;
+      }
       this.played?.discard();
       return;
     }
@@ -347,7 +397,13 @@ export class Realtime {
         this.flush();
         if (!this.state.active) return;
       }
-      this.turn??={question,response,speaker:new Speaker(),received:false,receipt:this.progress.reply()};
+      if (!this.turn) {
+        const owner=++this.owner,timing=this.latency.reply(),progress=this.progress.reply();
+        this.local?.reply(owner,timing.paired);
+        this.overlap?.clear(true);
+        this.turn={question,response,speaker:new Speaker(),received:false,owner,timing,
+          receipt:played=>{progress(played);timing.played(played)}};
+      }
       this.state.phase='responding';
     }
     // Require a fresh synthesis start and bind its first non-empty IDs.
@@ -363,20 +419,24 @@ export class Realtime {
       // Seeduplex can send IDs only on started. On this ordered socket the
       // active turn owns subsequent anonymous PCM until done or cancellation.
       if (!turn.response && !turn.question) throw Error();
+      const arrived=performance.now(),audio=decodeAudio(msg.delta);
       if (!turn.received) {
         turn.received=true;
+        turn.timing.packet(arrived,!!(turn.question || turn.response));
         this.state.firstPacketMs=this.endOfSpeech===undefined ? null : Math.round(performance.now()-this.endOfSpeech);
         this.endOfSpeech=undefined;
       }
-      this.play(turn.speaker.push(decodeAudio(msg.delta)),turn.receipt);
+      this.play(turn.speaker.push(audio),turn);
     } else if (msg.type==='response.output_audio.done') {
-      if (eventFailed(msg)) this.played?.discard();
+      if (eventFailed(msg)) {
+        this.played?.discard();this.latency.failed();this.local?.reply(0);
+      }
       const frames=turn.speaker.push(Buffer.alloc(0),true);
       this.draining={question:turn.question,response:turn.response};
       this.retire();
       if (!this.state.active) return;
       this.state.phase='listening';
-      this.play(frames,turn.receipt);
+      this.play(frames,turn);
       this.played?.ended(turn.question,turn.response);
     }
   }

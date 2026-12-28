@@ -92,6 +92,15 @@ test('旧版本、跨模式与重复点击不会多开窗口；打开、线路�
   assert.notEqual(desk.status().revision,initial);
 });
 
+test('接续分段仅转发同名有限整数或 null，不泄露嵌套输入',async()=>{
+  const {desk,panels}=fixture();desk.act('deskVoice',desk.status().revision);await tick();
+  const p=panels[0];p.report('panel-ready');p.report(JSON.stringify(ready));p.report('dialogue-started');
+  p.report(JSON.stringify({phase:'finished',reason:'limit',played:5,interruptions:1,localDuckMs:0,
+    localAsrMs:null,asrPacketMs:{raw:key},packetPlayedMs:120001,other:key}));
+  assert.deepEqual(desk.status().desk.result,{played:5,interruptions:1,localDuckMs:0,localAsrMs:null});
+  redacted(desk.status());p.close();
+});
+
 test('核对中停用不会迟到开窗；演练不读取人格，网页停止和宿主停用都撤销未开始的小窗',async()=>{
   const gate=Promise.withResolvers();
   const pending=fixture(()=>gate.promise);

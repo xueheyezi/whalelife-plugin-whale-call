@@ -322,6 +322,19 @@ def poll_host():
         root.after(40,poll_host)
 
 # Keep the hosted stdout protocol independent of private local UI text.
+latency_labels=(('localDuckMs','估计开口→本机压低送出'),('localAsrMs','估计开口→识别开始'),
+                ('asrPacketMs','本轮识别完成→首包'),('packetPlayedMs','首包→本机已播'))
+def valid_ms(value):
+    return type(value) is int and 0<=value<=120000
+def safe_local_cut(cut):
+    if not isinstance(cut,dict):
+        return None
+    result={k:cut[k] for k in ('queuedMs','decisionMs','clearMs','resumeMs')
+            if k in cut and (cut[k] is None or valid_ms(cut[k]))}
+    if cut.get('source') in ('speech','manual','server'):
+        result['source']=cut['source']
+    return result
+
 def safe_result(data):
     reasons=('limit','route','monitor','consent','media','user','preset','request','auth',
              'permission','rate','speaker','server','network','service','protocol','timeout','backlog')
@@ -330,6 +343,9 @@ def safe_result(data):
         return type(value) is int and 0<=value<=120000
     for k in ('played','interruptions','firstPacketMs'):
         if metric(data.get(k)):
+            result[k]=data[k]
+    for k,_ in latency_labels:
+        if k in data and (data[k] is None or valid_ms(data[k])):
             result[k]=data[k]
     cut=data.get('lastCut')
     if isinstance(cut,dict) and metric(cut.get('clearMs')):
@@ -486,6 +502,10 @@ def start_dialogue():
                            ('playbackP95Ms','本机回执 P95'),('clearAckMs','清空回执')]
                 values = [label+' '+str(last[name])+' ms' for name,label in metrics
                           if type(last.get(name)) is int and (cloud or name in ('playbackP95Ms','clearAckMs'))]
+                if cloud:
+                    if 'asrPacketMs' in last:
+                        values=[s for s in values if not s.startswith('识别结束到首包 ')]
+                    values.extend(label+' '+str(last[k])+' ms' for k,label in latency_labels if valid_ms(last.get(k)))
                 for index in range(0,len(values),2):
                     detail += '\n'+'   ·   '.join(values[index:index+2])
                 detail += '\n'+cut_result(last.get('lastCut'))+'\n请挂断并恢复设备。手机听感需单独确认。'
@@ -495,7 +515,10 @@ def start_dialogue():
                     'lastCut','acknowledgments')
             if sample:
                 fields+=('shapes','last','decoded','closed')
-            log(json.dumps(safe_result(last) if hosted else {name:last[name] for name in fields if name in last}))
+            log(json.dumps(safe_result(last) if hosted else {
+                **{name:last[name] for name in fields if name in last and name!='lastCut'},
+                **({'lastCut':safe_local_cut(last['lastCut'])} if 'lastCut' in last else {}),
+                **{k:last[k] for k,_ in latency_labels if k in last and (last[k] is None or valid_ms(last[k]))}}))
             cancel.config(state='normal',text='关闭',command=lambda: finish('closed'))
             return
         if cloud and last and last.get('phase')=='connecting':

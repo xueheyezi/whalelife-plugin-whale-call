@@ -50,9 +50,10 @@ class CallPanel(unittest.TestCase):
                 elif hosted:
                     self.stdout.write(json.dumps(dict(phase="finished",reason="route",played=21,
                         interruptions=1,firstPacketMs=180,playbackP95Ms=79,private="raw-child-output",
+                        localDuckMs=64,localAsrMs=None,asrPacketMs=180,packetPlayedMs=24,
                         lastCut=dict(source="speech",clearMs=0,resumeMs=42,text="raw-child-output"))).encode()+b'\n')
                 else:
-                    self.stdout.write(b'{"phase":"finished","reason":"route","played":21,"interruptions":1,"connectMs":100,"firstPacketMs":180,"playbackP95Ms":79,"clearAckMs":4}\n')
+                    self.stdout.write(b'{"phase":"finished","reason":"route","played":21,"interruptions":1,"connectMs":100,"firstPacketMs":180,"playbackP95Ms":79,"clearAckMs":4,"localDuckMs":64,"asrPacketMs":180,"packetPlayedMs":24}\n')
                 self.stdout.seek(0)
 
             def poll(self):
@@ -204,6 +205,9 @@ class CallPanel(unittest.TestCase):
                 self.assertIn("首包 180 ms",panel["message"]["text"])
             else:
                 self.assertNotIn("首包",panel["message"]["text"])
+            if cloud:
+                self.assertIn("估计开口→本机压低送出 64 ms",panel["message"]["text"])
+                self.assertIn("首包→本机已播 24 ms",panel["message"]["text"])
             self.assertIn("已停止",panel["indicator"]["text"])
             self.assertEqual(sum("scripts/manual-voice.mjs" in proc.cmd for proc in children),1)
         self.assertNotIn(KEY, output.getvalue())
@@ -213,7 +217,8 @@ class CallPanel(unittest.TestCase):
                 self.assertNotIn(marker,output.getvalue())
             summary=next(json.loads(s) for s in output.getvalue().splitlines() if '"finished"' in s)
             self.assertEqual(summary,dict(phase="finished",reason="route",played=21,interruptions=1,
-                                         firstPacketMs=180,lastCut=dict(clearMs=0,resumeMs=42)))
+                                         firstPacketMs=180,localDuckMs=64,localAsrMs=None,asrPacketMs=180,packetPlayedMs=24,
+                                         lastCut=dict(clearMs=0,resumeMs=42)))
 
     def test_probe_does_not_launch_qq_monitor_or_media(self):
         self.exercise("--probe")

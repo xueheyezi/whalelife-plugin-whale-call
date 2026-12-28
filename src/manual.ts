@@ -14,7 +14,9 @@ type Mode='drill'|'voice';
 type Preset={name:string;style:string;delivery:Delivery};
 type DeskConfig={toolsRoot:string;personaId:string;preset:Preset};
 type Phase='idle'|'starting'|'waiting'|'routed'|'running'|'ending'|'finished'|'failed'|'mismatch';
-type Summary={played:number;interruptions:number;firstPacketMs?:number;clearMs?:number;resumeMs?:number};
+const latencyKeys=['localDuckMs','localAsrMs','asrPacketMs','packetPlayedMs'] as const;
+type Summary={played:number;interruptions:number;firstPacketMs?:number;clearMs?:number;resumeMs?:number}
+  & Partial<Record<typeof latencyKeys[number],number|null>>;
 export type OpenPanel=(root:string,preset:Preset|null,signal:AbortSignal,report:(line:string)=>void)=>Promise<void>;
 
 export function deskPreset(input:unknown):Preset {
@@ -43,6 +45,10 @@ function summary(p:Record<string,unknown>):Summary|undefined {
   if (!count(p.played) || !count(p.interruptions)) return;
   const result:Summary={played:p.played,interruptions:p.interruptions};
   if (count(p.firstPacketMs)) result.firstPacketMs=p.firstPacketMs;
+  for (const k of latencyKeys) {
+    const n=p[k];
+    if (n===null || count(n)) result[k]=n;
+  }
   if (p.lastCut && typeof p.lastCut==='object') {
     const {clearMs,resumeMs}=record(p.lastCut);
     if (count(clearMs)) result.clearMs=clearMs;

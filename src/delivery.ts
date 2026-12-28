@@ -123,15 +123,18 @@ export class Overlap {
 
   // Crossfade over 5 ms. Advance gain only when the media bridge accepts a
   // frame, so retrying a blocked write never applies attenuation twice.
-  write(pcm:Buffer,send:(data:Buffer)=>boolean) {
-    const target=this.pending ? 0.25 : 1;
-    if (target===1 && this.gain===1) return send(pcm);
+  write(pcm:Buffer,send:(data:Buffer,localChanged:boolean)=>boolean,localGain=1) {
+    const target=Math.min(this.pending ? 0.25 : 1,localGain);
+    if (target===1 && this.gain===1) return send(pcm,false);
     const frame=Buffer.allocUnsafe(pcm.length);
+    let changed=false;
     for(let i=0;i<pcm.length;i+=2) {
       const gain=this.gain+(target-this.gain)*Math.min(1,(i+2)/480);
-      frame.writeInt16LE(Math.round(pcm.readInt16LE(i)*gain),i);
+      const sample=pcm.readInt16LE(i),scaled=Math.round(sample*gain);
+      changed ||= scaled!==sample;
+      frame.writeInt16LE(scaled,i);
     }
-    if (!send(frame)) return false;
+    if (!send(frame,changed && localGain<(this.pending ? .25 : 1))) return false;
     this.gain=target;
     return true;
   }

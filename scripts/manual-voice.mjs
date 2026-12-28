@@ -149,6 +149,8 @@ function snapshot(media) {
   const {received,sent,played,gaps,clearAckMs,playbackP95Ms,pendingMs,voice}=media.status();
   return {received,sent,played,gaps,clearAckMs,playbackP95Ms,pendingMs,phase:voice?.phase,
     replyPlayedMs:voice?.replyPlayedMs,lastCut:voice?.lastCut,
+    localDuckMs:voice?.localDuckMs,localAsrMs:voice?.localAsrMs,
+    asrPacketMs:voice?.asrPacketMs,packetPlayedMs:voice?.packetPlayedMs,
     acknowledgments:voice?.acknowledgments,evaluating:voice?.evaluating,
     interruptions:voice?.interruptions,connectMs:voice?.connectMs,firstPacketMs:voice?.firstPacketMs,
     dropped:voice?.dropped,uploaded:voice?.uploaded,bufferedMs:voice?.bufferedMs,

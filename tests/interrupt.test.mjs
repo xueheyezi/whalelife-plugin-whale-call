@@ -100,10 +100,12 @@ test('打断生成中的回答，迟到的回执、半帧和已取消的播放�
   bridge.playback(bridge.writes[cut+1].id,'played',960);
   await wait(30);
   assert.equal(status().lastCut.resumeMs,null);
+  assert.equal(status().packetPlayedMs,null);
   assert.equal(status().replyPlayedMs,0);
   bridge.playback(bridge.writes[cut+2].id);
   await until(()=>status().lastCut.resumeMs!==null);
   assert.equal(status().replyPlayedMs,20);
+  assert.ok(Number.isInteger(status().packetPlayedMs));
   assert.equal(status().lastCut.source,'speech');
   assert.equal(bridge.clears(),1);
   assert.equal(media.interrupt(),true);
