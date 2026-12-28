@@ -227,6 +227,7 @@ if(typeof window!=='undefined')(()=>{
     hidden.reset();releaseWake();
     const old=media;media=null;
     if(old){
+      old.viseme?.clear();
       old.context.onstatechange=null;
       old.stream?.getTracks().forEach(track=>track.stop());
       for(const node of [old.source,old.capture,old.playout])try{node?.disconnect();}catch{}
@@ -253,6 +254,7 @@ if(typeof window!=='undefined')(()=>{
     if(turn<minTurn)return;
     window.whaleFace?.stop();
     minTurn=turn;currentTurn=Math.max(currentTurn,turn);playing=serverSpeaking=replyPending=false;
+    media?.viseme?.clear(turn);
     clearAt=performance.now();const requestId=++clearRequest;
     if(media?.playout)media.playout.port.postMessage({type:'clear',turnId:turn,requestId});
     else showTiming('clearMs',null);
@@ -308,13 +310,17 @@ if(typeof window!=='undefined')(()=>{
       return;
     }
     if(message.turnId<minTurn||message.turnId!==currentTurn)return;
+    if(message.type==='playhead'||message.type==='playhead_pause'){
+      owner.viseme?.clock(message);return;
+    }
     if(message.type==='first_audio'){
       playing=true;
-      window.whaleFace?.start(owner.playout);
+      window.whaleFace?.start(owner.playout,owner.viseme?{live:owner.viseme}:undefined);
       if(speechEndAt!==null)showTiming('firstAudio',Math.round(performance.now()-speechEndAt));
       state('speaking','听得到声音时，可以直接插话。');
     }else if(message.type==='drained'){
-      window.whaleFace?.stop();
+      if(owner.viseme)owner.viseme.finish(message.turnId);
+      else window.whaleFace?.stop();
       playing=replyPending=false;
       if(!serverSpeaking){
         if(message.turnId>0)json({type:'played',turnId:message.turnId});
@@ -324,14 +330,20 @@ if(typeof window!=='undefined')(()=>{
   }
   function incomingAudio(buffer){
     if(!callActive||ending||!media?.playout||buffer.byteLength<6||(buffer.byteLength-4)%2)return;
+    const owner=media;
     const turnId=new DataView(buffer).getUint32(0,true);
     if(turnId<minTurn||turnId<currentTurn)return;
+    if(turnId>currentTurn){window.whaleFace?.stop();owner.viseme?.begin(turnId);}
     currentTurn=turnId;
     if(!packetMeasured&&asrAt!==null){
       packetMeasured=true;showTiming('asrPacket',Math.round(performance.now()-asrAt));
     }
     const pcm=buffer.slice(4);
-    media.playout.port.postMessage({type:'audio',turnId,pcm},[pcm]);
+    // Forward the downlink first. The incremental articulation estimator
+    // receives its own short-lived copy, never the microphone or text.
+    const visual=owner.viseme?pcm.slice(0):null;
+    owner.playout.port.postMessage({type:'audio',turnId,pcm},[pcm]);
+    if(visual&&media===owner)owner.viseme.enqueue(turnId,visual);
   }
   function providerEvent(message){
     const turn=message.turnId;
@@ -354,17 +366,20 @@ if(typeof window!=='undefined')(()=>{
         if(speechEndAt===null&&vad.lastVoiceAt!==null)speechEndAt=vad.lastVoiceAt;
         break;
       case 'speaking':
+        if(turn<currentTurn||(turn===currentTurn&&replyPending))return;
         window.whaleFace?.stop();
+        media?.viseme?.begin(turn);
         currentTurn=turn;serverSpeaking=replyPending=true;playing=false;vad.reset();
         state('speaking','正在接收回复。');break;
       case 'listening':
+        if(turn<currentTurn)return;
         serverSpeaking=false;
         if(turn===currentTurn&&media?.playout)media.playout.port.postMessage({type:'flush',turnId:turn});
         if(!replyPending)state('listening','正在听你说。');
         break;
       case 'clear':
         // A locally issued clear with the same generation already happened.
-        if(turn>minTurn||replyPending)clearLocal(turn,message.source);
+        if(turn>=currentTurn&&(turn>minTurn||replyPending))clearLocal(turn,message.source);
         break;
     }
     refresh();
@@ -422,7 +437,8 @@ if(typeof window!=='undefined')(()=>{
     if(!AudioCtor)throw Error();
     let context;
     try{context=new AudioCtor({latencyHint:'interactive'});}catch{context=new AudioCtor();}
-    const owner={context,stream:null,source:null,capture:null,playout:null};media=owner;
+    const owner={context,stream:null,source:null,capture:null,playout:null,
+      viseme:window.WhaleViseme?.LiveTrack?new window.WhaleViseme.LiveTrack():null};media=owner;
     try{
       // Both calls are initiated directly by the user's start button.
       const resume=context.resume().then(()=>true,()=>false);

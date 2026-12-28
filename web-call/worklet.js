@@ -64,12 +64,15 @@ class WhalePlayback extends AudioWorkletProcessor{
     this.turnId=0;this.minimum=0;this.running=false;this.flushed=false;this.first=false;this.drained=false;
     this.prebufferMs=40;this.underruns=0;
     this.last=0;this.fade=0;this.fadeTotal=Math.max(1,Math.round(sampleRate*.003));this.fadeFrom=0;
+    this.consumed=0;this.frameClock=0;this.span=null;this.clockActive=false;this.consuming=false;
+    this.rendering=false;this.drainPending=false;
     this.port.onmessage=event=>this.message(event.data);
   }
   reset(turnId,fade){
     if(fade){this.fadeFrom=this.last;this.fade=this.fadeFrom===0?0:this.fadeTotal;}
     else this.fade=0;
     this.turnId=turnId;this.read=this.size=this.fraction=0;this.running=this.flushed=this.first=this.drained=false;
+    this.consumed=0;this.span=null;this.clockActive=this.consuming=this.drainPending=false;
   }
   message(m){
     if(m?.type==='profile'){
@@ -103,7 +106,8 @@ class WhalePlayback extends AudioWorkletProcessor{
   notifyDrained(){
     if(!this.flushed||this.size||this.drained)return;
     this.drained=true;this.running=false;
-    this.port.postMessage({type:'drained',turnId:this.turnId});
+    if(this.rendering)this.drainPending=true;
+    else{this.pauseClock();this.port.postMessage({type:'drained',turnId:this.turnId});}
   }
   starved(){
     if(!this.running)return;
@@ -118,6 +122,7 @@ class WhalePlayback extends AudioWorkletProcessor{
     }
   }
   render(){
+    this.consuming=false;
     if(this.fade){
       const value=this.fadeFrom*this.fade/this.fadeTotal;
       this.fade--;return value;
@@ -130,6 +135,7 @@ class WhalePlayback extends AudioWorkletProcessor{
       this.starved();this.notifyDrained();return 0;
     }
     const a=this.ring[this.read],b=this.size>1?this.ring[(this.read+1)%CAPACITY]:a;
+    this.consuming=true;
     const value=a+(b-a)*this.fraction;
     if(!this.first&&value!==0){
       this.first=true;this.port.postMessage({type:'first_audio',turnId:this.turnId});
@@ -137,16 +143,49 @@ class WhalePlayback extends AudioWorkletProcessor{
     this.fraction+=this.step;
     const consume=Math.min(this.size,Math.floor(this.fraction));
     this.read=(this.read+consume)%CAPACITY;this.size-=consume;this.fraction-=consume;
+    this.consumed+=consume;
     if(!this.size){this.starved();this.fraction=0;this.notifyDrained();}
     return value;
+  }
+  sendClock(){
+    if(!this.span)return;
+    this.port.postMessage({type:'playhead',turnId:this.turnId,...this.span});
+    this.span=null;
+  }
+  pauseClock(){
+    this.sendClock();
+    if(this.clockActive)this.port.postMessage({type:'playhead_pause',turnId:this.turnId});
+    this.clockActive=false;
+  }
+  clockSpan(fromFrame,toFrame,fromSample,toSample){
+    // Only actual consumed source samples are clocked. Rendering silence
+    // while buffering, fading a retired turn, and starving do not advance.
+    if(this.span&&this.span.toFrame!==fromFrame)this.sendClock();
+    if(this.span){this.span.toFrame=toFrame;this.span.toSample=toSample;}
+    else this.span={fromFrame,toFrame,fromSample,toSample};
+    if(!this.clockActive||this.span.toFrame-this.span.fromFrame>=sampleRate*.010)this.sendClock();
+    this.clockActive=true;
   }
   process(_inputs,outputs){
     const channels=outputs[0]??[];
     if(!channels.length)return true;
+    const base=typeof currentFrame==='number'?currentFrame:this.frameClock;
+    let start=-1,from=0,to=0;
+    this.rendering=true;
     for(let i=0;i<channels[0].length;i++){
+      const before=this.consumed+this.fraction;
       const value=this.last=clamp(this.render());
       for(const channel of channels)channel[i]=value;
+      if(this.consuming){
+        if(start<0){start=i;from=before;}
+        to=this.consumed+this.fraction;
+      }else if(start>=0){
+        this.clockSpan(base+start,base+i,from,to);start=-1;this.pauseClock();
+      }else if(this.clockActive)this.pauseClock();
     }
+    if(start>=0)this.clockSpan(base+start,base+channels[0].length,from,to);
+    this.frameClock=base+channels[0].length;this.rendering=false;
+    if(this.drainPending){this.drainPending=false;this.pauseClock();this.port.postMessage({type:'drained',turnId:this.turnId});}
     return true;
   }
 }

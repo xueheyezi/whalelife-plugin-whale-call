@@ -61,8 +61,17 @@
   const jaw=rest.slice();
   const teethPath=id('teeth');
   const mode=id('motion');
-  let manual=null;
+  let manual=null,mouthSource=null;
   function enabled(){return manual??!reduced.matches;}
+  function showMouthSource(kind){
+    if(kind!==mouthSource){mouthSource=kind;mode.setAttribute('data-mouth-source',kind);}
+    if(enabled()){
+      const note={timed:'标注时间轴回放',estimated:'实时声学估计（非逐字）',
+        fallback:'低置信度简化口型',acoustic:'实时声学粗略口型'}[kind];
+      const title='关闭眨眼和口型'+(note?' · '+note:'');
+      if(mode.title!==title)mode.title=title;
+    }
+  }
 
   function paintMouth(){
     const [open,half,round,tooth]=jaw;
@@ -131,28 +140,33 @@
   }
   function follow(){
     if(!source||!enabled()||document.hidden)return;
-    const {ctx,track}=source;
+    const {ctx,track,live}=source;
     let last=performance.now()-16;
     function read(now){
       if(ctx.state!=='running'){
+        showMouthSource('idle');
         closeMouth();
         if(ctx.state!=='closed')speechFrame=requestAnimationFrame(read);
         return;
       }
-      const pose=track?timedPose(track,ctx):acousticPose(source);
+      const cue=live?.pose(ctx);
+      const pose=track?timedPose(track,ctx):live?(shapes[cue?.id]??rest):acousticPose(source);
+      showMouthSource(track?'timed':live?(cue?.kind??'idle'):'acoustic');
       const dt=Math.max(0,Math.min(80,now-last));last=now;
       const blend=1-Math.exp(-dt/(pose===rest?17:25));
       for(let i=0;i<4;i++){
-        const goal=!track&&i===0?pose[i]*source.gain:pose[i];
+        const goal=!track&&!live&&i===0?pose[i]*source.gain:pose[i];
         jaw[i]+=(goal-jaw[i])*blend;
       }
       paintMouth();
+      if(live?.ended&&live.outputEnded(ctx)){showMouthSource('idle');closeMouth();return;}
       speechFrame=requestAnimationFrame(read);
     }
     speechFrame=requestAnimationFrame(read);
   }
   function stop(){
     source=null;
+    showMouthSource('idle');
     closeMouth();
   }
   function start(node,track){
@@ -161,6 +175,8 @@
     try{
       if(track?.cues?.length){
         source={ctx:node.context,track:{...track,cursor:-1}};
+      }else if(track?.live){
+        source={ctx:node.context,live:track.live};
       }else{
         // The analyser is a tap, never in series with audio output.
         if(!taps.has(node)){
@@ -183,6 +199,7 @@
     mode.setAttribute('aria-pressed',String(on));
     id('motionLabel').textContent=on?'表情开':'表情关';
     mode.title=on?'关闭眨眼和口型':'开启眨眼和口型';
+    showMouthSource('idle');
     if(on&&!document.hidden){scheduleBlink(false,true);follow();}
   }
   function setEnabled(on){manual=on;syncMotion();}

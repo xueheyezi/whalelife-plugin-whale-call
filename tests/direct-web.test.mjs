@@ -31,7 +31,7 @@ const allowedLocal=async(t,extra={})=>{
 
 test('direct page serves only local CSP-protected assets with no inline script/style or remote code',async t=>{
   const {info}=await allowedLocal(t);
-  for(const path of ['/','/styles.css','/app.js','/worklet.js','/manifest.webmanifest','/icon.svg','/icon-192.png','/icon-512.png','/apple-touch-icon.png','/day.webp','/night.webp','/face.js']){
+  for(const path of ['/','/styles.css','/app.js','/worklet.js','/manifest.webmanifest','/icon.svg','/icon-192.png','/icon-512.png','/apple-touch-icon.png','/day.webp','/night.webp','/face.js','/viseme.js']){
     const res=await fetch(new URL(path,info.url));assert.equal(res.status,200);
     if(path.endsWith('.webp'))assert.equal(res.headers.get('content-type'),'image/webp');
     const csp=res.headers.get('content-security-policy');
@@ -41,6 +41,7 @@ test('direct page serves only local CSP-protected assets with no inline script/s
   }
   const html=await (await fetch(info.url)).text();
   assert.match(html,/<script defer src="\/app\.js"><\/script>/);
+  assert.ok(html.indexOf('src="/viseme.js"')<html.indexOf('src="/face.js"'));
   assert.match(html,/<link rel="stylesheet" href="\/styles\.css">/);
   assert.doesNotMatch(html,/<style\b|\s(?:style|on[a-z]+)\s*=|(?:href|src)="https?:/i);
   assert.ok(app.indexOf("history.replaceState(null,'','/')")<app.indexOf('new WebSocket'));
@@ -74,7 +75,7 @@ test('portrait PWA manifest, icon and build allowlist include only local assets'
   const css=await (await fetch(new URL('/styles.css',info.url))).text();
   assert.match(css,/safe-area-inset-bottom/);
   const build=await readFile(new URL('../scripts/build.mjs',import.meta.url),'utf8');
-  for(const file of ['web-call/manifest.webmanifest','web-call/icon.svg','web-call/icon-192.png','web-call/icon-512.png','web-call/apple-touch-icon.png','web-call/day.webp','web-call/night.webp','web-call/face.js'])assert.ok(build.includes("'"+file+"'"));
+  for(const file of ['web-call/manifest.webmanifest','web-call/icon.svg','web-call/icon-192.png','web-call/icon-512.png','web-call/apple-touch-icon.png','web-call/day.webp','web-call/night.webp','web-call/face.js','web-call/viseme.js'])assert.ok(build.includes("'"+file+"'"));
 });
 
 function processors(rate){
