@@ -69,7 +69,9 @@ function attack(pcm:Buffer,shape:Shape,enter:number,keep:number) {
 type Lead={voiced:boolean;strong:boolean;rms:number;rough:number};
 
 const tailMs=150,quietMs=80,maxMs=1500;
-export type Observation='near'|'quiet'|'unknown';
+export type Observation='near'|'tail'|'quiet'|'unknown';
+type NullReason='ok'|'never'|'unpaired'|'uncertain'|'stale'|'unidentified';
+const level=(v:number)=>Math.max(0,Math.min(32768,Math.round(v)));
 export class LocalSpeech {
   private owner=0;
   private floor=40;
@@ -93,6 +95,16 @@ export class LocalSpeech {
   private quietSince?:number;
   private duckMs:number|null=null;
   private asrMs:number|null=null;
+  private counts={frames:0,noRef:0,inhibited:0,echo:0,quiet:0,rough:0,harmonic:0,
+    weak:0,strong:0,attack:0,activations:0,duckedFrames:0};
+  private maxRms=0;
+  private measuredFloor=40;
+  private nullReason:NullReason='never';
+
+  private count(key:keyof typeof this.counts) {
+    if (this.counts[key]<Number.MAX_SAFE_INTEGER) this.counts[key]++;
+  }
+  diag() {return {...this.counts,maxRms:this.maxRms,floor:this.measuredFloor,nullReason:this.nullReason};}
 
   status() { return {localDuckMs:this.duckMs,localAsrMs:this.asrMs}; }
 
@@ -117,8 +129,10 @@ export class LocalSpeech {
 
   sent(owner:number,pcm:Buffer,now:number,target:number) {
     if (!owner || owner!==this.owner) return;
-    if (target<1 && !this.sealed && this.active && !this.uncertainOnset && this.onset!==undefined &&
-        this.duckMs===null && pcm.some(byte=>byte!==0))
+    const ducked=target<1 && pcm.some(byte=>byte!==0);
+    if (ducked) this.count('duckedFrames');
+    if (ducked && !this.sealed && this.active && !this.uncertainOnset && this.onset!==undefined &&
+        this.duckMs===null)
       this.duckMs=Math.max(0,Math.round(now-this.onset));
     this.render[this.slot]={...features(pcm),at:now,owner};
     this.slot=(this.slot+1)%8;
@@ -144,11 +158,21 @@ export class LocalSpeech {
     const strong=rms>=enter;
     // Reject DC/very low-frequency rumble, including isolated mains hum.
     // Ordinary low-pitched voiced speech still has higher harmonics.
-    const voiced=!echo && rms>=keep && rough>.0015 && rough<1.35 &&
+    const passesRough=rough>.0015 && rough<1.35;
+    const voiced=!echo && rms>=keep && passesRough &&
       harmonic(pcm,mean,strong ? .52 : this.firm ? .50 : .62);
     const canLead=playing && this.owner!==0 && ref && !this.inhibited && !this.active;
     const attackLead=canLead && !echo && !voiced && attack(pcm,shape,enter,keep);
-    const evidence=voiced && strong?'near':!echo && rms<keep?'quiet':'unknown';
+    const evidence=echo?'unknown':voiced && strong?'near':rms<keep?'quiet':'tail';
+    const measuring=playing && this.owner!==0;
+    if (measuring) {
+      this.count('frames');
+      if (!ref) this.count('noRef');
+      if (this.inhibited) this.count('inhibited');
+      this.count(echo?'echo':rms<keep?'quiet':!passesRough?'rough':!voiced?'harmonic':strong?'strong':'weak');
+      if (attackLead) this.count('attack');
+      this.maxRms=Math.max(this.maxRms,level(rms));
+    }
     if (!voiced) {
       // Noise estimate follows a falling background quickly, rising only on
       // non-echo/non-voiced frames. Freeze during a qualified active episode;
@@ -161,6 +185,7 @@ export class LocalSpeech {
       if (now-this.quietSince>=quietMs) this.inhibited=false;
     } else this.quietSince=undefined;
 
+    if (measuring) this.measuredFloor=level(this.floor);
     if (!playing || !this.owner || !ref || this.inhibited) {
       this.lead.length=0;
       if (!this.active || now-this.voicedAt>=tailMs) this.release(false);
@@ -205,6 +230,7 @@ export class LocalSpeech {
     if (!this.active && (linked || (now-this.onset>=48 &&
         ((this.frames>=3 && this.strongFrames>=2) || (this.run>=5 && this.moderate>=5))))) {
       this.active=true;
+      this.count('activations');
       // A fricative may be the start of the word or a coincident sound.
       // It enables a faster local gain decision, not a precise onset metric.
       this.uncertainOnset=linked && !this.lead[0].voiced;
@@ -231,8 +257,11 @@ export class LocalSpeech {
     // A recognition event closes the write window even when the result is
     // deliberately unknown. Null is not permission to backfill on sent().
     this.sealed=true;
-    if (!identified || !this.active || this.uncertainOnset || this.onset===undefined || now-this.voicedAt>=tailMs ||
-        now-this.onset>=maxMs || now-this.unpairedAt<=maxMs) {
+    const reason:NullReason=!identified?'unidentified':now-this.unpairedAt<=maxMs?'unpaired':
+      this.uncertainOnset?'uncertain':!this.active || this.onset===undefined?'never':
+      now-this.voicedAt>=tailMs || now-this.onset>=maxMs?'stale':'ok';
+    this.nullReason=reason;
+    if (reason!=='ok' || this.onset===undefined) {
       this.duckMs=this.asrMs=null;this.asrSeen=true;return;
     }
     if (!this.asrSeen) this.asrMs=Math.max(0,Math.round(now-this.onset));

@@ -324,9 +324,22 @@ def poll_host():
 # Keep the hosted stdout protocol independent of private local UI text.
 latency_labels=(('localDuckMs','估计开口→本机压低送出'),('localAsrMs','估计开口→识别开始'),
                 ('asrPacketMs','本轮识别完成→首包'),('packetPlayedMs','首包→本机已播'),
-                ('packetVoicedMs','首包→本机有声帧回执'),('nearVoicedMs','估计近端末个语音帧→本机有声回执（非手机延迟）'))
+                ('packetVoicedMs','首包→本机有声帧回执'),('nearAsrMs','估计近端末个语音帧→识别完成'),
+                ('nearVoicedMs','估计近端末个语音帧→本机有声回执（非手机延迟）'))
 def valid_ms(value):
     return type(value) is int and 0<=value<=120000
+def safe_local_diag(value):
+    if not isinstance(value,dict):
+        return {}
+    counts=('frames','noRef','inhibited','echo','quiet','rough','harmonic','weak','strong',
+            'attack','activations','duckedFrames')
+    result={k:value[k] for k in counts if type(value.get(k)) is int and 0<=value[k]<=2**53-1}
+    for k in ('maxRms','floor'):
+        if type(value.get(k)) is int and 0<=value[k]<=32768:
+            result[k]=value[k]
+    if value.get('nullReason') in ('ok','never','unpaired','uncertain','stale','unidentified'):
+        result['nullReason']=value['nullReason']
+    return {'localDiag':result} if result else {}
 def safe_local_cut(cut):
     if not isinstance(cut,dict):
         return None
@@ -520,6 +533,7 @@ def start_dialogue():
             log(json.dumps(safe_result(last) if hosted else {
                 **{name:last[name] for name in fields if name in last and name!='lastCut'},
                 **({'lastCut':safe_local_cut(last['lastCut'])} if 'lastCut' in last else {}),
+                **safe_local_diag(last.get('localDiag')),
                 **{k:last[k] for k,_ in latency_labels if k in last and (last[k] is None or valid_ms(last[k]))}}))
             cancel.config(state='normal',text='关闭',command=lambda: finish('closed'))
             return

@@ -67,7 +67,7 @@ test('two shaped high-band attacks need a confirming periodic vowel; first write
   const a=fricative(7,900),b=fricative(11,850,true),v=vowel(920);
   const f=fixture();
   const x=f.step(a),y=f.step(b);
-  assert.deepEqual([x.gain,x.observation,y.gain,y.observation],[1,'unknown',1,'unknown']);
+  assert.deepEqual([x.gain,x.observation,y.gain,y.observation],[1,'tail',1,'tail']);
   assert.equal(f.step(v).gain,1);assert.ok(f.step(v).gain<.25);
   f.gate.started(f.now(),true);
   assert.deepEqual(f.gate.status(),{localDuckMs:null,localAsrMs:null});

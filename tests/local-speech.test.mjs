@@ -78,6 +78,11 @@ test('识别通知晚 400 ms：旧回复先平滑降到 25% 以下并继续减�
   assert.equal(f.status().evaluating,false);
   f.input('started');
   assert.equal(f.status().localAsrMs,400);
+  assert.equal(f.status().localDiag.nullReason,'ok');
+  assert.equal(f.status().localDiag.frames,20);
+  assert.equal(f.status().localDiag.activations,1);
+  assert.ok(f.status().localDiag.duckedFrames>0);
+  assert.ok(!Object.hasOwn(JSON.parse(JSON.stringify(f.status())),'localDiag'));
   t.diagnostic(JSON.stringify({onsetToDuckedWriteMs:f.status().localDuckMs,onsetToAsrMs:400,
     firstDuckedSettledGain:level(low.pcm)/6000,sustainedGain:level(f.writes.at(-1).pcm)/6000}));
   f.input('delta','item-1','嗯');f.input('completed','item-1','嗯嗯');
@@ -183,6 +188,7 @@ test('先后两个未确认的本地开口，迟到识别不能强配第二个',
   }
   assert.ok(g.target(1,400)<.05);
   g.started(400,true);assert.equal(g.status().localAsrMs,null);
+  assert.equal(g.diag().nullReason,'unpaired');
 });
 
 test('即时模式不使用本地压低，但远端识别开始仍立即取消；无识别首包不杜撰耗时',t=>{
@@ -192,6 +198,7 @@ test('即时模式不使用本地压低，但远端识别开始仍立即取消�
   assert.equal(f.status().asrPacketMs,null);f.input('started');
   assert.equal(f.clearCount(),1);assert.equal(f.wire.filter(e=>e.type==='response.cancel').length,1);
   assert.equal(f.status().localAsrMs,null);
+  assert.ok(!Object.hasOwn(f.status(),'localDiag'));
 });
 
 for(const adjacent of [true,false]) test('迟到识别和 68 ms 判定：'+(adjacent?'相邻开口保持未知':'单一开口保留首次真实送出'),t=>{
@@ -228,4 +235,49 @@ test('自然切换回复不能洗掉近期未配对开口；清空及迟到旧�
   g.started(at,true);
   g.sent(1,render,at+20,.02);g.sent(2,render,at+20,.02);
   assert.deepEqual(g.status(),{localDuckMs:null,localAsrMs:null});
+});
+
+test('diagnostics count only owned playback observations, return bounded scalars and a detached copy',()=>{
+  const g=new LocalSpeech();
+  const names=['frames','noRef','inhibited','echo','quiet','rough','harmonic','weak','strong',
+    'attack','activations','duckedFrames','floor','maxRms'];
+  const first=g.diag();assert.deepEqual(Object.keys(first).sort(),[...names,'nullReason'].sort());
+  assert.equal(first.nullReason,'never');first.frames=41;
+  assert.equal(g.capture(near,0,true),'near');g.reply(1);
+  assert.equal(g.capture(Buffer.alloc(2),20,true),'unknown');
+  assert.equal(g.capture(near,40,false),'near');assert.equal(g.diag().frames,0);
+  assert.equal(g.capture(silence,60,true),'quiet');
+  assert.equal(g.diag().noRef,1);
+  const render=wave(890,8000);let at=60;
+  const step=pcm=>{at+=20;g.sent(1,render,at,1);return g.capture(pcm,at,true);};
+  assert.equal(step(wave(890,1200)),'unknown');
+  assert.equal(step(wave(310,115)),'tail'); // periodic but below the strong threshold
+  assert.equal(step(wave(4500,2000)),'tail'); // fails roughness
+  const noise=Buffer.alloc(bytes);let seed=7,previous=0;
+  for(let i=0;i<bytes;i+=8){
+    seed=(Math.imul(seed,1664525)+1013904223)>>>0;
+    const x=(seed>>>18)-8192;
+    noise.writeInt16LE(Math.round((x+previous)/2),i);previous=x;
+  }
+  assert.equal(step(noise),'tail'); // smooth but aperiodic
+  const shaped=wave(5390,2500);
+  for(let i=0;i<bytes;i+=2)shaped.writeInt16LE(Math.round(shaped.readInt16LE(i)*(.18+.82*i/bytes)),i);
+  assert.equal(step(shaped),'tail');assert.equal(step(shaped),'tail');
+  for(let i=0;i<4;i++)assert.equal(step(near),'near');
+  g.started(at,true);assert.equal(g.diag().nullReason,'uncertain');
+  g.sent(1,silence,at,.1);g.sent(2,render,at,.1);g.sent(1,render,at,.1);
+  g.finished();step(near);g.started(at,false);
+  const d=g.diag();assert.equal(d.nullReason,'unidentified');
+  for(const k of names)assert.ok(Number.isSafeInteger(d[k]) && d[k]>0,k);
+  assert.ok(d.floor<=32768 && d.maxRms<=32768);
+  assert.equal(d.activations,1);assert.equal(d.duckedFrames,1);
+  assert.equal(d.frames,d.echo+d.quiet+d.rough+d.harmonic+d.weak+d.strong);
+  assert.deepEqual(g.status(),{localDuckMs:null,localAsrMs:null});
+});
+
+test('an identified but stale active onset is not timed or confused with an absent onset',()=>{
+  const g=new LocalSpeech();g.reply(1);g.started(0,true);
+  assert.equal(g.diag().nullReason,'never');
+  for(let at=20;at<=100;at+=20){g.sent(1,silence,at,1);g.capture(near,at,true);}
+  g.started(251,true);assert.equal(g.diag().nullReason,'stale');assert.equal(g.status().localAsrMs,null);
 });

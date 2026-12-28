@@ -327,7 +327,8 @@ function renderVoice(a) {
 function showTimings(container,v,manual=false) {
   const rows=[['localDuckMs','估计开口 → 压低旧回复'],['localAsrMs','估计开口 → 识别开始'],
     ['asrPacketMs','识别完成 → 语音首包'],['packetPlayedMs','首包 → 本机已播'],
-    ['packetVoicedMs','首包 → 本机有声帧回执'],['nearVoicedMs','估计近端末个语音帧 → 本机有声回执（非手机延迟）']];
+    ['packetVoicedMs','首包 → 本机有声帧回执'],['nearAsrMs','估计近端末个语音帧 → 识别完成'],
+    ['nearVoicedMs','估计近端末个语音帧 → 本机有声回执（非手机延迟）']];
   if (manual) {
     if (!Object.hasOwn(v,'asrPacketMs')) rows.push(['firstPacketMs','识别结束到首包']);
     rows.push(['clearMs','决定停播 → 清空'],['resumeMs','决定停播 → 新回复已播']);

@@ -8,6 +8,7 @@ import {EventEmitter} from 'node:events';
 import {ReplyStart,nonzero} from '../src/reply-start.ts';
 import {Speaker} from '../src/resample.ts';
 import {Realtime} from '../src/realtime.ts';
+import {AnswerLatency} from '../src/playback.ts';
 import {defaults} from '../src/delivery.ts';
 import {asr,tts} from './fake-seed.mjs';
 
@@ -100,7 +101,61 @@ for(const uncertain of [false,true])test('同一 ASR 区间的近端末帧估计
   for(const at of uncertain?[1120,1140,1160]:[1100,1120,1140]){f.at(at);f.voice.capture(zeros(2));}
   f.input('completed');f.input('completed');f.at(1200);f.start();f.audio(tone());
   f.at(1220);f.writes[0].ack(true);assert.equal(f.status().nearVoicedMs,uncertain?null:140);
+  assert.equal(f.status().nearAsrMs,uncertain?null:60);
   assert.doesNotMatch(JSON.stringify(f.status()),/fixture/);
+});
+
+test('unknown interruption onset does not poison a separately qualified post-clear endpoint',t=>{
+  const f=fixture(t);
+  f.start();f.audio(tone(20));f.input('started');
+  assert.equal(f.status().localAsrMs,null);
+  f.at(1160);assert.equal(f.status().interruptions,1);f.canceled();
+  for(let at=1180;at<=1280;at+=20){f.at(at);f.voice.capture(near);} // waiting on clear
+  f.clear(); // residual playback through 1440 inclusive
+  for(let at=1300;at<=1520;at+=20){f.at(at);f.voice.capture(near);}
+  for(let at=1540;at<=2720;at+=20){f.at(at);f.voice.capture(zeros(2));}
+  f.input('completed');f.at(2760);f.start();f.audio(tone());
+  assert.equal(f.status().localAsrMs,null);
+  assert.equal(f.status().nearAsrMs,1200);
+  assert.equal(f.status().nearVoicedMs,null);
+  f.at(2780);f.writes.at(-1).ack(true);assert.equal(f.status().nearVoicedMs,1260);
+});
+
+test('arriving during playback, pending clear or the 160ms residual cannot establish the endpoint',t=>{
+  const f=fixture(t);f.start();f.audio(tone(20));f.input('started');
+  for(let at=1020;at<=1220;at+=20){f.at(at);f.voice.capture(near);}
+  f.canceled();f.clear();
+  for(let at=1240;at<=1380;at+=20){f.at(at);f.voice.capture(near);}
+  for(let at=1400;at<=1460;at+=20){f.at(at);f.voice.capture(zeros(2));}
+  f.input('completed');f.start();f.audio(tone());f.writes.at(-1).ack(true);
+  assert.equal(f.status().nearAsrMs,null);assert.equal(f.status().nearVoicedMs,null);
+});
+
+test('cloud endpoint accepts contiguous quiet up to 2500ms, never missing or stale observations',()=>{
+  const endpoint=(delay,gap=20,lag=0)=>{
+    const timing=new AnswerLatency();timing.started('u');
+    for(const at of [20,40,60])timing.capture(at,'near');
+    for(let at=60+gap;at<=60+delay;at+=20)timing.capture(at,'quiet');
+    timing.completed('u',60+delay+lag);timing.reply();return timing.status().nearAsrMs;
+  };
+  for(const delay of [600,1200,2500])assert.equal(endpoint(delay),delay);
+  assert.equal(endpoint(2500,20,1),null);
+  assert.equal(endpoint(600,36),null);assert.equal(endpoint(600,9),null);
+  assert.equal(endpoint(600,20,36),null);
+});
+
+test('tail holds but does not advance a qualified near frame, invent one, or count as quiet',()=>{
+  const endpoint=(sequence,quiet=3)=>{
+    const timing=new AnswerLatency();timing.started('u');let now=0;
+    for(const kind of [...sequence,...Array(quiet).fill('quiet')])timing.capture(now+=20,kind);
+    timing.completed('u',now);timing.reply();return timing.status().nearAsrMs;
+  };
+  const n=Array(3).fill('near'),tails=n=>Array(n).fill('tail');
+  for(let len=1;len<=4;len++)assert.equal(endpoint([...n,...tails(len)]),(len+3)*20);
+  assert.equal(endpoint([...n,...tails(5)]),null);
+  assert.equal(endpoint(['near','near','tail','near']),null);
+  assert.equal(endpoint([...n,'tail'],2),null);
+  assert.equal(endpoint([...n,'tail','unknown']),null);
 });
 
 test('大包先交付第一帧；逐字节和整包、尾样本、自然停顿的结果完全一致',t=>{

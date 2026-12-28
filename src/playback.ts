@@ -9,11 +9,12 @@ import type {Observation} from './local-speech.ts';
 // one ordered, identified ASR start/completion to a fresh synthesis start.
 // Packet-to-play is independent: require that reply's own full-frame receipt.
 export class AnswerLatency {
-  private listening?:{item:string;end?:number;near?:number;disabled?:boolean};
+  private listening?:{item:string;end?:number;near?:number};
   private last=-Infinity;
   private run=0;
   private near?:number;
   private quiet=0;
+  private tail=0;
   private seen=new Set<string>();
   private exhausted=false;
   private generation=0;
@@ -21,9 +22,10 @@ export class AnswerLatency {
   private packetPlayed:number|null=null;
   private packetVoiced:number|null=null;
   private nearVoiced:number|null=null;
+  private nearAsr:number|null=null;
 
   status() {return {asrPacketMs:this.asrPacket,packetPlayedMs:this.packetPlayed,
-    packetVoicedMs:this.packetVoiced,nearVoicedMs:this.nearVoiced};}
+    packetVoicedMs:this.packetVoiced,nearVoicedMs:this.nearVoiced,nearAsrMs:this.nearAsr};}
 
   started(item:string) {
     if (item && this.listening?.item===item && this.listening.end===undefined) return 'duplicate';
@@ -41,34 +43,37 @@ export class AnswerLatency {
     else {
       this.listening.end=now;
       // A last observed local frame, not an inferred end of the utterance.
-      if (!this.listening.disabled && this.quiet>=3 && this.near!==undefined &&
-          now-this.near<=240 && now-this.last<=35) this.listening.near=this.near;
+      if (this.quiet>=3 && this.near!==undefined &&
+          now-this.near<=2500 && now-this.last<=35) this.listening.near=this.near;
     }
   }
   duplicateEnd(item:string) {return !!item && this.listening?.item===item && this.listening.end!==undefined;}
-  disableNear() {if (this.listening) this.listening.disabled=true;}
   capture(now:number,kind:Observation) {
-    if (!this.listening || this.listening.disabled || this.listening.end!==undefined) return;
-    // Only contiguous frames; uncertain energy, residual playback, or a gap
-    // cannot be bridged. Requalify with three distinct strong voiced frames.
+    if (!this.listening || this.listening.end!==undefined) return;
+    // A short non-quiet tail holds a qualified timestamp but never advances it.
+    // Unknown/residual frames and gaps break the chain unconditionally.
     if (kind==='unknown' || now-this.last>35 || now-this.last<10) {
-      this.near=undefined;this.run=this.quiet=0;
+      this.near=undefined;this.run=this.quiet=this.tail=0;
     }
     this.last=now;
     if (kind==='near') {
-      this.quiet=0;this.near=++this.run>=3?now:undefined;
-    } else if (kind==='quiet') {this.run=0;this.quiet++;}
+      this.quiet=this.tail=0;this.near=++this.run>=3?now:undefined;
+    } else if (kind==='tail') {
+      this.run=this.quiet=0;
+      if (this.near!==undefined && ++this.tail>4) this.near=undefined;
+    } else if (kind==='quiet') {this.run=this.tail=0;this.quiet++;}
   }
-  discard() {this.listening=undefined;this.near=undefined;this.last=-Infinity;this.run=this.quiet=0;}
+  discard() {this.listening=undefined;this.near=undefined;this.last=-Infinity;this.run=this.quiet=this.tail=0;}
   reset(keepUtterance=false) {this.generation++;if (!keepUtterance) this.discard();}
 
-  failed() {this.reset();this.asrPacket=this.packetPlayed=this.packetVoiced=this.nearVoiced=null;}
+  failed() {this.reset();this.asrPacket=this.packetPlayed=this.packetVoiced=this.nearVoiced=this.nearAsr=null;}
 
   reply() {
     const end=this.listening?.end,near=this.listening?.near;
     this.discard();
     const generation=++this.generation;
     this.asrPacket=this.packetPlayed=this.packetVoiced=this.nearVoiced=null;
+    this.nearAsr=end!==undefined && near!==undefined ? Math.round(end-near) : null;
     let packet:number|undefined;
     return {
       paired:end!==undefined,

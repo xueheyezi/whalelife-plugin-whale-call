@@ -152,6 +152,7 @@ function snapshot(media) {
     localDuckMs:voice?.localDuckMs,localAsrMs:voice?.localAsrMs,
     asrPacketMs:voice?.asrPacketMs,packetPlayedMs:voice?.packetPlayedMs,
     packetVoicedMs:voice?.packetVoicedMs,nearVoicedMs:voice?.nearVoicedMs,
+    nearAsrMs:voice?.nearAsrMs,localDiag:voice?.localDiag,
     acknowledgments:voice?.acknowledgments,evaluating:voice?.evaluating,
     interruptions:voice?.interruptions,connectMs:voice?.connectMs,firstPacketMs:voice?.firstPacketMs,
     dropped:voice?.dropped,uploaded:voice?.uploaded,bufferedMs:voice?.bufferedMs,
@@ -201,7 +202,8 @@ async function main(){
     process.stdin.once('error',stop);
   }
   process.once('SIGINT',stop);
-  const report=data=>console.log(JSON.stringify(data));
+  const report=({localDiag,...data})=>console.log(JSON.stringify(!hosted && data.phase==='finished' ?
+    {...data,localDiag} : data));
   try {
     report({phase:'preparing'});
     let call;

@@ -96,10 +96,24 @@ test('接续分段仅转发同名有限整数或 null，不泄露嵌套输入',a
   const {desk,panels}=fixture();desk.act('deskVoice',desk.status().revision);await tick();
   const p=panels[0];p.report('panel-ready');p.report(JSON.stringify(ready));p.report('dialogue-started');
   p.report(JSON.stringify({phase:'finished',reason:'limit',played:5,interruptions:1,localDuckMs:0,
-    localAsrMs:null,asrPacketMs:{raw:key},packetPlayedMs:120001,nearVoicedMs:null,packetVoicedMs:20,other:key}));
+    localAsrMs:null,asrPacketMs:{raw:key},packetPlayedMs:120001,nearVoicedMs:null,nearAsrMs:1200,
+    localDiag:{frames:8,nullReason:'ok',raw:key},packetVoicedMs:20,other:key}));
   assert.deepEqual(desk.status().desk.result,{played:5,interruptions:1,localDuckMs:0,localAsrMs:null,
-    nearVoicedMs:null,packetVoicedMs:20});
+    nearVoicedMs:null,nearAsrMs:1200,packetVoicedMs:20});
   redacted(desk.status());p.close();
+});
+
+test('manual desk exposes only a bounded integer or null for the near-to-ASR estimate',async()=>{
+  for(const value of [null,0,120000,-1,120001,1.25,true,'600',{raw:key}]) {
+    const {desk,panels}=fixture();desk.act('deskVoice',desk.status().revision);await tick();
+    const p=panels[0];p.report('panel-ready');
+    p.report(JSON.stringify({phase:'finished',reason:'limit',played:0,interruptions:0,nearAsrMs:value,
+      localDiag:{frames:9,raw:key}}));
+    const result=desk.status().desk.result;
+    assert.deepEqual(result,[null,0,120000].includes(value)?{played:0,interruptions:0,nearAsrMs:value}:
+      {played:0,interruptions:0});
+    redacted(result);p.close();await tick();
+  }
 });
 
 test('核对中停用不会迟到开窗；演练不读取人格，网页停止和宿主停用都撤销未开始的小窗',async()=>{

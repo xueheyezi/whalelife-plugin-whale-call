@@ -34,6 +34,9 @@ class CallPanel(unittest.TestCase):
         output = io.StringIO()
         healthy = dict(speaker="ready", mic="ready", stable=True,
                        otherCapture=False, otherPlayback=False)
+        diag = dict(frames=9,noRef=0,inhibited=True,echo=-1,quiet=3,rough="7",harmonic=2**53,
+                    weak=0.5,strong=4,attack={},activations=1,duckedFrames=2,floor=32769,
+                    maxRms=32768,nullReason="ok",private="raw-child-output")
 
         class Child:
             def __init__(self, cmd, **kwargs):
@@ -51,9 +54,12 @@ class CallPanel(unittest.TestCase):
                     self.stdout.write(json.dumps(dict(phase="finished",reason="route",played=21,
                         interruptions=1,firstPacketMs=180,playbackP95Ms=79,private="raw-child-output",
                         localDuckMs=64,localAsrMs=None,asrPacketMs=180,packetPlayedMs=24,packetVoicedMs=26,nearVoicedMs=None,
+                        nearAsrMs=600,localDiag=diag,
                         lastCut=dict(source="speech",clearMs=0,resumeMs=42,text="raw-child-output"))).encode()+b'\n')
                 else:
-                    self.stdout.write(b'{"phase":"finished","reason":"route","played":21,"interruptions":1,"connectMs":100,"firstPacketMs":180,"playbackP95Ms":79,"clearAckMs":4,"localDuckMs":64,"asrPacketMs":180,"packetPlayedMs":24}\n')
+                    self.stdout.write(json.dumps(dict(phase="finished",reason="route",played=21,interruptions=1,
+                        connectMs=100,firstPacketMs=180,playbackP95Ms=79,clearAckMs=4,localDuckMs=64,
+                        asrPacketMs=180,packetPlayedMs=24,nearAsrMs=600,localDiag=diag)).encode()+b'\n')
                 self.stdout.seek(0)
 
             def poll(self):
@@ -210,17 +216,23 @@ class CallPanel(unittest.TestCase):
             if cloud:
                 self.assertIn("估计开口→本机压低送出 64 ms",panel["message"]["text"])
                 self.assertIn("首包→本机已播 24 ms",panel["message"]["text"])
+                self.assertIn("估计近端末个语音帧→识别完成 600 ms",panel["message"]["text"])
             self.assertIn("已停止",panel["indicator"]["text"])
             self.assertEqual(sum("scripts/manual-voice.mjs" in proc.cmd for proc in children),1)
         self.assertNotIn(KEY, output.getvalue())
         self.assertNotIn(KEY, str([proc.cmd for proc in children]))
+        self.assertNotIn("raw-child-output",output.getvalue())
+        summary=next(json.loads(s) for s in output.getvalue().splitlines() if '"finished"' in s)
         if hosted:
             for marker in (PRESET["name"],PRESET["style"],"raw-child-output","raw-private-route"):
                 self.assertNotIn(marker,output.getvalue())
-            summary=next(json.loads(s) for s in output.getvalue().splitlines() if '"finished"' in s)
             self.assertEqual(summary,dict(phase="finished",reason="route",played=21,interruptions=1,
                                          firstPacketMs=180,localDuckMs=64,localAsrMs=None,asrPacketMs=180,packetPlayedMs=24,packetVoicedMs=26,nearVoicedMs=None,
-                                         lastCut=dict(clearMs=0,resumeMs=42)))
+                                         nearAsrMs=600,lastCut=dict(clearMs=0,resumeMs=42)))
+        else:
+            self.assertEqual(summary["localDiag"],dict(frames=9,noRef=0,quiet=3,strong=4,activations=1,
+                                                      duckedFrames=2,maxRms=32768,nullReason="ok"))
+            self.assertEqual(summary["nearAsrMs"],600)
 
     def test_probe_does_not_launch_qq_monitor_or_media(self):
         self.exercise("--probe")

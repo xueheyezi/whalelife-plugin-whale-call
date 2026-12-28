@@ -23,12 +23,13 @@ export type VoiceState={
   peakBufferedMs:number; pressure?:'upload'|'queue'|'playback'|'history';
   replyPlayedMs:number; lastCut?:Cut;
   localDuckMs:number|null; localAsrMs:number|null; asrPacketMs:number|null; packetPlayedMs:number|null;
-  packetVoicedMs:number|null; nearVoicedMs:number|null;
+  packetVoicedMs:number|null; nearVoicedMs:number|null; nearAsrMs:number|null;
+  localDiag?:ReturnType<LocalSpeech['diag']>;
   issue?:'timeout'|'protocol'|'backlog'|ReturnType<typeof handshakeIssue>|ReturnType<typeof serviceIssue>;
   delivery?:Delivery; evaluating?:boolean; acknowledgments?:number;
 };
 export const voiceState=(phase:Phase):VoiceState=>({
-  localDuckMs:null,localAsrMs:null,asrPacketMs:null,packetPlayedMs:null,packetVoicedMs:null,nearVoicedMs:null,
+  localDuckMs:null,localAsrMs:null,asrPacketMs:null,packetPlayedMs:null,packetVoicedMs:null,nearVoicedMs:null,nearAsrMs:null,
   phase, active:false, uploaded:0, dropped:0, bufferedMs:0, peakBufferedMs:0, replyPlayedMs:0, interruptions:0, firstPacketMs:null, connectMs:null,
 });
 
@@ -126,8 +127,11 @@ export class Realtime {
   }
 
   status():VoiceState {
-    return {...this.state,...this.progress.status(),...this.local?.status(),...this.latency.status(),bufferedMs:this.output.length*frameMs,
+    const state:VoiceState={...this.state,...this.progress.status(),...this.local?.status(),...this.latency.status(),bufferedMs:this.output.length*frameMs,
       delivery:{...(this.config.delivery??defaults)},...this.overlap?.stats()};
+    // Opt-in local reader only: ordinary host JSON and object spreads omit it.
+    if (this.local) Object.defineProperty(state,'localDiag',{value:this.local.diag()});
+    return state;
   }
 
   start() {
@@ -352,7 +356,6 @@ export class Realtime {
       this.endOfSpeech=undefined;
       this.local?.started(performance.now(),identified);
       if (this.overlap && (this.turn || this.output.length || this.out.pending())) {
-        if (this.local?.status().localAsrMs==null) this.latency.disableNear();
         this.overlap.begin(id(msg.item_id));
         return;
       }
