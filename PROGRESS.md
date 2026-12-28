@@ -1,5 +1,27 @@
 # 鲸语开发记录
 
+## 2026-12-28 · 诊断补齐与两轮普通 QQ 实机定位（`feat/live-diag`）
+
+**已定位真实 QQ 通话中提前降音失效与接话偏慢的根因。** 在 `feat/live-diag` 上补齐非隐私本机检测/聆听诊断计数，修复 `nearVoicedMs` 统计盲区并新增 `nearAsrMs`（估计近端末个语音帧→识别完成），随后通过普通 QQ 独立测试号与独立小窗完成两轮 30 秒平衡模式（`vivi`）实机对照。未保存密钥、录音或通话转写，未部署正式宿主。
+
+- **非隐私诊断与统计修复**　为 `LocalSpeech` 与 `AnswerLatency` 新增非隐私计数摘要（`localDiag`、`nearDiag`），仅在独立测试小窗结束摘要中经白名单输出，托管模式与 `ManualDesk` 严格剥离。移除 `src/realtime.ts` 中 `localAsrMs == null` 误禁用 `nearVoicedMs` 的逻辑；将云端自动判停的静默等待上限由 240 ms 放宽至 2500 ms，并支持最长 4 帧（80 ms）的句尾衰减帧（`tail`）；由 `src/media.ts` 传递真实媒体序号缺口标志 `seqGap`，在连续序号下容忍 Windows WASAPI/管道并包到达抖动（`dt <= 120 ms`）。
+- **第一轮实测（手机免提外放，提交 `4d28872`）**　发播 448/448 帧，打断 0 次，`asrPacketMs = 387 ms`，`packetVoicedMs = 76 ms`，`nearAsrMs` 与 `nearVoicedMs` 均为留空。`localDiag` 记录 `frames: 453, echo: 19, quiet: 434, maxRms: 4, floor: 12, activations: 0, nullReason: "never"`。证实手机 QQ 免提外放时，手机端半双工降噪会在远端播放期间将手机上行麦克风压制至近似静音（`maxRms = 4`，约 −78 dBFS），PC 端无法收到近端人声。
+- **第二轮实测（手机听筒贴耳，提交 `a86edde`）**　建连 197 ms，收音 1502 帧，上行 1491 帧，丢帧 0，缺帧 0，发播 609 帧、完整回执 605 帧，本机播放回执 P95 为 77 ms，待播峰值 6880 ms；记录 1 次语音打断（待播 1700 ms、判定 112 ms、清空 5 ms、接续 3920 ms）。切换听筒贴耳后 `localDiag` 记录 `frames: 612, echo: 45, quiet: 518, rough: 2, harmonic: 7, weak: 0, strong: 40, attack: 0, activations: 1, duckedFrames: 48, maxRms: 5982, floor: 12, nullReason: "ok"`（近端信号较免提提升约 1500 倍）；`nearDiag` 记录 `frames: 177, near: 60, tail: 8, quiet: 92, unknown: 17, minDtMs: 8, maxDtMs: 31, afterNearMs: 1229, maxRms: 5498, reason: "ok"`，验证了 Windows 管道到达间隔 8 至 31 ms 的抖动与 8 帧句尾衰减。
+
+### 听筒贴耳实测本机分段延迟瀑布
+
+| 分段指标 | 本次实测 | 占比 / 说明 |
+| --- | ---: | --- |
+| 估计开口→本机压低送出（`localDuckMs`） | 82 ms | 较云端开口通知（`localAsrMs = 908 ms`）提前 826 ms |
+| 估计近端末个语音帧→识别完成（`nearAsrMs`） | 1229 ms | 占本机侧总等待 71.7%，头号瓶颈（云端自动判停） |
+| 本轮识别完成→首包（`asrPacketMs`） | 426 ms | 占本机侧总等待 24.8%（网络传输 + 模型首包生成） |
+| 首包→本机有声帧回执（`packetVoicedMs`） | 59 ms | 占本机侧总等待 3.4%（`packetPlayedMs = 59 ms`，起音即有声） |
+| 估计近端末个语音帧→本机有声回执（`nearVoicedMs`） | 1715 ms | 不含手机↔QQ VoIP 双向传输与手机侧播放缓冲 |
+
+**听感与架构结论**　听筒贴耳下手机端可听出旧回复被压低，但受 QQ VoIP 双向转发与缓冲影响仍非瞬时停播，新回答与打断后接话体感依然偏慢（约 2 秒级）。PC 侧重采样与播放链路已压至 59 ms，继续在 QQ 通道内微调收益有限；下一步保留普通 QQ 手动代码，先用无 QQ 的低成本合成短句验证豆包 `input_audio_buffer.commit` 主动判停的真实协议行为与提速幅度，再推进网页/PWA 直连本地插件的低延迟实时语音方案（方案 A）。
+
+**合并前回归验收**　`npm run check`、`npm run build`（`dist/whale-call` 57 个文件 SHA-256 逐项比对 0 偏差）、9 项隐藏小窗交互测试、本机 A/B 线路与预设只读预检、离线基准（`bench:audio` 处理中位数 0.298 ms，`bench:realtime` 及其 `--balanced` 各 100 轮 0 上行丢帧）全部通过；Node 26.13.0 与 Node 24.24.0 均通过 196 项项目测试和 17 项上游 Windows 测试，0 失败、0 跳过。
+
 ## 2026-12-28 · v0.10.0 普通 QQ 手机插话复测
 
 **新回答起音自然完整（无吞字或破音），但抢话停播仍偏晚、听不出提前变小声，接话速度与上轮接近。** 使用独立小窗、平衡模式（`vivi`）与普通 QQ 手动接听。单次 30 秒达到上限正常结束，无上行丢帧或媒体缺帧，小窗与语音进程均正常退出。未保存密钥、录音或通话转写。
