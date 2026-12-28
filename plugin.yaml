@@ -1,7 +1,7 @@
 id: whale-call
 name: 鲸语 · WhaleCall
-version: 0.10.0
-description: QQ 实时语音对话，支持普通 QQ 手动接听小窗或绑定好友的独立通话桥。可检查音频线路、调整声音、区分附和与插话。默认关闭。
+version: 0.11.0
+description: 低延迟实时语音对话插件，支持浏览器/手机 PWA 直连（含双向通话记忆）、普通 QQ 手动小窗及独立通话桥。默认关闭。
 apiVersion: "1.0.0"
 depends: [web, sessions, personas, memory]
 sub: []

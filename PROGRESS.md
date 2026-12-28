@@ -1,5 +1,23 @@
 # 鲸语开发记录
 
+## 2026-12-28 · 第十二阶段 v0.11.0 · WhaleLife 宿主直连集成、双向通话记忆与大肥鱼动效视觉
+
+**方案 A（WhaleCall Direct）第 3 步全部完成并通过双版本全量回归，正式升级本地版本至 `v0.11.0`。** 本轮在隔离的 WhaleLife 0.1.1 宿主、真实 `MemoryEngine`、回环模拟豆包服务与无头 Chrome 环境下完成端到端验收；未触碰正式 WhaleLife 安装目录、未读取真实账号或正式聊天记录，未发起真实云端付费请求。
+
+- **3A 双向通话记忆与直连宿主核心（提交 `5418588`）**
+  - `web-call/app.js` 在单轮音频完整播空且服务端回到 `listening` 后上报 `{ type: 'played', turnId }`；`src/direct-session.ts` 新增 `markPlayed(turnId)`，严守记忆安全边界：仅当同轮同时具备经 `excerpt()` 过滤的有效用户转写、匹配 `(question_id, response_id)` 且不含括号旁白的助手回复文本、无错结束且确实向音频输出发送过非零音频、匹配 `turnId` 的完整播放确认，且未发生打断/停止/错误时，才触发一次记忆保存；重复或过期回执无效，打断或停止立即撤销草稿。
+  - `src/direct-server.ts` 新增可取消的 `prepareSession(signal)` 钩子：每次在浏览器点击开始通话前实时核验人格与会话历史授权并拉取最新上下文，断连、停止或停服时立即中止且绝不发起云端连接。
+  - 新增 `src/direct-persona.ts`（`parseDirectConfig`、`recentDirectChats`、`DirectPersonaPlan`）与 `src/direct-host.ts`（`DirectHost`）：`data/direct.json` 默认关闭，支持绑定 `(sessionId, personaId, matchName)` 精确核对，可选读取绑定会话最新连续人格版本下的网页与 QQ 近期文字聊天（0 至 5 轮），串行读写专属私有通话文档（保留近 4 轮），并支持独立开关 `shareWithChat` 经 `recordExperience` 写回共享记忆以衔接文字聊天。
+- **3B WhaleLife 宿主设置页接入与隔离宿主端到端测试（提交 `d032ca3`）**
+  - `index.ts` 实现 `call.json`、`manual.json`、`direct.json` 三模式严格互斥，直连模式须配有效 `realtime.json` / `realtime.key`；插件停用时等待 `DirectHost.close()` 完成云端关闭确认并释放端口。
+  - 新增独立受限配对端点 `POST /plugins/whale-call/direct-pairing`（仅在服务运行时按需返回临时配对信息，要求 `X-Whale-Call: control` 且无正文）；`state` 与 `action` 响应绝不含配对令牌、API Key 或聊天正文。
+  - `page.html` 新增 `#direct` 直连控制卡：展示绑定人格、端口、时长上限、手机 HTTPS 状态、记忆授权与实时计数、启动前声音微调、资料与计费二次确认、按需打开本机通话页 / 复制手机链接与配对码、停止服务及最近一次通话关闭确认与分段时延摘要。
+- **大肥鱼拟人主题日/夜视觉与眨眼动嘴动画（提交 `84fe1e0`、`2e81cb3`）**
+  - 升级戴耳麦大肥鱼高清 PNG 图标与日/夜双主题海洋背景（`day.webp`、`night.webp`），同步设置页头部图标；新增 `web-call/face.js` 实现静息自然眨眼、跟随本地真实语音播放的唇形同步动画及中断/减弱动态立即闭合，通过无头 Chrome 与时钟专项测试。
+- **v0.11.0 合并前双版本全量回归验收**
+  - `npm run check`、`npm run build`（`dist/whale-call · 0.11.0`，75 个构建产物文件 SHA-256 逐项比对 0 偏差）、17 项 Python 小窗测试（`manual-panel` 11 项 + `direct-panel` 6 项）全部通过。
+  - Node 26.13.0 与 Node 24.24.0 各通过 **252 项项目测试**（含真实隔离 WhaleLife 宿主 + `MemoryEngine` 跨通话记忆闭环、320px/390px 真实无头 Chrome 端到端与 0 控制台错误、立绘眨眼动嘴测试）和 **17 项上游 Windows 测试**，0 失败、0 跳过。
+
 ## 2026-12-28 · 方案 A 第 2 步：手机竖屏 PWA、HTTPS 远程隧道直连与移动端弱网保护（`feat/mobile-pwa`）
 
 **手机端通过 Tailscale Serve HTTPS 完成约 12 分钟 Wi-Fi 与 4G/5G 实机通话测试，用户确认效果良好。** 服务端始终仅监听本机回环 `127.0.0.1`，通过显式受控的 `publicOrigin` 兼容独立 HTTPS 反向代理，未开放 `0.0.0.0` 或明文 HTTP。密钥仅留在本机后端内存，未保存录音或转写。
