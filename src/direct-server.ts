@@ -10,19 +10,22 @@ import WebSocket,{WebSocketServer,type RawData} from 'ws';
 import {defaults,delivery,type Delivery} from './delivery.ts';
 import type {SeedOptions} from './seed.ts';
 import {DirectSession,type DirectEvent,type DirectMetrics} from './direct-session.ts';
+import type {Pair} from './persona.ts';
 
 export type EotMode='server'|'client';
 export type DirectStatus={
   phase:'connected'|'calling'|'idle'|'ended';
   reason?:string; closed?:boolean; metrics?:DirectMetrics;
 };
+export type PreparedDirect={instructions?:string;remember?:(pair:Pair)=>void;delivery?:Delivery};
 type Packet=Record<string,unknown>;
-type Asset='index.html'|'app.js'|'worklet.js'|'styles.css'|'manifest.webmanifest'|'icon.svg'|'icon-192.png'|'icon-512.png'|'apple-touch-icon.png';
+type Asset='index.html'|'app.js'|'worklet.js'|'styles.css'|'manifest.webmanifest'|'icon.svg'|'icon-192.png'|'icon-512.png'|'apple-touch-icon.png'|'day.webp'|'night.webp';
 export type DirectServerOptions={
   model:SeedOptions; instructions?:string; personaName:string; staticDir:string;
   host?:'127.0.0.1'|'localhost'|'::1'; port?:number; maxSeconds?:number; idleMs?:number;
   allowedOrigins?:readonly string[]; eotMode?:EotMode; bargeIn?:boolean;
   publicOrigin?:string;
+  prepareSession?:(signal:AbortSignal)=>Promise<PreparedDirect|undefined>;
   onStatus?:(status:DirectStatus)=>void;
   // In-memory static assets for deterministic tests; production uses staticDir.
   readAsset?:(name:Asset)=>Promise<Buffer|string>;
@@ -30,6 +33,7 @@ export type DirectServerOptions={
 type Client={
   socket:WebSocket; authenticated:boolean; authTimer?:NodeJS.Timeout; idleTimer?:NodeJS.Timeout;
   limitTimer?:NodeJS.Timeout; eotMode:EotMode; bargeIn:boolean; session?:DirectSession;
+  preparing?:AbortController;
   finishing:boolean; done?:Promise<void>;
 };
 
@@ -38,6 +42,8 @@ const assets:Record<string,{file:Asset;mime:string}>={
   '/app.js':{file:'app.js',mime:'text/javascript; charset=utf-8'},
   '/worklet.js':{file:'worklet.js',mime:'text/javascript; charset=utf-8'},
   '/styles.css':{file:'styles.css',mime:'text/css; charset=utf-8'},
+  '/day.webp':{file:'day.webp',mime:'image/webp'},
+  '/night.webp':{file:'night.webp',mime:'image/webp'},
   '/manifest.webmanifest':{file:'manifest.webmanifest',mime:'application/manifest+json;charset=utf-8'},
   '/icon.svg':{file:'icon.svg',mime:'image/svg+xml;charset=utf-8'},
   '/icon-192.png':{file:'icon-192.png',mime:'image/png'},
@@ -202,7 +208,7 @@ export class DirectServer {
     try{client.socket.send(Buffer.isBuffer(data)?data:JSON.stringify(data));return true;}
     catch{void this.finish(client,'disconnect');return false;}
   }
-  private deny(client:Client,reason:'auth'|'busy'|'protocol'){
+  private deny(client:Client,reason:'auth'|'busy'|'protocol'|'persona'){
     this.send(client,{type:'error',reason});
     void this.finish(client,reason,false);
     client.socket.close(1008);
@@ -263,11 +269,32 @@ export class DirectServer {
     }else if(!client.finishing)this.send(client,{type:'event',...event,metrics:client.session?.metrics()});
   }
   private audio(client:Client,turnId:number,pcm:Buffer){
-    if(client.finishing)return;
-    if(client.socket.bufferedAmount>512*1024){void this.finish(client,'backlog');return;}
+    if(client.finishing)return false;
+    if(client.socket.bufferedAmount>512*1024){void this.finish(client,'backlog');return false;}
     const frame=Buffer.allocUnsafe(4+pcm.length);
     frame.writeUInt32LE(turnId,0);pcm.copy(frame,4);
-    this.send(client,frame);
+    return this.send(client,frame);
+  }
+  private async startSession(client:Client){
+    const job=client.preparing=new AbortController();
+    this.refreshIdle(client);
+    client.limitTimer=setTimeout(()=>{void this.finish(client,'limit');},this.maxSeconds*1000);
+    client.limitTimer.unref();this.report({phase:'calling'});
+    try{
+      const prepared:PreparedDirect|undefined=this.opts.prepareSession?await this.opts.prepareSession(job.signal):
+        {instructions:this.opts.instructions};
+      if(job.signal.aborted||client.finishing||this.closing||this.active!==client)return;
+      if(!prepared || (prepared.instructions!==undefined&&typeof prepared.instructions!=='string')||
+         (prepared.remember!==undefined&&typeof prepared.remember!=='function')){
+        this.deny(client,'persona');return;
+      }
+      const model=prepared.delivery===undefined?this.opts.model:{...this.opts.model,delivery:delivery(prepared.delivery)};
+      client.session=new DirectSession({model,instructions:prepared.instructions,remember:prepared.remember,
+        onEvent:event=>this.event(client,event),onAudio:(id,pcm)=>this.audio(client,id,pcm)});
+      client.session.start();
+    }catch{
+      if(!job.signal.aborted&&!client.finishing&&this.active===client)this.deny(client,'persona');
+    }
   }
   private command(client:Client,msg:Packet){
     switch(msg.type){
@@ -276,12 +303,8 @@ export class DirectServer {
         this.refreshIdle(client);this.send(client,{type:'pong'});return;
       case 'start':
         if(!this.config(client,msg))break;
-        if(client.session){this.send(client,{type:'error',reason:'busy'});return;}
-        this.refreshIdle(client);
-        client.session=new DirectSession({model:this.opts.model,instructions:this.opts.instructions,
-          onEvent:event=>this.event(client,event),onAudio:(id,pcm)=>this.audio(client,id,pcm)});
-        client.limitTimer=setTimeout(()=>{void this.finish(client,'limit');},this.maxSeconds*1000);
-        client.limitTimer.unref();this.report({phase:'calling'});client.session.start();return;
+        if(client.session||client.preparing){this.send(client,{type:'error',reason:'busy'});return;}
+        void this.startSession(client);return;
       case 'config':
         if(!this.config(client,msg))break;
         this.refreshIdle(client);this.send(client,{type:'config',eotMode:client.eotMode,bargeIn:client.bargeIn});return;
@@ -293,6 +316,9 @@ export class DirectServer {
         this.refreshIdle(client);
         if(msg.source!=='barge_in'||client.bargeIn)client.session?.interrupt(msg.source==='barge_in'?'barge_in':'manual');
         return;
+      case 'played':
+        if(!exact(msg,['type','turnId'])||Object.keys(msg).length!==2||!uint(msg.turnId,1,0xffffffff))break;
+        this.refreshIdle(client);client.session?.markPlayed(msg.turnId);return;
       case 'stop':
         if(!exact(msg,['type']))break;
         void this.finish(client,'user');return;
@@ -302,6 +328,7 @@ export class DirectServer {
   private finish(client:Client,reason:string,notify=true):Promise<void>{
     if(client.finishing)return client.done??Promise.resolve();
     client.finishing=true;clearTimeout(client.authTimer);clearTimeout(client.idleTimer);clearTimeout(client.limitTimer);
+    client.preparing?.abort();
     client.done=(async()=>{
       const session=client.session;
       session?.stop();

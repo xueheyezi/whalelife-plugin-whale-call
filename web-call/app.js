@@ -108,6 +108,21 @@ if(typeof window!=='undefined')(()=>{
   if(!securePage)token='';
   let canPair=validPairing(token);
   const $=id=>document.getElementById(id);
+  const scheme=window.matchMedia('(prefers-color-scheme: dark)');
+  const theme=$('theme');
+  function paint(dark){
+    $('whaleCall').dataset.theme=dark?'night':'day';
+    $('themeColor').content=dark?'#0e1832':'#edf6ff';
+    theme.title=dark?'切换到日间模式':'切换到夜间模式';
+    theme.setAttribute('aria-label',theme.title);
+  }
+  const followTheme=()=>paint(scheme.matches);
+  followTheme();
+  scheme.addEventListener?.('change',followTheme);
+  theme.addEventListener('click',()=>{
+    scheme.removeEventListener?.('change',followTheme);
+    paint($('whaleCall').dataset.theme!=='night');
+  });
   const ui={orb:$('orb'),persona:$('persona'),state:$('state'),hint:$('hint'),clock:$('clock'),
     level:$('level'),start:$('start'),hangup:$('hangup'),mute:$('mute'),interrupt:$('interrupt'),
     commit:$('commit'),eot:$('eot'),barge:$('barge'),summary:$('summary'),
@@ -131,7 +146,7 @@ if(typeof window!=='undefined')(()=>{
   const reasons={user:'已手动结束',limit:'已到时间上限',idle:'连接闲置超时',closed:'本机服务已关闭',
     timeout:'语音服务等待超时',auth:'授权验证失败',busy:'已有网页正在使用',network:'连接已中断',
     disconnect:'连接已中断',permission:'服务权限不足',rate:'服务限流',speaker:'声音不可用',
-    service:'语音服务异常',server:'语音服务异常',protocol:'通话协议异常',backlog:'音频积压',
+    service:'语音服务异常',server:'语音服务异常',protocol:'通话协议异常',backlog:'音频积压',persona:'无法核对通话人格或历史授权',
     request:'服务请求无效',stopped:'通话已停止'};
   const safeMs=n=>typeof n==='number'&&Number.isSafeInteger(n)&&n>=-120000&&n<=120000;
   function showTiming(name,value){
@@ -157,7 +172,7 @@ if(typeof window!=='undefined')(()=>{
     ui.hangup.disabled=!(callActive||['preparing','connecting'].includes(phase))||ending;
     ui.mute.disabled=ui.interrupt.disabled=!callActive||ending;
     ui.commit.disabled=!callActive||ending||muted||vad.committed;
-    ui.mute.textContent=muted?'取消静音':'静音';
+    $('muteLabel').textContent=muted?'取消静音':'静音';
     ui.mute.setAttribute('aria-pressed',String(muted));
     ui.state.textContent=stateNames[phase]??stateNames.offline;
     ui.orb.dataset.state=phase;
@@ -175,6 +190,7 @@ if(typeof window!=='undefined')(()=>{
   function profile(){
     const prebufferMs=Number(ui.buffer.value);
     ui.bufferState.textContent='当前 '+prebufferMs+' ms';
+    ui.bufferState.className='sr-only';
     media?.playout?.port.postMessage({type:'profile',prebufferMs});
   }
   function releaseWake(){
@@ -283,7 +299,10 @@ if(typeof window!=='undefined')(()=>{
       return;
     }
     if(message.type==='jitter'){
-      if([40,80,120].includes(message.prebufferMs))ui.bufferState.textContent='当前 '+message.prebufferMs+' ms（网络波动，自动增加）';
+      if([40,80,120].includes(message.prebufferMs)){
+        ui.bufferState.textContent='网络波动，缓冲已自动增至 '+message.prebufferMs+' ms';
+        ui.bufferState.className='';
+      }
       return;
     }
     if(message.turnId<minTurn||message.turnId!==currentTurn)return;
@@ -292,7 +311,11 @@ if(typeof window!=='undefined')(()=>{
       if(speechEndAt!==null)showTiming('firstAudio',Math.round(performance.now()-speechEndAt));
       state('speaking','听得到声音时，可以直接插话。');
     }else if(message.type==='drained'){
-      playing=replyPending=false;if(!serverSpeaking)state('listening','回复已播完，轮到你说。');
+      playing=replyPending=false;
+      if(!serverSpeaking){
+        if(message.turnId>0)json({type:'played',turnId:message.turnId});
+        state('listening','回复已播完，轮到你说。');
+      }
     }else if(message.type==='overflow'){hangup('本机播放缓冲已满');}
   }
   function incomingAudio(buffer){
@@ -313,7 +336,7 @@ if(typeof window!=='undefined')(()=>{
     if(message.kind==='ready'&&phase==='connecting'){
       callActive=true;currentTurn=turn;minTurn=turn;
       if(timing.connect===null&&startSent!==null)showTiming('connect',Math.round(performance.now()-startSent));
-      state('listening','说话即可；点击静音会持续发送无声帧。');
+      state('listening','可以说话啦，静音时只发送无声帧。');
       visibility();
       return;
     }
@@ -369,7 +392,7 @@ if(typeof window!=='undefined')(()=>{
           authReady=true;clearTimeout(deadline);pairing=null;
           if(typeof msg.personaName==='string'&&msg.personaName.length<=80)ui.persona.textContent=msg.personaName;
           if(Number.isInteger(msg.maxSeconds)&&msg.maxSeconds>=10&&msg.maxSeconds<=600)maxSeconds=msg.maxSeconds;
-          if(phase==='pairing'||phase==='offline'){ui.eot.value=msg.eotMode==='client'?'450':'server';state('ready','配对成功。开始前请确认浏览器的麦克风权限及可能费用。');}
+          if(phase==='pairing'||phase==='offline'){ui.eot.value=msg.eotMode==='client'?'450':'server';state('ready','配对成功，随时可以开始聊天。');}
           pingAt=performance.now();json({type:'ping'},s);
           resolve();return;
         }
@@ -487,5 +510,5 @@ if(typeof window!=='undefined')(()=>{
   document.addEventListener('visibilitychange',visibility);
   window.addEventListener('pagehide',unload);window.addEventListener('beforeunload',unload);
   if(canPair){state('pairing','正在与本机小窗配对。');void openSocket().catch(()=>{if(phase==='pairing')state('offline','配对失败。请从本机小窗重新打开或点击开始。');});}
-  else state('offline',securePage?'请输入电脑小窗提供的配对码或完整链接。':'远程通话必须使用 HTTPS。');
+  else state('offline',securePage?'使用电脑小窗里的配对码连接。':'远程通话必须使用 HTTPS。');
 })();

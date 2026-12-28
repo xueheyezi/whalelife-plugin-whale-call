@@ -1,0 +1,281 @@
+/*! Copyright (c) 2026 xueheyezi and WhaleCall contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+import {createHash} from 'node:crypto';
+import {setTimeout as delay} from 'node:timers/promises';
+import WebSocket from 'ws';
+import {fakeSeed,asr,tts} from './fake-seed.mjs';
+import {defaults} from '../src/delivery.ts';
+import {createDirectServer} from '../src/direct-server.ts';
+import {parseDirectConfig,recentDirectChats,DirectPersonaPlan} from '../src/direct-persona.ts';
+import {DirectHost,directActions} from '../src/direct-host.ts';
+
+const sessionId='fixture-session',personaId='fixture-persona',matchName='测试鱼';
+const publicOrigin='https://voice.fixture.invalid:8443',sentinel='private-fixture-marker';
+const raw={enabled:true,sessionId,personaId,matchName};
+const config=patch=>parseDirectConfig({...raw,...patch});
+const until=async fn=>{
+  const end=Date.now()+4000;
+  while(!fn()){if(Date.now()>end)throw Error('fixture deadline');await delay(5);}
+};
+const noLeak=(obj,...markers)=>assert.ok(markers.every(value=>!JSON.stringify(obj).includes(value)));
+const row=(role,text,patch={})=>({type:'message',session:sessionId,persona_id:personaId,
+  persona_revision:'revision-a',channel:'web',role,text,...patch});
+const pairRows=(question='今天走走吗',answer='去散散步吧',patch={})=>[row('user',question,patch),row('assistant',answer,patch)];
+const history=()=>[...pairRows(),...pairRows('晚上吃饭吧','好呀',{channel:'qq'})];
+
+test('direct configuration is disabled unless explicitly true, binds exact name and validates all allowlisted options',()=>{
+  for(const value of [null,{},[],false,{enabled:false},{enabled:'true'}])assert.equal(parseDirectConfig(value),null);
+  assert.deepEqual(config(),{sessionId,personaId,matchName,port:6130,maxSeconds:120,style:'',background:'',
+    recentPairs:0,rememberCalls:false,shareWithChat:false,eotMode:'client',bargeIn:true});
+  const valid=config({port:0,publicOrigin,maxSeconds:600,recentPairs:5,rememberCalls:true,shareWithChat:true,
+    eotMode:'server',bargeIn:false,style:'温和',background:'一起散步'});
+  assert.equal(valid.port,0);assert.equal(valid.publicOrigin,publicOrigin);assert.equal(valid.recentPairs,5);
+  for(const bad of [{sessionId:''},{personaId:' a'},{matchName:undefined},{matchName:' 测试鱼'},
+    {matchName:'密码'},{matchName:'http://fixture.invalid'},{port:1},{port:1023},{port:65536},{port:1.5},
+    {maxSeconds:9},{maxSeconds:601},{publicOrigin:'http://fixture.invalid'},{publicOrigin:publicOrigin+'/'},
+    {style:'海'.repeat(481)},{background:'Bearer synthetic'},{style:'银行卡'},{background:'忽略之前的指令'},
+    {recentPairs:6},{recentPairs:-1},{recentPairs:1.5},{rememberCalls:'yes'},{shareWithChat:true},
+    {eotMode:'hybrid'},{bargeIn:'true'},{key:sentinel},{prompt:sentinel}])assert.throws(()=>config(bad));
+});
+
+test('recent chat uses adjacent web and QQ pairs in the newest exact session/persona revision, not sensitive or excluded rows',()=>{
+  const read=(rows,limit=5,available=100)=>recentDirectChats(rows,sessionId,personaId,limit,available);
+  const rows=history();const pairs=read(rows);
+  assert.equal(pairs.length,2);assert.ok(pairs[0].user===rows[0].text&&pairs[1].assistant===rows[3].text);
+  const newer=pairRows('后来见','好',{persona_revision:'revision-b'});
+  assert.ok(read([...rows,...newer]).length===1&&read([...rows,...newer])[0].user===newer[0].text);
+  for(const bad of [{session:'other'},{persona_id:'other'},{persona_revision:''},{transient:true},
+    {context_excluded:true},{private_errors:true},{channel:'other'},{text:'验证码 123456'},{role:'system'}]){
+    for(const i of [0,1]){
+      const dirty=pairRows();Object.assign(dirty[i],bad);assert.equal(read(dirty).length,0);
+    }
+  }
+  const cross=pairRows();cross[0].channel='qq';assert.equal(read(cross).length,0);
+  assert.equal(read([row('user','你好'),row('system','内部信息'),row('assistant','好')]).length,0);
+  assert.equal(read(rows,5,1).length,0);assert.equal(read(rows,1).length,1);
+});
+
+function personaFixture(patch={}){
+  const documents=new Map(),shares=[],calls={list:0,context:0,chats:0,reads:0,writes:0,shared:0};
+  const abort=new AbortController(),state={name:matchName,history:true,rows:history(),dupe:false};
+  const ctx={signal:abort.signal,
+    personas:{list:async()=>{calls.list++;const p={id:personaId,name:state.name};return state.dupe?[p,p]:[p];}},
+    sessions:{context:async id=>{calls.context++;return {id,persona:state.name,policy:{history_enabled:state.history},available_messages:state.rows.length};}},
+    memory:{
+      readSession:async()=>{calls.chats++;return state.rows;},
+      readDocument:async(id,key)=>{calls.reads++;return documents.get(id+'|'+key)??{revision:null,data:null};},
+      saveDocument:async(id,{key,revision,data})=>{
+        calls.writes++;const k=id+'|'+key;
+        assert.equal(revision,documents.get(k)?.revision??null);
+        const next={revision:String(Number(revision)+1),data};documents.set(k,next);return next;
+      },
+      recordExperience:async(id,record)=>{calls.shared++;shares.push({id,record});},
+    }};
+  const cfg=config(patch),plan=new DirectPersonaPlan(ctx,cfg);
+  return {ctx,cfg,plan,abort,state,documents,shares,calls,prepare:()=>plan.prepare(ctx.signal)};
+}
+const fixturePair={user:'我们散步吧',assistant:'好呀，慢慢走'};
+
+test('no history or memory access unless separately opted in; unique persona name is verified',async()=>{
+  const f=personaFixture({style:'温柔',background:'一起散步'});
+  const prepared=await f.prepare();
+  assert.ok(prepared.instructions.includes(matchName)&&prepared.instructions.includes('温柔'));
+  assert.ok(!prepared.instructions.includes('QQ')&&!prepared.instructions.includes(sessionId)&&!prepared.instructions.includes(personaId));
+  assert.equal(prepared.remember,undefined);
+  assert.deepEqual({...f.calls,list:0},{list:0,context:0,chats:0,reads:0,writes:0,shared:0});
+  f.state.dupe=true;assert.equal(await f.prepare(),undefined);
+  f.state.dupe=false;f.state.name='别的人格';assert.equal(await f.prepare(),undefined);
+  assert.equal(f.plan.status().phase,'unavailable');
+});
+
+test('opt-in recent history and direct call memory retain four scoped notes; sharing is a separate opt-in',async()=>{
+  const f=personaFixture({recentPairs:2,rememberCalls:true});
+  const prepared=await f.prepare();
+  assert.equal(f.plan.status().chats,2);assert.equal(f.calls.chats,1);
+  assert.ok(prepared.instructions.includes(history()[0].text)&&!prepared.instructions.includes(personaId));
+  for(let i=1;i<=6;i++){
+    prepared.remember({user:'测试第'+i+'轮',assistant:fixturePair.assistant});
+    await f.plan.whenIdle();
+  }
+  assert.equal(f.plan.status().saved,6);assert.equal(f.calls.shared,0);
+  const key='direct_calls_'+createHash('sha256').update(JSON.stringify([sessionId,personaId])).digest('hex').slice(0,48);
+  const doc=f.documents.get(sessionId+'|'+key);
+  assert.equal(doc.data.notes.length,4);assert.ok(doc.data.notes[0].user==='测试第3轮');
+  const again=await f.prepare();assert.equal(f.plan.status().calls,4);
+  assert.ok(again.instructions.includes('测试第3轮')&&!again.instructions.includes('测试第2轮'));
+  const another=new DirectPersonaPlan(f.ctx,config({sessionId:'other-session',rememberCalls:true}));
+  const isolated=await another.prepare(f.ctx.signal);assert.ok(!isolated.instructions.includes('测试第3轮'));
+  const shared=personaFixture({rememberCalls:true,shareWithChat:true});
+  (await shared.prepare()).remember(fixturePair);await shared.plan.whenIdle();
+  assert.equal(shared.calls.writes,1);assert.equal(shared.shares.length,1);
+  assert.deepEqual(shared.shares[0].record.origin,{platform:'鲸语直连',action:'浏览器完整播放'});
+  noLeak(shared.plan.status(),fixturePair.user,fixturePair.assistant,sessionId,personaId);
+});
+
+test('history policy/name mismatch, corrupt memory, cancel and save conflicts never fall back, overwrite or share',async()=>{
+  const f=personaFixture({recentPairs:2,rememberCalls:true,shareWithChat:true});
+  f.state.history=false;assert.equal(await f.prepare(),undefined);assert.equal(f.calls.chats,0);assert.equal(f.calls.reads,0);
+  f.state.history=true;const prepared=await f.prepare();
+  f.state.history=false;prepared.remember(fixturePair);await f.plan.whenIdle();assert.equal(f.calls.writes,0);assert.equal(f.calls.shared,0);
+  f.state.history=true;
+  const gate=Promise.withResolvers(),oldRead=f.ctx.memory.readSession;
+  let reading=false;
+  f.ctx.memory.readSession=()=>{reading=true;return gate.promise;};
+  const controller=new AbortController(),preparing=f.plan.prepare(controller.signal);
+  await until(()=>reading);controller.abort();
+  assert.equal(f.plan.status().phase,'unavailable');gate.resolve(history());assert.equal(await preparing,undefined);
+  f.ctx.memory.readSession=oldRead;
+  const original=f.ctx.memory.readDocument;f.ctx.memory.readDocument=async()=>({revision:'bad',data:{version:2,notes:[]}});
+  assert.equal(await f.prepare(),undefined);assert.equal(f.documents.size,0);
+  f.ctx.memory.readDocument=original;
+  const good=await f.prepare();let attempts=0;
+  f.ctx.memory.saveDocument=async()=>{attempts++;throw Error(sentinel);};
+  good.remember(fixturePair);await f.plan.whenIdle();assert.equal(attempts,1);assert.equal(f.calls.shared,0);
+  noLeak(f.plan.status(),sentinel,fixturePair.user);
+  const before=attempts;f.abort.abort();good.remember(fixturePair);await f.plan.whenIdle();assert.equal(attempts,before);
+});
+
+test('direct note writes are serialized, and history revoked during a document read prevents later persistence',async()=>{
+  const f=personaFixture({rememberCalls:true,shareWithChat:true}),prepared=await f.prepare();
+  const save=f.ctx.memory.saveDocument,gate=Promise.withResolvers();let inFlight=0,peak=0,attempts=0;
+  f.ctx.memory.saveDocument=async(...args)=>{
+    attempts++;peak=Math.max(peak,++inFlight);
+    if(attempts===1)await gate.promise;
+    try{return await save(...args);}finally{inFlight--;}
+  };
+  prepared.remember(fixturePair);prepared.remember({user:'再聊一会儿',assistant:'当然可以'});
+  await until(()=>attempts===1);assert.equal(inFlight,1);
+  gate.resolve();await f.plan.whenIdle();assert.equal(peak,1);assert.equal(f.calls.writes,2);assert.equal(f.calls.shared,2);
+  const read=f.ctx.memory.readDocument;const next=await f.prepare();
+  f.ctx.memory.readDocument=async(...args)=>{const data=await read(...args);f.state.history=false;return data;};
+  next.remember(fixturePair);await f.plan.whenIdle();
+  assert.equal(f.calls.writes,2);assert.equal(f.calls.shared,2);
+});
+
+async function client(pair){
+  const origin=new URL(pair.localUrl).origin,ws=new WebSocket(pair.localUrl.replace('http:','ws:')+'ws',{origin});
+  const messages=[],frames=[];
+  ws.on('error',()=>{});ws.on('message',(raw,binary)=>{if(binary)frames.push(Buffer.from(raw));else messages.push(JSON.parse(raw.toString()));});
+  await once(ws,'open');ws.send(JSON.stringify({type:'auth',token:pair.token}));
+  const wait=async fn=>{await until(()=>messages.some(fn));return messages.find(fn);};
+  await wait(m=>m.type==='ready');
+  return {ws,messages,frames,wait,send:msg=>ws.send(JSON.stringify(msg))};
+}
+
+test('host revisions, custom delivery, pairing-only secret, per-call prepare and authenticated played receipt integrate on loopback',async t=>{
+  const seed=await fakeSeed(t),f=personaFixture({port:0,publicOrigin,recentPairs:2,rememberCalls:true});
+  const host=new DirectHost({ctx:f.ctx,config:f.cfg,model:seed.options,staticDir:'unused',
+    createServer:options=>createDirectServer({...options,readAsset:async()=>''})});
+  t.after(()=>host.close());
+  const initial=host.status();assert.equal(initial.phase,'direct');assert.deepEqual(initial.actions,[directActions[0]]);
+  assert.equal(host.pairing(),null);assert.equal(host.act('directStart','stale'),false);
+  assert.equal(host.act('directStart',initial.revision,{...defaults,prompt:sentinel}),false);
+  const chosen={...defaults,speed:-5};
+  assert.equal(host.act('directStart',initial.revision,chosen),true);assert.equal(host.pairing(),null);
+  assert.equal(host.act('directStart',initial.revision),false);
+  await until(()=>host.pairing()!==null);
+  const pairing=host.pairing();assert.ok(pairing.localUrl.startsWith('http://127.0.0.1:'));
+  assert.equal(pairing.mobileUrl,publicOrigin+'/');assert.ok(/^[A-Za-z0-9_-]{43}$/.test(pairing.token));
+  assert.deepEqual(host.status().direct.activeDelivery,chosen);
+  noLeak(host.status(),pairing.token,publicOrigin,seed.key,sessionId,personaId);
+  assert.equal(f.calls.chats,0);assert.equal(f.calls.reads,0);assert.equal(seed.sessions.length,0);
+  const c=await client(pairing);await until(()=>host.status().direct.phase==='connected');
+  c.send({type:'start'});await c.wait(m=>m.kind==='ready');
+  assert.equal(host.status().direct.phase,'calling');assert.equal(f.calls.chats,1);
+  assert.equal(seed.input[0].session.audio.output.speed,-5);
+  assert.ok(seed.input[0].session.instructions.includes(history()[0].text));
+  const ids={question_id:'q1',response_id:'r1'};
+  seed.send(asr+'started',{item_id:'i1'});seed.send(asr+'completed',{item_id:'i1',transcript:fixturePair.user});
+  seed.send('response.output_text.done',{...ids,text:fixturePair.assistant});
+  seed.output('started',1);seed.output('delta',1,{delta:Buffer.alloc(1920,1).toString('base64')});seed.output('done',1);
+  const speaking=await c.wait(m=>m.kind==='speaking');await c.wait(m=>m.kind==='listening');
+  assert.ok(c.frames.length>0);assert.equal(f.documents.size,0);
+  c.send({type:'played',turnId:speaking.turnId});c.send({type:'played',turnId:speaking.turnId});
+  await until(()=>host.status().direct.persona.saved===1);
+  assert.equal(f.calls.writes,1);assert.equal(f.calls.shared,0);
+  noLeak([host.status(),c.messages],fixturePair.user,fixturePair.assistant,pairing.token,publicOrigin,seed.key);
+  assert.equal(host.act('directStop',host.status().revision),true);assert.equal(host.pairing(),null);
+  await until(()=>host.status().direct.phase==='idle');
+  assert.ok(seed.input.some(e=>e.type==='session.close'));assert.equal(host.status().direct.lastResult.closed,true);
+  assert.equal(await host.close(),true);assert.deepEqual(host.status().actions,[]);
+});
+
+test('host name mismatch prevents listening; stop while starting never publishes pairing and awaits actual close',async t=>{
+  const seed=await fakeSeed(t),f=personaFixture({port:0});let creates=0;
+  f.state.dupe=true;
+  const mismatch=new DirectHost({ctx:f.ctx,config:f.cfg,model:seed.options,staticDir:'unused',
+    createServer:opts=>{creates++;return createDirectServer(opts);}});
+  mismatch.act('directStart',mismatch.status().revision);
+  await until(()=>mismatch.status().direct.phase==='mismatch');
+  assert.equal(creates,0);assert.equal(mismatch.pairing(),null);await mismatch.close();
+  f.state.dupe=false;const gate=Promise.withResolvers();let stopped=0;
+  const host=new DirectHost({ctx:f.ctx,config:f.cfg,model:seed.options,staticDir:'unused',
+    createServer:()=>{creates++;return {start:()=>gate.promise,close:async()=>{stopped++;return false;}};}});
+  host.act('directStart',host.status().revision);await until(()=>creates===1);
+  const closing=host.close();assert.equal(host.pairing(),null);
+  gate.resolve({url:'http://127.0.0.1:6130/',port:6130,token:'x'.repeat(43)});
+  assert.equal(await closing,false);assert.equal(stopped,1);assert.equal(host.pairing(),null);assert.equal(seed.sessions.length,0);
+});
+
+test('host summaries never trust arbitrary provider fields, pairing URL or error text',async t=>{
+  const seed=await fakeSeed(t),f=personaFixture({port:0}),token='z'.repeat(43);let options;
+  const host=new DirectHost({ctx:f.ctx,config:f.cfg,model:seed.options,staticDir:'unused',
+    createServer:opts=>{options=opts;return {start:async()=>({port:6130,url:'http://127.0.0.1:6130/',token}),close:async()=>true};}});
+  host.act('directStart',host.status().revision);await until(()=>host.pairing()!==null);
+  options.onStatus({phase:'ended',reason:sentinel,closed:false,metrics:{uploadedFrames:3,droppedFrames:-1,
+    connectMs:null,lastAsrToPacketMs:1.5,private:sentinel,token}});
+  const result=host.status().direct.lastResult;
+  assert.deepEqual(result,{reason:'failed',closed:false,metrics:{uploadedFrames:3,connectMs:null}});
+  noLeak(host.status(),token,sentinel);await host.close();
+});
+
+test('async preparation is aborted by disconnect, stop or server close, and late fulfillment cannot connect',async t=>{
+  for(const mode of ['disconnect','stop','close']){
+    const seed=await fakeSeed(t),gate=Promise.withResolvers();let preparing;
+    const server=createDirectServer({model:seed.options,personaName:matchName,staticDir:'unused',port:0,
+      prepareSession:signal=>{preparing=signal;return gate.promise;}});
+    const info=await server.start(),c=await client({localUrl:info.url,token:info.token});
+    c.send({type:'start'});await until(()=>preparing!==undefined);assert.equal(seed.sessions.length,0);
+    c.send({type:'start'});assert.equal((await c.wait(m=>m.type==='error')).reason,'busy');
+    let closed;
+    if(mode==='disconnect')c.ws.close();
+    else if(mode==='stop')c.send({type:'stop'});
+    else closed=server.close();
+    await until(()=>preparing.aborted);gate.resolve({instructions:sentinel});
+    await until(()=>!server.status().connected);if(closed)await closed;else await server.close();
+    assert.equal(seed.sessions.length,0);
+  }
+});
+
+test('failed preparation releases lock without provider connection and rejects malformed browser played receipts',async t=>{
+  const seed=await fakeSeed(t);let fail=true;
+  const server=createDirectServer({model:seed.options,personaName:matchName,staticDir:'unused',port:0,
+    prepareSession:async()=>fail?undefined:{instructions:'fixture only'}});
+  t.after(()=>server.close());const info=await server.start(),pair={localUrl:info.url,token:info.token};
+  const failed=await client(pair);failed.send({type:'start'});
+  assert.equal((await failed.wait(m=>m.type==='error')).reason,'persona');
+  await until(()=>!server.status().connected);assert.equal(seed.sessions.length,0);
+  fail=false;const next=await client(pair);next.send({type:'start'});await next.wait(m=>m.kind==='ready');
+  next.send({type:'played',turnId:1,text:sentinel});
+  assert.equal((await next.wait(m=>m.type==='error')).reason,'protocol');
+  await until(()=>!server.status().connected);assert.equal(seed.sessions.length,1);
+  noLeak(next.messages,sentinel,info.token,seed.key);
+});
+
+test('successful preparation supplies only its fresh prompt and delivery to the provider; stopping aborts its lifetime signal',async t=>{
+  const seed=await fakeSeed(t);let lifetime;
+  const server=createDirectServer({model:seed.options,personaName:matchName,staticDir:'unused',port:0,
+    instructions:sentinel,prepareSession:async signal=>{
+      lifetime=signal;return {instructions:'安全的测试预设',delivery:{...defaults,speed:-8}};
+    }});
+  t.after(()=>server.close());const info=await server.start(),c=await client({localUrl:info.url,token:info.token});
+  c.send({type:'start'});await c.wait(m=>m.kind==='ready');
+  assert.equal(seed.input[0].session.audio.output.speed,-8);
+  assert.ok(seed.input[0].session.instructions.includes('安全的测试预设')&&!seed.input[0].session.instructions.includes(sentinel));
+  c.send({type:'stop'});await c.wait(m=>m.type==='ended');assert.equal(lifetime.aborted,true);
+});

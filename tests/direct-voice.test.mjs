@@ -23,11 +23,11 @@ const secretFree=(value,secrets)=>assert.ok(secrets.every(s=>!JSON.stringify(val
 const pcm=value=>{const p=Buffer.alloc(2);p.writeInt16LE(value);return p;};
 const audio=data=>({delta:data.toString('base64')});
 
-async function sessionFixture(t){
+async function sessionFixture(t,options={}){
   const seed=await fakeSeed(t),events=[],frames=[];
   let socket;
   const voice=new DirectSession({model:{...seed.options,open:()=>socket=seed.options.open()},
-    instructions:marker,onEvent:e=>events.push(e),onAudio:(id,data)=>frames.push({id,data})});
+    instructions:marker,onEvent:e=>events.push(e),onAudio:(id,data)=>frames.push({id,data}),...options});
   assert.equal(voice.sendAudio(pcm(1)),false);assert.equal(voice.commitInput(),false);
   voice.start();assert.equal(voice.sendAudio(pcm(1)),false);assert.equal(voice.commitInput(),false);
   await until(()=>voice.status().phase==='listening');
@@ -129,6 +129,96 @@ test('invalid output audio stops without exposing raw content',async t=>{
   assert.equal(f.voice.status().issue,'protocol');assert.equal(f.frames.length,0);
   assert.equal(await f.voice.whenClosed(),true);
   secretFree(f.events,[marker,f.key]);
+});
+
+const userText='测试今天的天气',answerText='我们聊聊晴天吧';
+function utterance(f,n,patch={}){
+  if(!patch.noStart)f.send(asr+'started',{item_id:'i'+n,...patch.start});
+  f.send(asr+'completed',{item_id:'i'+n,transcript:userText,...patch.completed});
+}
+function textDone(f,n,extra={}){
+  f.send('response.output_text.done',{question_id:'q'+n,response_id:'r'+n,text:answerText,...extra});
+}
+async function audioDone(f,n,extra={},data=pcm(1)){
+  const previous=f.voice.status().turnId;
+  f.output('started',n);f.output('delta',n,audio(data));f.output('done',n,extra);
+  await until(()=>f.voice.status().turnId>previous&&f.voice.status().phase==='listening');
+  return f.voice.status().turnId;
+}
+test('direct memory waits for exact ASR/text/audio and positive browser receipt, then saves that turn once',async t=>{
+  const saved=[],f=await sessionFixture(t,{remember:pair=>saved.push(pair)});
+  utterance(f,1);textDone(f,1);
+  const first=await audioDone(f,1);
+  assert.equal(saved.length,0);f.voice.markPlayed(first+1);assert.equal(saved.length,0);
+  f.voice.markPlayed(first);assert.equal(saved.length,1);
+  assert.ok(saved[0].user===userText&&saved[0].assistant===answerText);
+  f.voice.markPlayed(first);textDone(f,1);assert.equal(saved.length,1);
+  utterance(f,2);const second=await audioDone(f,2);
+  f.voice.markPlayed(second);assert.equal(saved.length,1);
+  textDone(f,2);await until(()=>saved.length===2);f.voice.markPlayed(second);assert.equal(saved.length,2);
+  secretFree([f.events,f.voice.status()],[userText,answerText,f.key]);
+  assert.equal(await f.stop(),true);
+});
+
+test('direct memory rejects unpaired or duplicate ASR, sensitive or mismatched output, failed or silent audio and stale receipts',async t=>{
+  const saved=[],f=await sessionFixture(t,{remember:pair=>saved.push(pair)});
+  const cases=[
+    {asr:{noStart:true}},
+    {asr:{completed:{item_id:'different'}}},
+    {asr:{completed:{transcript:'密码 test'}}},
+    {duplicateAsr:true},
+    {duplicateStart:true},
+    {text:{text:'（低声）'+answerText}},
+    {text:{response_id:'other'}},
+    {text:{question_id:''}},
+    {text:{error:{message:marker}}},
+    {duplicateText:true},
+    {done:{status_code:1}},
+    {data:Buffer.alloc(9602)},
+  ];
+  for(const [index,entry] of cases.entries()){
+    const n=index+1;utterance(f,n,entry.asr);
+    if(entry.duplicateAsr)f.send(asr+'completed',{item_id:'i'+n,transcript:userText});
+    if(entry.duplicateStart)f.send(asr+'started',{item_id:'i'+n});
+    textDone(f,n,entry.text);if(entry.duplicateText)textDone(f,n);
+    const turn=await audioDone(f,n,entry.done,entry.data);
+    f.voice.markPlayed(turn);assert.equal(saved.length,0);
+  }
+  const n=cases.length+1;utterance(f,n);textDone(f,n);
+  f.output('started',n);f.output('delta',n,audio(pcm(1)));
+  await until(()=>f.voice.status().phase==='responding');
+  const early=f.voice.status().turnId;f.voice.markPlayed(early);
+  f.output('done',n);await until(()=>f.voice.status().phase==='listening');
+  f.voice.markPlayed(early);assert.equal(saved.length,0);
+  const duplicate=n+1;utterance(f,duplicate);textDone(f,duplicate);
+  f.output('started',duplicate);f.output('started',duplicate);
+  f.output('delta',duplicate,audio(pcm(1)));f.output('done',duplicate);
+  await until(()=>f.voice.status().turnId>early&&f.voice.status().phase==='listening');
+  f.voice.markPlayed(f.voice.status().turnId);assert.equal(saved.length,0);
+  assert.equal(await f.stop(),true);
+});
+
+test('interrupt, ASR failure, cancel after done, new generation and stop revoke the pending memory draft immediately',async t=>{
+  const saved=[],f=await sessionFixture(t,{remember:pair=>saved.push(pair)});
+  utterance(f,1);textDone(f,1);let turn=await audioDone(f,1);
+  f.voice.interrupt('manual');f.voice.markPlayed(turn);assert.equal(saved.length,0);
+  utterance(f,2);textDone(f,2);turn=await audioDone(f,2);
+  f.send(asr+'failed',{item_id:'i2'});
+  await delay(20);f.voice.markPlayed(turn);assert.equal(saved.length,0);
+  utterance(f,3);textDone(f,3);turn=await audioDone(f,3);
+  f.send('response.canceled',{question_id:'q3',response_id:'r3'});
+  await delay(20);f.voice.markPlayed(turn);assert.equal(saved.length,0);
+  utterance(f,4);textDone(f,4);turn=await audioDone(f,4);
+  // A fresh utterance invalidates any unconfirmed previous reply.
+  utterance(f,5);textDone(f,5);const next=await audioDone(f,5);
+  f.voice.markPlayed(turn);assert.equal(saved.length,0);
+  assert.equal(await f.stop(),true);f.voice.markPlayed(next);assert.equal(saved.length,0);
+});
+
+test('a memory-enabled session cannot confirm speech that its audio sink did not send',async t=>{
+  const saved=[],f=await sessionFixture(t,{remember:pair=>saved.push(pair),onAudio:()=>false});
+  utterance(f,1);textDone(f,1);const turn=await audioDone(f,1);
+  f.voice.markPlayed(turn);assert.equal(saved.length,0);assert.equal(await f.stop(),true);
 });
 
 test('connecting and unacknowledged interruption use the specified bounded timeouts without reconnecting',async t=>{

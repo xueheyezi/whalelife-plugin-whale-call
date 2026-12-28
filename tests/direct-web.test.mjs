@@ -11,7 +11,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {once} from 'node:events';
 import vm from 'node:vm';
 import WebSocket from 'ws';
-import {fakeSeed,tts} from './fake-seed.mjs';
+import {fakeSeed,asr,tts} from './fake-seed.mjs';
 import {createDirectServer} from '../src/direct-server.ts';
 
 const directory=fileURLToPath(new URL('../web-call/',import.meta.url));
@@ -31,8 +31,9 @@ const allowedLocal=async(t,extra={})=>{
 
 test('direct page serves only local CSP-protected assets with no inline script/style or remote code',async t=>{
   const {info}=await allowedLocal(t);
-  for(const path of ['/','/styles.css','/app.js','/worklet.js','/manifest.webmanifest','/icon.svg','/icon-192.png','/icon-512.png','/apple-touch-icon.png']){
+  for(const path of ['/','/styles.css','/app.js','/worklet.js','/manifest.webmanifest','/icon.svg','/icon-192.png','/icon-512.png','/apple-touch-icon.png','/day.webp','/night.webp']){
     const res=await fetch(new URL(path,info.url));assert.equal(res.status,200);
+    if(path.endsWith('.webp'))assert.equal(res.headers.get('content-type'),'image/webp');
     const csp=res.headers.get('content-security-policy');
     assert.ok(csp.includes("script-src 'self'")&&csp.includes("style-src 'self'"));
     assert.ok(!csp.includes('unsafe-inline')&&!csp.includes('unsafe-eval'));
@@ -54,8 +55,8 @@ test('portrait PWA manifest, icon and build allowlist include only local assets'
   const manifest=await response.json();
   assert.equal(manifest.name,'鲸语 · 实时通话');assert.equal(manifest.short_name,'鲸语');
   assert.equal(manifest.start_url,'/');assert.equal(manifest.display,'standalone');
-  assert.equal(manifest.orientation,'portrait');assert.equal(manifest.theme_color,'#137e89');
-  assert.equal(manifest.background_color,'#eef6fa');
+  assert.equal(manifest.orientation,'portrait');assert.equal(manifest.theme_color,'#edf6ff');
+  assert.equal(manifest.background_color,'#edf6ff');
   assert.ok(manifest.icons.some(i=>i.src==='/icon-192.png'&&i.type==='image/png'));
   assert.ok(manifest.icons.some(i=>i.src==='/icon-512.png'&&i.type==='image/png'));
   assert.ok(manifest.icons.some(i=>i.src==='/icon.svg'));
@@ -73,7 +74,7 @@ test('portrait PWA manifest, icon and build allowlist include only local assets'
   const css=await (await fetch(new URL('/styles.css',info.url))).text();
   assert.match(css,/safe-area-inset-bottom/);
   const build=await readFile(new URL('../scripts/build.mjs',import.meta.url),'utf8');
-  for(const file of ['web-call/manifest.webmanifest','web-call/icon.svg','web-call/icon-192.png','web-call/icon-512.png','web-call/apple-touch-icon.png'])assert.ok(build.includes("'"+file+"'"));
+  for(const file of ['web-call/manifest.webmanifest','web-call/icon.svg','web-call/icon-192.png','web-call/icon-512.png','web-call/apple-touch-icon.png','web-call/day.webp','web-call/night.webp'])assert.ok(build.includes("'"+file+"'"));
 });
 
 function processors(rate){
@@ -202,6 +203,58 @@ test('manual pairing extracts only a valid code or exact same-origin link; backg
   guard.update(true,true);guard.update(true,false);assert.equal(jobs.size,0);
 });
 
+test('browser application emits played only for the drained current generation after provider listening, never after a local clear',async()=>{
+  const wire=[],elements=new Map(),nodes=[],sockets=[];
+  const element=id=>{
+    if(!elements.has(id))elements.set(id,{dataset:{},parentElement:{dataset:{}},value:id==='eot'?'server':id==='buffer'?'40':'',
+      checked:id==='barge',handlers:new Map(),setAttribute(){},addEventListener(type,fn){this.handlers.set(type,fn);}});
+    return elements.get(id);
+  };
+  class Socket{
+    static OPEN=1;
+    constructor(){this.readyState=1;this.bufferedAmount=0;this.handlers=new Map();sockets.push(this);}
+    addEventListener(type,fn){this.handlers.set(type,fn);}
+    send(data){if(typeof data==='string')wire.push(JSON.parse(data));}
+    emit(type,event={}){this.handlers.get(type)?.(event);}
+    msg(data){this.emit('message',{data:JSON.stringify(data)});}
+    close(){this.readyState=3;}
+  }
+  class Context{
+    constructor(){this.state='running';this.destination={};this.audioWorklet={addModule:async()=>{}};}
+    resume(){return Promise.resolve();}
+    close(){this.state='closed';return Promise.resolve();}
+    createMediaStreamSource(){return {connect(){},disconnect(){}};}
+  }
+  class Worklet{
+    constructor(_ctx,name){this.name=name;this.port={postMessage(){}};nodes.push(this);}
+    connect(){} disconnect(){}
+  }
+  const location={hash:'#token='+'x'.repeat(43),hostname:'127.0.0.1',host:'127.0.0.1:6130',
+    protocol:'http:',origin:'http://127.0.0.1:6130'};
+  const sandbox=vm.createContext({URL,URLSearchParams,ArrayBuffer,DataView,performance,location,
+    history:{replaceState(){location.hash='';}},window:{AudioContext:Context,matchMedia:()=>({matches:true}),addEventListener(){}},
+    document:{getElementById:element,hidden:false,addEventListener(){}},
+    navigator:{mediaDevices:{getUserMedia:async()=>({getTracks:()=>[{stop(){}}]})}},
+    WebSocket:Socket,AudioWorkletNode:Worklet,setTimeout:()=>1,clearTimeout(){},setInterval(){}});
+  vm.runInContext(app,sandbox);
+  const ws=sockets[0];ws.emit('open');ws.msg({type:'ready',personaName:'测试鱼',maxSeconds:60,eotMode:'server'});
+  element('start').handlers.get('click')();
+  await until(()=>wire.some(m=>m.type==='start'));
+  ws.msg({type:'event',kind:'ready',turnId:0});
+  const playout=nodes.find(n=>n.name==='whale-playback');
+  const drain=turnId=>playout.port.onmessage({data:{type:'drained',turnId}});
+  const receipts=()=>wire.filter(m=>m.type==='played');
+  ws.msg({type:'event',kind:'speaking',turnId:1});drain(1);
+  assert.equal(receipts().length,0);
+  ws.msg({type:'event',kind:'listening',turnId:1});drain(1);
+  assert.deepEqual(receipts(),[{type:'played',turnId:1}]);
+  ws.msg({type:'event',kind:'speaking',turnId:2});drain(1);
+  element('interrupt').handlers.get('click')();drain(2);
+  ws.msg({type:'event',kind:'clear',turnId:3});ws.msg({type:'event',kind:'listening',turnId:3});
+  drain(2);assert.equal(receipts().length,1);
+  element('hangup').handlers.get('click')();
+});
+
 test('adaptive local VAD needs three opening frames, exactly one 280/450ms commit, or five high playback frames for barge-in',()=>{
   const sandbox=vm.createContext({});vm.runInContext(app,sandbox);
   const make=()=>vm.runInContext('new LocalVad()',sandbox);
@@ -260,7 +313,8 @@ if(playwrightPath){
 }
 test('optional headless Chrome: 390px portrait, fragment and manual pairing, buffer switch, fake audio, interrupt, hangup and no console errors',
   {skip:chromium?false:'WHALECALL_PLAYWRIGHT with installed Chromium not available'},async t=>{
-    const f=await allowedLocal(t);let browser;
+    const remembered=[],f=await allowedLocal(t,{prepareSession:async()=>({instructions:'fixture only',
+      remember:pair=>remembered.push(pair)})});let browser;
     try{
       browser=await chromium.launch({...(browserChannel?{channel:browserChannel}:{}),headless:true,
         args:['--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream',
@@ -280,6 +334,13 @@ test('optional headless Chrome: 390px portrait, fragment and manual pairing, buf
       const page=await context.newPage();observe(page);
       await page.goto(f.info.url);
       await page.waitForSelector('#pairCode:visible');
+      assert.ok(!await page.isVisible('#start'));
+      await page.emulateMedia({colorScheme:'light'});
+      await page.waitForSelector('html[data-theme=day]');
+      await page.click('#theme');
+      assert.ok(await page.evaluate(()=>getComputedStyle(document.querySelector('.portrait')).backgroundImage.includes('/night.webp')));
+      await page.click('#theme');
+      assert.ok(await page.evaluate(()=>getComputedStyle(document.querySelector('.portrait')).backgroundImage.includes('/day.webp')));
       await page.fill('#pairCode',f.info.url+'#token='+f.info.token);await page.click('#pairSubmit');
       await page.waitForSelector('#start:not([disabled])');
       assert.equal(await page.evaluate(()=>location.hash===''&&document.querySelector('#pairCode').value===''&&document.documentElement.scrollWidth<=innerWidth),true);
@@ -291,7 +352,10 @@ test('optional headless Chrome: 390px portrait, fragment and manual pairing, buf
       await page.click('label[for="barge"]');await page.click('#start');
       await until(()=>f.seed.input.some(e=>e.type==='input_audio_buffer.append'));
       assert.ok(f.seed.input.filter(e=>e.type==='input_audio_buffer.append').every(e=>Buffer.from(e.audio,'base64').length===640));
-      await page.click('#mute');await delay(100);await page.click('#mute');
+      await page.click('#mute');await delay(100);
+      assert.equal(await page.textContent('#muteLabel'),'取消静音');
+      assert.ok(await page.isVisible('#mute svg')&&!await page.isVisible('#start'));
+      await page.click('#mute');
       assert.ok(f.seed.input.some(e=>e.type==='input_audio_buffer.append'&&Buffer.from(e.audio,'base64').every(b=>b===0)));
       f.seed.output('started',1);f.seed.output('delta',1,{delta:Buffer.from(pcm(12000)).toString('base64')});
       await page.waitForFunction(()=>document.querySelector('#hint').textContent.includes('听得到声音时'));
@@ -300,6 +364,11 @@ test('optional headless Chrome: 390px portrait, fragment and manual pairing, buf
       f.seed.send('response.canceled',{response_id:'r1'});
       await page.click('#commit');
       await until(()=>f.seed.input.some(e=>e.type==='input_audio_buffer.commit'));
+      f.seed.send(asr+'started',{item_id:'second'});
+      f.seed.send(asr+'completed',{item_id:'second',transcript:'测试通话'});
+      f.seed.send('response.output_text.done',{question_id:'q2',response_id:'r2',text:'收到啦'});
+      f.seed.output('started',2);f.seed.output('delta',2,{delta:Buffer.from(pcm(2400)).toString('base64')});f.seed.output('done',2);
+      await until(()=>remembered.length===1);
       await page.click('#hangup');
       await page.waitForFunction(()=>document.querySelector('#state').textContent==='通话已结束');
       assert.ok(f.seed.input.some(e=>e.type==='session.close'));assert.equal(errors.length,0);
