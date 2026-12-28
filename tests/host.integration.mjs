@@ -145,6 +145,7 @@ async function withHost(t, bridge, verify) {
   try {
     const {Memory}=await fromHost('memory');
     const {MemoryEngine}=await fromHost('memory-engine');
+    const {prepareSessionBackground}=await fromHost('session-background');
     const memory=new Memory(join(root,'memory'),logger);
     await memory.init();
     await memory.saveSessionMeta('demo-session',{});
@@ -157,8 +158,13 @@ async function withHost(t, bridge, verify) {
       return {id,persona:persona==='demo-persona-b'?'小汐':'小潮',policy:{history_enabled:bridge?.history!==false},available_messages:8};
     };
     await runtime.builtin('memory',memory);
-    await runtime.builtin('sessions', { plugin: () => ({ list: async () => [{ id: 'demo-session' },
-      ...(bridge?.multiPersona?[{id:'demo-session-b',name:'合成会话乙'}]:[])], context }) });
+    await runtime.builtin('sessions', { plugin: (owner,signal) => ({ list: async () => [{ id: 'demo-session' },
+      ...(bridge?.multiPersona?[{id:'demo-session-b',name:'合成会话乙'}]:[])], context,
+      appendContext:async input=>{
+        const batch=prepareSessionBackground(owner,input),info=await context(batch.sessionId,batch.persona);
+        const check=()=>{signal.throwIfAborted();assert.notEqual(bridge?.history,false);};
+        return memory.appendContext(batch,{persona_id:batch.persona,persona_name:info.persona,persona_revision:'version-a'},check);
+      } }) });
     await runtime.builtin('personas', { list: () => [{ id:'demo-persona',name:'小潮',model:null },
       ...(bridge?.multiPersona?[{id:'demo-persona-b',name:'小汐',model:null}]:[])] });
     await runtime.builtin('web', { registerPlugin: routes.register.bind(routes) });
@@ -501,7 +507,7 @@ async function directFlow(base,seed,assertSaved){
   a.send({type:'played',turnId:spoken.turnId});a.send({type:'played',turnId:spoken.turnId});
   const saved=await wait(v=>v.direct?.persona.saved===1&&v.direct.persona.shared===1);
   safe([saved,a.events],confirmedUser,confirmedAnswer,pair.token,seed.key,directOrigin);
-  await assertSaved();
+  await assertSaved(false);
   directUtterance(seed,2,interruptedUser,interruptedAnswer,false);
   const cut=await a.wait(e=>e.kind==='speaking'&&e.turnId>spoken.turnId);
   a.send({type:'interrupt',source:'manual'});
@@ -510,11 +516,13 @@ async function directFlow(base,seed,assertSaved){
   await a.wait(e=>e.kind==='clear'&&e.turnId>cut.turnId);
   a.send({type:'played',turnId:cut.turnId});a.send({type:'stop'});
   assert.equal((await a.wait(e=>e.type==='ended')).closed,true);
+  await assertSaved(true);
   await wait(v=>v.direct?.phase==='running');
-  assert.equal((await state()).direct.persona.saved,1);await assertSaved();
+  assert.equal((await state()).direct.persona.saved,1);
   const nextPair=await (await pairing()).json(),b=await directClient(nextPair);
   b.send({type:'start'});await b.wait(e=>e.kind==='ready');
   const second=seed.events('session.create')[1].session.instructions;
+  for(const previous of ['测试月亮话题','测试网页聊天'])assert.ok(second.includes(previous));
   assert.ok(second.includes(confirmedUser)&&second.includes(confirmedAnswer)&&
     !second.includes(interruptedUser)&&!second.includes(interruptedAnswer));
   const latest=await state();assert.equal(latest.direct.persona.calls,1);
@@ -539,11 +547,20 @@ test('真实隔离宿主直连配对、完整播放记忆和私有跨次恢复�
   const seed=await fakeSeed(t),bridge={direct:directConfig(),seed,fixtures:directRows()};let port;
   bridge.afterStop=()=>assertReleased(seed,port);
   await withHost(t,bridge,async (base,memory)=>{
-    port=await directFlow(base,seed,async()=>{
+    port=await directFlow(base,seed,async ended=>{
       const experiences=(await memory.engine.state('demo-session')).records.filter(row=>row.source==='whale-call');
       assert.equal(experiences.length,1);
       assert.ok(experiences[0].text.includes(confirmedUser)&&experiences[0].text.includes('浏览器完整播放'));
-      assert.equal((await memory.readSession('demo-session')).length,bridge.fixtures.length);
+      const hits=await memory.engine.search('demo-session','刚刚电话里聊了什么',{manual:true});
+      assert.ok(hits.items.some(item=>item.id===experiences[0].id));
+      const rows=await memory.readSession('demo-session'),recaps=rows.filter(row=>row.type==='plugin_context');
+      assert.equal(rows.length,bridge.fixtures.length+Number(ended));assert.equal(recaps.length,Number(ended));
+      if(ended){
+        const [row]=recaps;
+        assert.equal(row.owner,'whale-call');assert.equal(row.author,'plugin');assert.equal(row.persona_id,'demo-persona');
+        assert.ok(row.text.includes(confirmedUser)&&row.text.includes(confirmedAnswer));
+        assert.ok(!row.text.includes(interruptedUser)&&!row.text.includes(interruptedAnswer));
+      }
     });
   });
 });

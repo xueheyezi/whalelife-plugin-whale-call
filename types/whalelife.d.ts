@@ -5,6 +5,20 @@
 // Build-time subset. The host integration test also checks against the host's public entry.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 type Handler = (req: IncomingMessage, res: ServerResponse, context: { signal: AbortSignal }) => unknown;
+export interface SessionBackgroundInput {
+  sessionId: string;
+  persona: string;
+  key: string;
+  parts: readonly string[];
+  author?: 'persona' | 'plugin';
+  origin?: { platform?: string; action?: string };
+  occurred_at?: string;
+}
+export interface SessionBackgroundReceipt {
+  id: string;
+  recordIds: string[];
+  duplicate: boolean;
+}
 export interface Context {
   readonly signal: AbortSignal;
   config: {
@@ -14,6 +28,7 @@ export interface Context {
   effect<T extends () => void>(setup: () => T): T;
   personas: { list(): { id: string; name: string }[] };
   sessions: {
+    appendContext?(input: SessionBackgroundInput): Promise<SessionBackgroundReceipt>;
     list(): Promise<{ id: string; name?: string }[]>;
     context(id:string, persona:string):Promise<{id:string;persona:string;policy:{history_enabled:boolean};available_messages:number}>;
   };

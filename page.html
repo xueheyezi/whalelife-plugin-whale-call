@@ -273,7 +273,7 @@ button:disabled{cursor:default}
     <label>共同背景<textarea id="setupBackground" rows="2" maxlength="480" placeholder="可选：补充共同背景（请勿填入密钥、链接或敏感号码）"></textarea></label>
     <label>参考近期聊天<select id="setupRecentPairs"><option value="0">0 轮（不读取）</option><option value="1">1 轮</option><option value="2">2 轮</option><option value="3">3 轮</option><option value="4">4 轮</option><option value="5">5 轮</option></select></label>
     <label class="setupCheck"><input id="setupRememberCalls" type="checkbox"><span>保存最近 4 轮已播完的通话记忆</span></label>
-    <label class="setupCheck"><input id="setupShareWithChat" type="checkbox"><span>将通话摘录写入会话经历（供文字聊天参考）</span></label>
+    <label class="setupCheck"><input id="setupShareWithChat" type="checkbox"><span>将通话摘录写入会话对话与经历（供文字聊天直接衔接）</span></label>
   </div>
   <div class="setupGroup">
     <h3>05 · 直连与手机访问</h3>
@@ -493,7 +493,7 @@ function renderDirect(){
   byId('directMusic').textContent=f?(!f.enableMusic?'未开启':f.musicEffective?'已开启':'已开启（复刻/TTS3 自动跳过）'):'—';
   const n=value=>Number.isSafeInteger(value)&&value>=0?value:'—';
   const flags=p?'最多 '+n(p.recentPairs)+' 轮近期聊天 · '+(p.rememberCalls?'保存最多 4 轮通话':'不保存通话')+
-    ' · '+(p.shareWithChat?'分享为会话经历':'不写入会话经历'):'记忆授权待核对。';
+    ' · '+(p.shareWithChat?'分享为会话纪要与经历':'不分享通话摘录'):'记忆授权待核对。';
   byId('directMemoryFlags').textContent=flags;
   byId('directMemoryStats').textContent=p?'本次参考聊天 '+n(p.chats)+' 轮、通话 '+n(p.calls)+' 轮 · 本次加载后保存 '+n(p.saved)+' 轮 · 写入经历 '+n(p.shared)+' 条 · 错误 '+n(p.errors)+' 次':'';
   byId('directHistoryError').hidden=!p||(p.phase!=='unavailable'&&!p.errors);
@@ -511,7 +511,7 @@ function renderDirect(){
   byId('directStop').hidden=!canStop;byId('directStop').disabled=sending||setupSaving||!canStop;
   byId('directConsent').hidden=!directConfirming;
   byId('directConsentText').textContent='启动的仅是电脑本机服务。网页上手动开始后才向火山引擎发送麦克风音频、人格名称、通话设定和声音参数。'+flags+
-    '。若启用记忆，仅在浏览器确认完整播放后保存简短转写；分享的会话经历可能被有权访问的人格读取。'+
+    '。若启用记忆，仅在浏览器确认完整播放后保存简短转写；分享的经历和挂断后写入的纪要可能被有权访问的人格读取。旧宿主仅支持分享经历。'+
     (f?.webSearchEnabled?' 本次已开启内置联网搜索，可能产生额外的搜索 API 费用。':'');
   directConsentState();
   byId('directPairButtons').hidden=byId('directPairNotice').hidden=!running;

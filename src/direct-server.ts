@@ -17,7 +17,7 @@ export type DirectStatus={
   phase:'connected'|'calling'|'idle'|'ended';
   reason?:string; closed?:boolean; metrics?:DirectMetrics;
 };
-export type PreparedDirect={instructions?:string;remember?:(pair:Pair)=>void;delivery?:Delivery};
+export type PreparedDirect={instructions?:string;remember?:(pair:Pair)=>void;finish?:()=>Promise<void>|void;delivery?:Delivery};
 type Packet=Record<string,unknown>;
 type Asset='index.html'|'app.js'|'worklet.js'|'styles.css'|'manifest.webmanifest'|'icon.svg'|'icon-192.png'|'icon-512.png'|'apple-touch-icon.png'|'day.webp'|'night.webp'|'face.js'|'viseme.js';
 export type DirectServerOptions={
@@ -33,7 +33,7 @@ export type DirectServerOptions={
 type Client={
   socket:WebSocket; authenticated:boolean; authTimer?:NodeJS.Timeout; idleTimer?:NodeJS.Timeout;
   limitTimer?:NodeJS.Timeout; eotMode:EotMode; bargeIn:boolean; session?:DirectSession;
-  preparing?:AbortController;
+  preparing?:AbortController; onFinish?:PreparedDirect['finish'];
   finishing:boolean; done?:Promise<void>;
 };
 
@@ -287,12 +287,14 @@ export class DirectServer {
         {instructions:this.opts.instructions};
       if(job.signal.aborted||client.finishing||this.closing||this.active!==client)return;
       if(!prepared || (prepared.instructions!==undefined&&typeof prepared.instructions!=='string')||
-         (prepared.remember!==undefined&&typeof prepared.remember!=='function')){
+         (prepared.remember!==undefined&&typeof prepared.remember!=='function')||
+         (prepared.finish!==undefined&&typeof prepared.finish!=='function')){
         this.deny(client,'persona');return;
       }
       const model=prepared.delivery===undefined?this.opts.model:{...this.opts.model,delivery:delivery(prepared.delivery)};
       client.session=new DirectSession({model,instructions:prepared.instructions,remember:prepared.remember,
         onEvent:event=>this.event(client,event),onAudio:(id,pcm)=>this.audio(client,id,pcm)});
+      client.onFinish=prepared.finish;
       client.session.start();
     }catch{
       if(!job.signal.aborted&&!client.finishing&&this.active===client)this.deny(client,'persona');
@@ -335,6 +337,17 @@ export class DirectServer {
       const session=client.session;
       session?.stop();
       const closed=await (session?.whenClosed()??Promise.resolve(false));
+      const done=client.onFinish;
+      client.onFinish=undefined;
+      if(done){
+        let timer:NodeJS.Timeout|undefined;
+        try{
+          await Promise.race([Promise.resolve().then(done),new Promise<void>(resolve=>{
+            timer=setTimeout(resolve,4000);timer.unref();
+          })]);
+        }catch{/* A failed history write cannot block teardown. */}
+        finally{clearTimeout(timer);}
+      }
       if(session && !closed)this.allClosed=false;
       if(client.authenticated)this.report({phase:'ended',reason,closed,metrics:session?.metrics()??metricsEmpty()});
       if(client.authenticated && notify && client.socket.readyState===WebSocket.OPEN){
