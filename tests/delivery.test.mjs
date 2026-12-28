@@ -35,6 +35,15 @@ test('声音参数限于已支持音色及小幅调整，旧配置保留原始�
     assert.throws(()=>delivery({...balanced,...patch}));
   }
   assert.throws(()=>delivery(null));
+  const cloned=seedOptions({...cfg,voice:'S_test_clone_voice',ttsModel:'doubao-seed-tts-3.0',
+    delivery:{...balanced,tone:'configured'}},'a'.repeat(32));
+  const cloneInit=createSession(cloned.voice,undefined,cloned.delivery,cloned.ttsModel);
+  assert.equal(cloneInit.session.audio.output.voice,'S_test_clone_voice');
+  assert.equal(cloneInit.extension.tts.extra.model_id,'doubao-seed-tts-3.0');
+  const fallbackInit=createSession(cloned.voice,undefined,{...balanced,tone:'vivi'},cloned.ttsModel);
+  assert.equal(fallbackInit.session.audio.output.voice,'zh_female_vv_jupiter_bigtts');
+  assert.equal(fallbackInit.extension.tts.extra.model_id,undefined);
+  assert.throws(()=>seedOptions({...cfg,ttsModel:'invalid-model'},'a'.repeat(32)));
 });
 
 test('专属通话设定核对人格显示名，重命名后不能继续套用',async()=>{

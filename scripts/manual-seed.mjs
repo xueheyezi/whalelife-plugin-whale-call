@@ -15,10 +15,13 @@ import {deskPreset} from '../src/manual.ts';
 function voiceOptions(rawVoice) {
   const settings=record(rawVoice);
   if(settings.provider!=='seeduplex' ||
-    settings.voice!=='zh_female_vv_jupiter_bigtts' ||
-    Object.keys(settings).some(k=>!['provider','enabled','voice','delivery'].includes(k)))
+    typeof settings.voice!=='string' || !/^[a-zA-Z0-9_-]{1,96}$/.test(settings.voice) ||
+    (settings.ttsModel!==undefined && settings.ttsModel!=='doubao-seed-tts-3.0') ||
+    Object.keys(settings).some(k=>!['provider','enabled','voice','delivery','ttsModel'].includes(k)))
     throw Error('预设不匹配');
-  return {provider:'seeduplex',voice:settings.voice,delivery:delivery(settings.delivery)};
+  return {provider:'seeduplex',voice:settings.voice,
+    ...(settings.ttsModel?{ttsModel:settings.ttsModel}:{}),
+    delivery:delivery(settings.delivery)};
 }
 
 export function manualPreset(rawVoice,rawPersona) {

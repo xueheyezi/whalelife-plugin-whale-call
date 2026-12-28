@@ -151,7 +151,7 @@ export class Realtime {
       });
       ws.on('close',()=>this.stop('network'));
       ws.on('open',()=>{
-        this.send(createSession(this.config.voice,this.instructions,this.config.delivery));
+        this.send(createSession(this.config.voice,this.instructions,this.config.delivery,this.config.ttsModel));
         this.instructions=undefined;
       });
       ws.on('message',(data,binary)=>{

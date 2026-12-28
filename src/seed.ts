@@ -7,23 +7,27 @@ import { record } from './bridge.ts';
 import { cadence, defaults, delivery, speakerId, type Delivery } from './delivery.ts';
 
 const endpoint='wss://openspeech.bytedance.com/api/v3/duplex/realtime/dialogue';
-export type SeedOptions = { voice:string; open:()=>WebSocket; delivery?:Delivery };
+export type TtsModel='doubao-seed-tts-3.0';
+export type SeedOptions = { voice:string; open:()=>WebSocket; delivery?:Delivery; ttsModel?:TtsModel };
 
 export function seedOptions(raw:unknown, key:string): SeedOptions {
   const config=record(raw);
-  const {enabled, provider, voice='zh_female_vv_jupiter_bigtts'}=config;
+  const {enabled, provider, voice='zh_female_vv_jupiter_bigtts', ttsModel}=config;
   if (enabled!==true || provider!=='seeduplex' || typeof voice!=='string' ||
       !/^[a-zA-Z0-9_-]{1,96}$/.test(voice) || !/^[\x21-\x7e]{16,512}$/.test(key) ||
-      Object.keys(config).some(k=>!['enabled','provider','voice','delivery'].includes(k))) throw Error('语音设置无效');
-  return {voice, delivery:config.delivery===undefined ? defaults : delivery(config.delivery), open:()=>new WebSocket(endpoint,{
+      (ttsModel!==undefined && ttsModel!=='doubao-seed-tts-3.0') ||
+      Object.keys(config).some(k=>!['enabled','provider','voice','delivery','ttsModel'].includes(k))) throw Error('语音设置无效');
+  return {voice, ...(ttsModel?{ttsModel}:{}), delivery:config.delivery===undefined ? defaults : delivery(config.delivery), open:()=>new WebSocket(endpoint,{
     headers:{'X-Api-Key':key}, agent:false, followRedirects:false, handshakeTimeout:6000,
     perMessageDeflate:false, maxPayload:384*1024,
   })};
 }
 
-export function createSession(voice:string,instructions?:string,settings:Delivery=defaults) {
+export function createSession(voice:string,instructions?:string,settings:Delivery=defaults,ttsModel?:TtsModel) {
   const {tone,speed,loudness,normalize}=settings;
   const base=instructions ?? '你是正在进行一对一语音通话的 AI 助手。用自然、简短的中文交流。不要编造共同经历。';
+  const ttsExtra:{max_length_to_filter_parenthesis:number;model_id?:TtsModel}={max_length_to_filter_parenthesis:60};
+  if (ttsModel==='doubao-seed-tts-3.0' && tone==='configured') ttsExtra.model_id=ttsModel;
   return {
     type:'session.create',
     session:{
@@ -34,7 +38,7 @@ export function createSession(voice:string,instructions?:string,settings:Deliver
         output:{format:{type:'pcm_s16le',rate:24000},voice:speakerId(voice,tone),speed,loudness},
       },
     },
-    extension:{asr:{},tts:{extra:{max_length_to_filter_parenthesis:60}},
+    extension:{asr:{},tts:{extra:ttsExtra},
       dialog:{extra:{enable_music:false,enable_loudness_norm:normalize}}},
   };
 }

@@ -38,7 +38,14 @@ test('单次云端通话只带名称和语气，禁用的本地模板保持原�
   assert.throws(()=>manualPreset(voice,{...persona,matchName:'另一位'}));
   assert.throws(()=>manualPreset({...voice,provider:'custom'},persona));
   assert.throws(()=>manualPreset({...voice,endpoint:'https://example.com'},persona));
+  assert.throws(()=>manualPreset({...voice,voice:'bad voice!'},persona));
+  assert.throws(()=>manualPreset({...voice,ttsModel:'bad-model'},persona));
   assert.throws(()=>oneCall(preset,'short'));
+  const custom=oneCall(manualPreset({...voice,voice:'S_test_clone_voice',ttsModel:'doubao-seed-tts-3.0',
+    delivery:{...voice.delivery,tone:'configured'}},persona),key);
+  const customPacket=createSession(custom.model.voice,custom.prepared.instructions,custom.model.delivery,custom.model.ttsModel);
+  assert.equal(customPacket.session.audio.output.voice,'S_test_clone_voice');
+  assert.equal(customPacket.extension.tts.extra.model_id,'doubao-seed-tts-3.0');
 });
 
 test('密钥只接受一次完整确认，管道退出或停止时立即撤销',async()=>{
