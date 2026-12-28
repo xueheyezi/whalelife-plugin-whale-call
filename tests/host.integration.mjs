@@ -151,14 +151,16 @@ async function withHost(t, bridge, verify) {
     memory.engine=new MemoryEngine(memory);
     if (bridge?.fixtures) for (const row of bridge.fixtures) await memory.appendEvent(row);
     const context=async(id,persona)=>{
-      assert.equal(id,'demo-session');
-      assert.equal(persona,'demo-persona');
+      assert.ok(id==='demo-session'&&persona==='demo-persona'||
+        bridge?.multiPersona&&id==='demo-session-b'&&persona==='demo-persona-b');
       if (bridge?.onContext) await bridge.onContext();
-      return {id,persona:'小潮',policy:{history_enabled:bridge?.history!==false},available_messages:8};
+      return {id,persona:persona==='demo-persona-b'?'小汐':'小潮',policy:{history_enabled:bridge?.history!==false},available_messages:8};
     };
     await runtime.builtin('memory',memory);
-    await runtime.builtin('sessions', { plugin: () => ({ list: async () => [{ id: 'demo-session' }], context }) });
-    await runtime.builtin('personas', { list: () => [{ id:'demo-persona',name:'小潮',model:null }] });
+    await runtime.builtin('sessions', { plugin: () => ({ list: async () => [{ id: 'demo-session' },
+      ...(bridge?.multiPersona?[{id:'demo-session-b',name:'合成会话乙'}]:[])], context }) });
+    await runtime.builtin('personas', { list: () => [{ id:'demo-persona',name:'小潮',model:null },
+      ...(bridge?.multiPersona?[{id:'demo-persona-b',name:'小汐',model:null}]:[])] });
     await runtime.builtin('web', { registerPlugin: routes.register.bind(routes) });
     await runtime.bus.start();
     await runtime.loadPath('whale-call');
@@ -562,8 +564,9 @@ async function withMockDirectHost(t,settings,verify){
       await writeFile(join(data,name),JSON.stringify(value));configs[name]=value;
     }},
     effect:setup=>{const cleanup=setup();cleanups.push(cleanup);return cleanup;},
-    personas:{list:()=>[{id:'demo-persona',name:'小潮'}]},
-    sessions:{list:async()=>[{id:'demo-session'}],context:async(id)=>({id,persona:'小潮',policy:{history_enabled:true},available_messages:8})},
+    personas:{list:()=>[{id:'demo-persona',name:'小潮'},...(settings.multiPersona?[{id:'demo-persona-b',name:'小汐'}]:[])]},
+    sessions:{list:async()=>[{id:'demo-session'},...(settings.multiPersona?[{id:'demo-session-b',name:'合成会话乙'}]:[])],
+      context:async(id,persona)=>({id,persona:persona==='demo-persona-b'?'小汐':'小潮',policy:{history_enabled:true},available_messages:8})},
     memory:{
       readSession:async()=>settings.fixtures??[],
       readDocument:async(id,key)=>docs.get(id+'|'+key)??{revision:null,data:null},
@@ -624,7 +627,9 @@ nodeTest('发布副本入口 mock Context：实际环回配对、记忆文档、
       'setupSpeed','setupSpeedValue','setupLoudness','setupLoudnessValue','setupNormalize','setupWebSearch','setupWebSearchType',
       'setupWebSearchKey','setupWebSearchKeyState','setupClearSearchWrap','setupClearWebSearchKey','setupMusic','setupMusicNote',
       'setupStyle','setupBackground','setupRecentPairs','setupRememberCalls','setupShareWithChat','setupPort','setupMaxSeconds',
-      'setupEot','setupBargeIn','setupPublicOrigin','setupSave','setupDisable','setupReload','setupFeedback']){
+      'setupEot','setupBargeIn','setupPublicOrigin','setupSave','setupDisable','setupReload','setupFeedback',
+      'setupBindings','setupProfileHint','setupVoiceLib','setupVoiceList','setupNewVoiceLabel','setupNewVoiceId',
+      'setupNewVoiceTts3','setupAddVoice','setupBulkVoices','setupBulkTts3','setupImportVoices','setupVoiceLibMsg']){
       assert.equal(html.split('id="'+id+'"').length,2);
     }
     port=await directFlow(base,seed,async()=>{
@@ -801,6 +806,130 @@ nodeTest('可选 Chrome 320px 商店全流程（独立 mock Context）',
   {timeout:45000,skip:!process.env.WHALECALL_PLAYWRIGHT?'preinstalled Playwright unavailable':false},async t=>{
     const seed=await fakeSeed(t),{chromium}=await import(pathToFileURL(process.env.WHALECALL_PLAYWRIGHT).href);
     await withMockDirectHost(t,{seed,freshSetup:true},(base,_memory,fixture)=>setupBrowserRoundtrip(base,seed,fixture,chromium));
+  });
+
+async function multiVoiceBrowserFlow(base,seed,fixture,chromium){
+  const browser=await safeChrome(chromium),a='S_fixture_library_a',b='fixture_library_b';
+  const secretMarkers=[seed.key,a,b,'复刻甲','音色乙','风格甲','风格乙','背景甲','背景乙','demo-persona','demo-session'];
+  let step='initial library';
+  try{
+    const page=await browser.newPage({viewport:{width:320,height:720},serviceWorkers:'block'}),errors=[];
+    page.setDefaultTimeout(8500);page.on('pageerror',()=>errors.push(1));
+    let saves=0;
+    await page.route('**/*',route=>{
+      const url=route.request().url();if(url===base+'setup-save')saves++;
+      return url.startsWith(base)?route.continue():route.abort();
+    });
+    await page.goto(base+'settings');
+    await page.waitForFunction(()=>document.getElementById('setupPersona').options.length===2);
+    assert.ok(await page.evaluate(()=>{
+      const original=setupData;
+      populateSetup({...original,direct:{...original.direct,personaId:'fixture-unavailable',style:'旧风格',background:'旧背景'}});
+      const cleared=setupValue('setupStyle')===''&&setupValue('setupBackground')==='';
+      populateSetup(original);setupControls();return cleared;
+    }));
+    await page.fill('#setupVoiceKey',seed.key);await page.fill('#setupPort','0');await page.check('#setupMusic');
+    await page.locator('#setupVoiceLib summary').click();
+    await page.fill('#setupBulkVoices','复刻甲，'+a+'，tts3\n音色乙\t'+b+'\n重复项|'+a);
+    await page.click('#setupImportVoices');
+    assert.match(await page.locator('#setupVoiceLibMsg').innerText(),/已导入 2 个，跳过 1 条/);
+    assert.equal(await page.locator('#setupVoiceList .setupListItem').count(),2);
+    assert.equal(await page.locator('#setupVoicePreset optgroup').count(),2);
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    // The standalone quick add and deletion do not remove or change bindings.
+    await page.fill('#setupNewVoiceLabel','临时音色');await page.fill('#setupNewVoiceId','fixture_temporary');
+    await page.click('#setupAddVoice');assert.equal(await page.locator('#setupVoiceList .setupListItem').count(),3);
+    await page.locator('#setupVoiceList .setupListItem').filter({hasText:'临时音色'}).getByText('删除',{exact:true}).click();
+    assert.equal(await page.locator('#setupVoiceList .setupListItem').count(),2);
+    step='switch unsaved profiles';
+    await page.selectOption('#setupVoicePreset',a);assert.equal(await page.locator('#setupVoiceId').inputValue(),a);
+    assert.equal(await page.locator('#setupTts3').isChecked(),true);
+    await page.fill('#setupStyle','风格甲');await page.fill('#setupBackground','背景甲');
+    await page.selectOption('#setupSession','demo-session');
+    await page.selectOption('#setupPersona','demo-persona-b');
+    assert.match(await page.locator('#setupProfileHint').innerText(),/尚未单独绑定/);
+    assert.equal(await page.locator('#setupStyle').inputValue(),'');
+    await page.selectOption('#setupVoicePreset',b);assert.equal(await page.locator('#setupVoiceId').inputValue(),b);
+    assert.equal(await page.locator('#setupTts3').isChecked(),false);
+    await page.fill('#setupStyle','风格乙');await page.fill('#setupBackground','背景乙');
+    await page.selectOption('#setupSession','demo-session-b');
+    await page.locator('#setupBindings .setupListItem').filter({hasText:'小潮'}).getByText('切到此人格',{exact:true}).click();
+    assert.equal(await page.locator('#setupPersona').inputValue(),'demo-persona');
+    assert.equal(await page.locator('#setupVoiceId').inputValue(),a);
+    assert.equal(await page.locator('#setupTts3').isChecked(),true);
+    assert.equal(await page.locator('#setupStyle').inputValue(),'风格甲');
+    assert.equal(await page.locator('#setupBackground').inputValue(),'背景甲');
+    assert.equal(await page.locator('#setupSession').inputValue(),'demo-session');
+    assert.equal(await page.locator('#setupBindings .setupListItem').count(),2);
+    step='save both bindings';
+    await page.click('#setupSave');await page.locator('#direct').waitFor({state:'visible'});
+    await page.waitForFunction(()=>document.getElementById('directMusic').textContent.includes('复刻/TTS3 自动跳过'));
+    assert.equal(await page.locator('#setupBox').evaluate(e=>e.open),false);
+    assert.equal(await page.locator('#setupVoiceKey').inputValue(),'');
+    assert.equal(await page.locator('#setupVoiceList .setupListItem').count(),0);
+    assert.equal(await page.locator('#setupBindings .setupListItem').count(),0);
+    safe(await page.content(),...secretMarkers);
+    const api=setupApi(base),initial=await api.view();
+    assert.equal(initial.realtime.customVoices.length,2);
+    assert.ok(initial.direct.profiles['demo-persona'].voice===a&&initial.direct.profiles['demo-persona-b'].voice===b);
+    assert.equal(initial.direct.profiles['demo-persona-b'].sessionId,'demo-session-b');
+    assert.ok(await readFile(join(fixture.data,'realtime.key'),'utf8')===seed.key);
+    step='oversize preflight without draft loss';
+    await page.click('#setupSummary');await page.waitForFunction(()=>document.getElementById('setupPersona').options.length===2);
+    // Synthetic maximal stored drafts exercise the same submit handler.
+    // The oversized payload must never leave the browser or erase edits.
+    await page.evaluate(()=>{
+      for(let i=0;i<22;i++)draftProfiles['fixture-long-'+i]={voice:'fixture_voice',style:'海'.repeat(480),background:'风'.repeat(480)};
+      draftProfiles['demo-persona-b']={...draftProfiles['demo-persona-b'],style:'海'.repeat(480),background:'风'.repeat(480)};
+      renderBindings();
+    });
+    const before=saves;
+    await page.click('#setupSave');
+    await page.getByText(/配置总大小超过 64 KiB/).waitFor();
+    assert.equal(saves,before);assert.equal(await page.evaluate(()=>Object.keys(draftProfiles).length),24);
+    assert.equal(await page.locator('#setupVoiceId').inputValue(),a);
+    await page.click('#setupReload');await page.waitForFunction(()=>document.querySelectorAll('#setupBindings .setupListItem').length===2);
+    step='switch persisted profile';
+    await page.selectOption('#setupPersona','demo-persona-b');
+    assert.equal(await page.locator('#setupVoiceId').inputValue(),b);
+    assert.equal(await page.locator('#setupTts3').isChecked(),false);
+    assert.equal(await page.locator('#setupStyle').inputValue(),'风格乙');
+    assert.equal(await page.locator('#setupBackground').inputValue(),'背景乙');
+    assert.equal(await page.locator('#setupSession').inputValue(),'demo-session-b');
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    await page.click('#setupSave');await page.waitForFunction(()=>document.getElementById('directMusic').textContent==='已开启');
+    const switched=await api.view();assert.equal(switched.direct.personaId,'demo-persona-b');
+    assert.equal(switched.realtime.voice,b);assert.equal(Object.keys(switched.direct.profiles).length,2);
+    safe(await page.content(),...secretMarkers);
+    step='explicit removal';
+    await page.click('#setupSummary');await page.waitForFunction(()=>document.querySelectorAll('#setupBindings .setupListItem').length===2);
+    await page.locator('#setupBindings .setupListItem').filter({hasText:'小汐'}).getByText('移除绑定',{exact:true}).click();
+    await page.selectOption('#setupPersona','demo-persona');
+    assert.equal(await page.locator('#setupVoiceId').inputValue(),a);
+    await page.locator('#setupVoiceLib summary').click();
+    await page.locator('#setupVoiceList .setupListItem').filter({hasText:'音色乙'}).getByText('删除',{exact:true}).click();
+    await page.click('#setupSave');await page.waitForFunction(()=>document.getElementById('directMusic').textContent.includes('复刻/TTS3 自动跳过'));
+    const removed=await api.view();assert.equal(Object.keys(removed.direct.profiles).length,1);
+    assert.ok(removed.direct.profiles['demo-persona'].voice===a&&!Object.hasOwn(removed.direct.profiles,'demo-persona-b'));
+    assert.equal(removed.realtime.customVoices.length,1);assert.ok(removed.realtime.customVoices[0].id===a);
+    safe(await page.content(),...secretMarkers);
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    assert.equal(errors.length,0);
+    assert.equal(seed.sessions.length,0);
+  }catch(error){
+    const line=String(error?.stack??'').match(/tests\/host\.integration\.mjs:(\d+):\d+/)?.[1];
+    throw Error('headless multi-voice fixture failed: '+step+(line?' at fixture line '+line:''));
+  }finally{await browser.close();}
+}
+test('可选 Chrome 320px 多音色批量导入、双人格草稿与绑定保存、超限保护及移除',
+  {timeout:45000,skip:!process.env.WHALECALL_PLAYWRIGHT?'preinstalled Playwright unavailable':false},async t=>{
+    const seed=await fakeSeed(t),{chromium}=await import(pathToFileURL(process.env.WHALECALL_PLAYWRIGHT).href);
+    await withHost(t,{seed,freshSetup:true,multiPersona:true},(base,_memory,fixture)=>multiVoiceBrowserFlow(base,seed,fixture,chromium));
+  });
+nodeTest('可选 Chrome 320px 多音色和人格绑定（独立 mock Context）',
+  {timeout:45000,skip:!process.env.WHALECALL_PLAYWRIGHT?'preinstalled Playwright unavailable':false},async t=>{
+    const seed=await fakeSeed(t),{chromium}=await import(pathToFileURL(process.env.WHALECALL_PLAYWRIGHT).href);
+    await withMockDirectHost(t,{seed,freshSetup:true,multiPersona:true},(base,_memory,fixture)=>multiVoiceBrowserFlow(base,seed,fixture,chromium));
   });
 
 test('可选 Chrome 320px 直连设置面板二次授权、启动停止且无凭据泄露',

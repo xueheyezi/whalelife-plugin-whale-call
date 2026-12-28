@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setTimeout as delay} from 'node:timers/promises';
 import {delivery,defaults,Overlap,speakerId} from '../src/delivery.ts';
-import {seedOptions,createSession,supportsMusic,validKey} from '../src/seed.ts';
+import {seedOptions,createSession,supportsMusic,validKey,parseCustomVoices} from '../src/seed.ts';
 import {parsePersona,PersonaPlan} from '../src/persona.ts';
 import {binding} from './persona-fixture.mjs';
 import {Realtime} from '../src/realtime.ts';
@@ -15,6 +15,23 @@ import {until} from './fake-media.mjs';
 import {bytes} from '../src/pcm.ts';
 
 const balanced={tone:'vivi',speed:-4,loudness:0,normalize:true,interruption:'balanced'};
+test('多音色库严格规范化名称、模型及数量，不将资料库发送给模型',()=>{
+  const a={id:'S_fixture_alpha',label:'  合成音色甲  ',ttsModel:'doubao-seed-tts-3.0'};
+  const b=Object.assign(Object.create(null),{id:'fixture_beta',label:'合成音色乙'});
+  assert.deepEqual(parseCustomVoices([a,b]),[
+    {id:a.id,label:'合成音色甲',ttsModel:'doubao-seed-tts-3.0'},{id:b.id,label:b.label}]);
+  assert.deepEqual(parseCustomVoices([]),[]);
+  const full=Array.from({length:32},(_,i)=>({id:'fixture_'+i,label:'演示 '+i}));
+  assert.equal(parseCustomVoices(full).length,32);
+  for(const bad of [null,{},[a,a],[...full,{id:'overflow',label:'额外'}],[{...a,id:'bad id'}],
+    [{...a,ttsModel:'invalid'}],[{...a,apiKey:'fixture'}],[Object.create({id:'fixture',label:'测试'})],
+    ...['','   ','https://example.invalid','编号 12345','api_key','token','密码','密钥','<不应保存>','控制\u202e字符','换\n行','海'.repeat(41)]
+      .map(label=>[{...a,label}])])assert.throws(()=>parseCustomVoices(bad),/自定义音色库无效/);
+  const opts=seedOptions({enabled:true,provider:'seeduplex',voice:b.id,customVoices:[a,b]},'fixture-voice-key-123456');
+  assert.equal(opts.voice,b.id);assert.equal(Object.hasOwn(opts,'customVoices'),false);
+  assert.ok(!JSON.stringify(createSession(opts.voice)).includes(a.id));
+  assert.throws(()=>seedOptions({enabled:true,provider:'seeduplex',customVoices:[a,a]},'fixture-voice-key-123456'));
+});
 test('官方内置音色与唱歌兼容性按实际音色守卫，不误启复刻或 TTS3',()=>{
   for(const [tone,id] of [['vivi','zh_female_vv_jupiter_bigtts'],['xiaohe','zh_female_xiaohe_jupiter_bigtts'],
     ['yunzhou','zh_male_yunzhou_jupiter_bigtts'],['xiaotian','zh_male_xiaotian_jupiter_bigtts']]){

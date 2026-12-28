@@ -312,15 +312,17 @@ if(playwrightPath){
     }
   }catch{/* Missing optional local installation: explicitly skipped. */}
 }
+const browserSafetyArgs=['--disable-background-networking','--disable-sync','--disable-component-update',
+  '--no-first-run','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost',
+  '--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--mute-audio'];
 test('optional headless Chrome: 390px portrait, fragment and manual pairing, buffer switch, fake audio, interrupt, hangup and no console errors',
   {skip:chromium?false:'WHALECALL_PLAYWRIGHT with installed Chromium not available'},async t=>{
     const remembered=[],f=await allowedLocal(t,{prepareSession:async()=>({instructions:'fixture only',
       remember:pair=>remembered.push(pair)})});let browser;
     try{
       browser=await chromium.launch({...(browserChannel?{channel:browserChannel}:{}),headless:true,
-        args:['--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream',
-          '--autoplay-policy=no-user-gesture-required']});
-      const context=await browser.newContext({permissions:['microphone'],viewport:{width:390,height:844}});
+        args:[...browserSafetyArgs,'--autoplay-policy=no-user-gesture-required']});
+      const context=await browser.newContext({permissions:['microphone'],viewport:{width:390,height:844},serviceWorkers:'block'});
       await context.route('**/*',route=>{
         const url=new URL(route.request().url());
         return url.origin===new URL(f.info.url).origin||url.protocol==='data:'?route.continue():route.abort();
@@ -380,9 +382,9 @@ test('portrait blinks at rest and moves lips only on local playback, closing on 
   {skip:chromium?false:'WHALECALL_PLAYWRIGHT with installed Chromium not available'},async t=>{
     const f=await allowedLocal(t);
     const browser=await chromium.launch({...(browserChannel?{channel:browserChannel}:{}),headless:true,
-      args:['--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--mute-audio']});
+      args:browserSafetyArgs});
     t.after(()=>browser.close());
-    const page=await browser.newPage({permissions:['microphone'],reducedMotion:'no-preference',viewport:{width:360,height:800}});
+    const page=await browser.newPage({permissions:['microphone'],reducedMotion:'no-preference',viewport:{width:360,height:800},serviceWorkers:'block'});
     const errors=[];
     page.on('pageerror',()=>errors.push('pageerror'));
     await page.route('**/*',r=>new URL(r.request().url()).origin===new URL(f.info.url).origin?r.continue():r.abort());
@@ -421,6 +423,35 @@ test('portrait blinks at rest and moves lips only on local playback, closing on 
     await page.click('#hangup');
     assert.equal(await shape(),rest);
     assert.deepEqual(errors,[]);
+  });
+test('portrait expression defaults ON even when OS reduced motion is active on initial load, user can toggle OFF and ON',
+  {skip:chromium?false:'WHALECALL_PLAYWRIGHT with installed Chromium not available'},async t=>{
+    const f=await allowedLocal(t),browser=await chromium.launch({...(browserChannel?{channel:browserChannel}:{}),
+      headless:true,args:browserSafetyArgs});
+    try{
+      const page=await browser.newPage({permissions:['microphone'],reducedMotion:'reduce',viewport:{width:360,height:800},serviceWorkers:'block'});
+      const errors=[];page.on('pageerror',()=>errors.push(1));
+      await page.route('**/*',route=>new URL(route.request().url()).origin===new URL(f.info.url).origin?route.continue():route.abort());
+      await page.goto(f.info.url+'#token='+f.info.token);await page.waitForSelector('#start:enabled');
+      assert.equal(await page.getAttribute('#motion','aria-pressed'),'true');
+      assert.equal(await page.textContent('#motionLabel'),'表情开');
+      const rest=await page.getAttribute('#lips','d');
+      await page.waitForFunction(()=>document.getElementById('blink').getAttribute('visibility')==='visible',null,{timeout:7000});
+      await page.click('label[for="barge"]');await page.click('#start');
+      await until(()=>f.seed.events('input_audio_buffer.append').length>5);
+      f.seed.output('started',1);f.seed.output('delta',1,{delta:Buffer.from(pcm(24000,4500)).toString('base64')});
+      await page.waitForFunction(d=>document.getElementById('lips').getAttribute('d')!==d,rest,{timeout:2500});
+      await page.click('#motion');assert.equal(await page.getAttribute('#motion','aria-pressed'),'false');
+      assert.equal(await page.textContent('#motionLabel'),'表情关');
+      assert.equal(await page.getAttribute('#lips','d'),rest);
+      assert.equal(await page.getAttribute('#blink','visibility'),'hidden');
+      await page.click('#motion');assert.equal(await page.getAttribute('#motion','aria-pressed'),'true');
+      f.seed.output('delta',1,{delta:Buffer.from(pcm(12000,4500)).toString('base64')});
+      await page.waitForFunction(d=>document.getElementById('lips').getAttribute('d')!==d,rest,{timeout:2500});
+      await page.click('#hangup');assert.equal(await page.getAttribute('#lips','d'),rest);
+      assert.equal(errors.length,0);
+    }catch{throw Error('headless initial reduced-motion fixture failed');}
+    finally{await browser.close();}
   });
 test('timed portrait cues follow speaker time, skip missed frames, handle closure and leave no timer after stop',async()=>{
   const code=await readFile(new URL('../web-call/face.js',import.meta.url),'utf8');

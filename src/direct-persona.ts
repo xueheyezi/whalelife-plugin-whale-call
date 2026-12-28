@@ -6,12 +6,15 @@ import type {Context} from 'whalelife';
 import {createHash,randomUUID} from 'node:crypto';
 import {excerpt,type Pair,type PersonaState} from './persona.ts';
 import {validatePublicOrigin,type EotMode,type PreparedDirect} from './direct-server.ts';
+import type {TtsModel} from './seed.ts';
 
 type Row=Record<string,unknown>;
+export type PersonaProfile={voice:string;ttsModel?:TtsModel;style:string;background:string;sessionId?:string};
 export type DirectConfig={
   sessionId:string;personaId:string;matchName:string;port:number;maxSeconds:number;
   publicOrigin?:string;style:string;background:string;recentPairs:number;
   rememberCalls:boolean;shareWithChat:boolean;eotMode:EotMode;bargeIn:boolean;
+  profiles?:Record<string,PersonaProfile>;
 };
 const object=(value:unknown):value is Row=>!!value&&typeof value==='object'&&!Array.isArray(value);
 const int=(value:unknown,min:number,max:number):value is number=>
@@ -33,11 +36,30 @@ function identifier(value:unknown):value is string{
   return typeof value==='string'&&value.length<=128&&!!value.trim()&&value===value.trim()&&
     !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/u.test(value);
 }
+const plain=(value:unknown):value is Row=>object(value)&&
+  (Object.getPrototypeOf(value)===Object.prototype||Object.getPrototypeOf(value)===null);
+export function parsePersonaProfiles(raw:unknown):Record<string,PersonaProfile>{
+  if(!plain(raw)||Object.keys(raw).length>24)throw Error('人格音色绑定无效');
+  const profiles=Object.create(null) as Record<string,PersonaProfile>;
+  for(const [personaId,entry] of Object.entries(raw)){
+    if(!identifier(personaId)||['__proto__','constructor','prototype'].includes(personaId)||
+       !plain(entry)||Object.keys(entry).some(k=>!['voice','ttsModel','style','background','sessionId'].includes(k))||
+       !Object.hasOwn(entry,'voice'))throw Error('人格音色绑定无效');
+    const optional=(key:string)=>Object.hasOwn(entry,key)?entry[key]:undefined;
+    const voice=entry.voice,ttsModel=optional('ttsModel'),sessionId=optional('sessionId');
+    if(typeof voice!=='string'||!/^[a-zA-Z0-9_-]{1,96}$/.test(voice)||
+       (ttsModel!==undefined&&ttsModel!=='doubao-seed-tts-3.0')||
+       (sessionId!==undefined&&sessionId!==''&&!identifier(sessionId)))throw Error('人格音色绑定无效');
+    profiles[personaId]={voice,...(ttsModel?{ttsModel}:{}),style:setting(optional('style'),480),
+      background:setting(optional('background'),480),...(identifier(sessionId)?{sessionId}:{})};
+  }
+  return profiles;
+}
 
 export function parseDirectConfig(raw:unknown):DirectConfig|null{
   if(!object(raw)||raw.enabled!==true)return null;
   const allowed=['enabled','sessionId','personaId','matchName','port','maxSeconds','publicOrigin',
-    'style','background','recentPairs','rememberCalls','shareWithChat','eotMode','bargeIn'];
+    'style','background','recentPairs','rememberCalls','shareWithChat','eotMode','bargeIn','profiles'];
   const {sessionId,personaId,port=6130,maxSeconds=120,recentPairs=0,rememberCalls=false,
     shareWithChat=false,eotMode='client',bargeIn=true}=raw;
   if(Object.keys(raw).some(k=>!allowed.includes(k))||!identifier(sessionId)||!identifier(personaId)||
@@ -49,7 +71,8 @@ export function parseDirectConfig(raw:unknown):DirectConfig|null{
   if(matchName!==raw.matchName)throw Error('直连人格名称无效');
   const publicOrigin=raw.publicOrigin===undefined?undefined:validatePublicOrigin(raw.publicOrigin);
   return {sessionId,personaId,matchName,port,maxSeconds,...(publicOrigin?{publicOrigin}:{}),
-    style:setting(raw.style,480),background:setting(raw.background,480),recentPairs,rememberCalls,shareWithChat,eotMode,bargeIn};
+    style:setting(raw.style,480),background:setting(raw.background,480),recentPairs,rememberCalls,shareWithChat,eotMode,bargeIn,
+    ...(raw.profiles!==undefined?{profiles:parsePersonaProfiles(raw.profiles)}:{})};
 }
 
 // Select adjacent stored user/assistant messages only from the current

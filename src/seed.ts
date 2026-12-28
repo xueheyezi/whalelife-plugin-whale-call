@@ -8,6 +8,7 @@ import { cadence, defaults, delivery, speakerId, type Delivery } from './deliver
 
 const endpoint='wss://openspeech.bytedance.com/api/v3/duplex/realtime/dialogue';
 export type TtsModel='doubao-seed-tts-3.0';
+export type CustomVoice={id:string;label:string;ttsModel?:TtsModel};
 export type WebSearchType='web_custom_api'|'web_global_api';
 export type WebSearchConfig={enabled:boolean;type:WebSearchType};
 export type SeedFeatures={enableMusic?:boolean;webSearch?:{type:WebSearchType;apiKey:string}};
@@ -18,6 +19,27 @@ export function validKey(value:unknown):value is string {
 }
 export function supportsMusic(voice:string,tone:Delivery['tone']='configured',ttsModel?:TtsModel):boolean{
   return tone!=='configured'||(ttsModel!=='doubao-seed-tts-3.0'&&!/^S_/.test(voice));
+}
+const badVoiceLabel=/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u;
+const sensitiveVoiceLabel=/(?:\d[\s-]*){5}|https?:|www\.|@|(?:api[_ -]?key|bearer|password|secret|token)\b|(?:密码|口令|验证码|密钥|私钥|身份证|银行卡)|[a-z0-9_-]{24,}|[<>]/iu;
+export function parseCustomVoices(raw:unknown):CustomVoice[]{
+  if(!Array.isArray(raw)||raw.length>32)throw Error('自定义音色库无效');
+  const voices:CustomVoice[]=[],ids=new Set<string>();
+  for(const item of raw){
+    if(!item||typeof item!=='object'||Array.isArray(item)||
+       (Object.getPrototypeOf(item)!==Object.prototype&&Object.getPrototypeOf(item)!==null)||
+       Object.keys(item).some(k=>!['id','label','ttsModel'].includes(k))||
+       !Object.hasOwn(item,'id')||!Object.hasOwn(item,'label'))throw Error('自定义音色库无效');
+    const {id,label}=item;
+    const ttsModel=Object.hasOwn(item,'ttsModel')?item.ttsModel:undefined;
+    if(typeof id!=='string'||!/^[a-zA-Z0-9_-]{1,96}$/.test(id)||ids.has(id)||
+       typeof label!=='string'||badVoiceLabel.test(label)||
+       (ttsModel!==undefined&&ttsModel!=='doubao-seed-tts-3.0'))throw Error('自定义音色库无效');
+    const name=label.trim();
+    if(!name||[...name].length>40||sensitiveVoiceLabel.test(name))throw Error('自定义音色库无效');
+    ids.add(id);voices.push({id,label:name,...(ttsModel?{ttsModel}:{})});
+  }
+  return voices;
 }
 export function webSearchConfig(raw:unknown):WebSearchConfig{
   const value=record(raw),{enabled,type='web_custom_api'}=value;
@@ -33,7 +55,8 @@ export function seedOptions(raw:unknown, key:string,webSearchKey?:string): SeedO
       !/^[a-zA-Z0-9_-]{1,96}$/.test(voice) || !validKey(key) ||
       (ttsModel!==undefined && ttsModel!=='doubao-seed-tts-3.0') ||
       (enableMusic!==undefined&&typeof enableMusic!=='boolean')||
-      Object.keys(config).some(k=>!['enabled','provider','voice','delivery','ttsModel','enableMusic','webSearch'].includes(k))) throw Error('语音设置无效');
+      Object.keys(config).some(k=>!['enabled','provider','voice','delivery','ttsModel','enableMusic','webSearch','customVoices'].includes(k))) throw Error('语音设置无效');
+  if(config.customVoices!==undefined)parseCustomVoices(config.customVoices);
   const search=config.webSearch===undefined?undefined:webSearchConfig(config.webSearch);
   if(search?.enabled&&(!validKey(webSearchKey)||webSearchKey===key))throw Error('语音设置无效');
   return {voice, ...(ttsModel?{ttsModel}:{}),...(enableMusic!==undefined?{enableMusic}:{}),

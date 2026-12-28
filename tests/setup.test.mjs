@@ -20,11 +20,12 @@ import {confirmDirect,runDirect} from '../scripts/direct-voice.mjs';
 
 const root=fileURLToPath(new URL('../',import.meta.url));
 const name='测试人格',personaId='fixture-persona',sessionId='fixture-session';
+const otherPersona='fixture-persona-b',otherSession='fixture-session-b',otherName='测试人格乙';
 const noLeak=(result,...keys)=>assert.ok(keys.every(key=>!JSON.stringify(result).includes(key)));
 const until=async fn=>{const deadline=Date.now()+5000;while(!await fn()){
   if(Date.now()>deadline)throw Error('fixture deadline');await delay(10);}};
 const missing=error=>error?.code==='ENOENT';
-async function fixture(t,initial={}){
+async function fixture(t,initial={},multi=false){
   const parent=join(root,'.artifacts','tests');await mkdir(parent,{recursive:true});
   assert.equal(await realpath(parent),parent);
   assert.equal((await lstat(parent)).isSymbolicLink(),false);
@@ -57,8 +58,9 @@ async function fixture(t,initial={}){
     config:{read:readConfig,save:async(file,value)=>{
       calls.saves++;await hooks.beforeSave?.(file,value);await writeConfig(file,value);
     }},
-    personas:{list:()=>{calls.personas++;return [{id:personaId,name}];}},
-    sessions:{list:async()=>{calls.sessions++;return [{id:sessionId,name:'  测试会话  '},{id:'unnamed-session'}];},
+    personas:{list:()=>{calls.personas++;return [{id:personaId,name},...(multi?[{id:otherPersona,name:otherName}]:[])];}},
+    sessions:{list:async()=>{calls.sessions++;return [{id:sessionId,name:'  测试会话  '},{id:'unnamed-session'},
+      ...(multi?[{id:otherSession,name:'测试会话乙'}]:[])];},
       context:async()=>{throw Error('history must not be read');}},
     memory:{readSession:async()=>{throw Error('history must not be read');}},
     effect:fn=>{const stop=fn();cleanup.push(stop);return stop;},
@@ -124,7 +126,7 @@ test('fresh setup view, distinct credentials, hot reload, preserve/clear keys, b
   await rejected(await f.post('setup-view',undefined,{'X-Whale-Call':'wrong'}),400);
   await rejected(await f.post('setup-view',{}),400);
   assert.equal((await fetch(f.base+'setup-save',{method:'POST',headers:{'X-Whale-Call':'control',
-    'Content-Type':'application/json'},body:'x'.repeat(8193)})).status,400);
+    'Content-Type':'application/json'},body:'x'.repeat(65537)})).status,400);
   const first=await accepted(await f.save(settings(fresh.revision,{voiceKey:f.seed.key,webSearchKey:search})),keys);
   assert.equal(first.state.phase,'direct');assert.equal(first.setup.revision===fresh.revision,false);
   assert.deepEqual(first.state.direct.features,{enableMusic:true,musicEffective:false,webSearchEnabled:true,
@@ -203,6 +205,72 @@ test('serialized setup saves and rollback preserve prior settings and secrets; h
   await f.close();assert.equal(f.seed.events('session.close').length,1);assert.equal(f.cleanup.length,1);
   const probe=createServer(),port=Number(new URL(pair.localUrl).port);
   try{probe.listen(port,'127.0.0.1');await once(probe,'listening');}finally{await new Promise(resolve=>probe.close(()=>resolve()));}
+});
+
+test('multi-voice library and two per-persona profiles persist across active switching, omission and explicit removal',async t=>{
+  const f=await fixture(t,{},true),key=f.seed.key,search=randomUUID(),keys=[key,search];
+  const views=[{id:'S_fixture_a',label:'测试复刻甲',ttsModel:'doubao-seed-tts-3.0'},
+    {id:'fixture_s2s_b',label:'测试音色乙'}];
+  const profiles={
+    [personaId]:{voice:views[0].id,ttsModel:views[0].ttsModel,style:'轻声甲',background:'合成背景甲',sessionId},
+    [otherPersona]:{voice:views[1].id,style:'轻声乙',background:'合成背景乙',sessionId:otherSession}
+  };
+  const fresh=await f.view();assert.deepEqual(fresh.realtime.customVoices,[]);assert.deepEqual(fresh.direct.profiles,{});
+  const first=await accepted(await f.save(settings(fresh.revision,{voiceKey:key,webSearchKey:search,
+    voice:views[0].id,ttsModel:views[0].ttsModel,style:'生效甲',background:'合成背景甲',customVoices:views,profiles})),keys);
+  const expected={...profiles,[personaId]:{...profiles[personaId],style:'生效甲'}};
+  assert.deepEqual(first.setup.realtime.customVoices,views);assert.deepEqual(first.setup.direct.profiles,expected);
+  assert.equal(first.state.direct.features.musicEffective,false);assert.equal(first.state.direct.persona.name,name);
+  noLeak(first.state,...keys,views[0].id,views[1].id,personaId,otherPersona,sessionId,otherSession,'合成背景甲','合成背景乙');
+  const second=await accepted(await f.save(settings(first.setup.revision,{personaId:otherPersona,sessionId:otherSession,
+    voice:views[1].id,ttsModel:'',style:'轻声乙',background:'合成背景乙'})),keys);
+  assert.equal(second.state.direct.persona.name,otherName);assert.equal(second.state.direct.features.musicEffective,true);
+  assert.deepEqual(second.setup.direct.profiles,expected);assert.deepEqual(second.setup.realtime.customVoices,views);
+  const savedDirect=await f.readConfig('direct.json'),savedRealtime=await f.readConfig('realtime.json');
+  assert.deepEqual(savedDirect.profiles,expected);assert.deepEqual(savedRealtime.customVoices,views);
+  assert.equal(savedDirect.personaId,otherPersona);assert.equal(savedRealtime.voice,views[1].id);
+  assert.ok(await f.readKey('realtime.key')===key&&await f.readKey('websearch.key')===search);
+  const count=f.calls.saves;
+  for(const patch of [{customVoices:[...views,views[0]]},{customVoices:[{id:key,label:'合成条目'}]},
+    {profiles:{[key]:{voice:'fixture_voice'}}},{profiles:JSON.parse('{"__proto__":{"voice":"fixture"}}')},
+    {profiles:{[personaId]:{voice:'fixture_voice',style:'密码'}}},
+    {profiles:Object.fromEntries(Array.from({length:24},(_,i)=>['inactive-'+i,{voice:'fixture_voice'}]))}]){
+    await rejected(await f.save(settings(second.setup.revision,{personaId:otherPersona,sessionId:otherSession,
+      voice:views[1].id,ttsModel:'',...patch})),400,keys);
+  }
+  assert.equal(f.calls.saves,count);assert.deepEqual(await f.readConfig('direct.json'),savedDirect);
+  assert.deepEqual(await f.readConfig('realtime.json'),savedRealtime);
+  assert.equal((await f.act('directStart',second.state.revision)).status,200);
+  await until(async()=> (await f.state()).direct?.phase==='running');
+  const pair=await (await f.post('direct-pairing')).json(),ws=new WebSocket(pair.localUrl.replace('http:','ws:')+'ws',{origin:new URL(pair.localUrl).origin});
+  const events=[];ws.on('error',()=>{});ws.on('message',(raw,binary)=>{if(!binary)events.push(JSON.parse(raw.toString()));});
+  await once(ws,'open');ws.send(JSON.stringify({type:'auth',token:pair.token}));
+  await until(()=>events.some(e=>e.type==='ready'));assert.equal(events.find(e=>e.type==='ready').personaName,otherName);
+  ws.send(JSON.stringify({type:'start'}));await until(()=>events.some(e=>e.kind==='ready'));
+  const packet=f.seed.events('session.create')[0];assert.ok(packet.session.audio.output.voice===views[1].id);
+  assert.equal(packet.extension.dialog.extra.enable_music,true);
+  noLeak(await f.state(),...keys,views[1].id,otherPersona,otherSession,pair.token);
+  assert.equal((await f.act('directStop',(await f.state()).revision)).status,200);
+  await until(async()=> (await f.state()).direct?.phase==='idle');
+  const removed=await accepted(await f.save(settings(second.setup.revision,{personaId:otherPersona,sessionId:otherSession,
+    voice:views[1].id,ttsModel:'',style:'轻声乙',background:'合成背景乙',customVoices:[],profiles:{}})),keys);
+  assert.deepEqual(removed.setup.realtime.customVoices,[]);
+  assert.deepEqual(removed.setup.direct.profiles,{[otherPersona]:expected[otherPersona]});
+});
+
+test('64 KiB request cap accepts large normalized profiles and rejects excessive total bytes without writing',async t=>{
+  const f=await fixture(t),key=f.seed.key,search=randomUUID();
+  const fresh=await f.view();
+  const makeProfiles=(count,length)=>Object.fromEntries(Array.from({length:count},(_,i)=>[
+    i===0?personaId:'inactive-'+i,{voice:'fixture_voice',style:'海'.repeat(length),background:'风'.repeat(length)}]));
+  const large=settings(fresh.revision,{voiceKey:key,webSearchKey:search,profiles:makeProfiles(12,350)});
+  assert.ok(Buffer.byteLength(JSON.stringify(large))>8192&&Buffer.byteLength(JSON.stringify(large))<65536);
+  const saved=await accepted(await f.save(large),[key,search]);assert.equal(Object.keys(saved.setup.direct.profiles).length,12);
+  const old=await f.readConfig('direct.json'),saves=f.calls.saves;
+  const huge=settings(saved.setup.revision,{profiles:makeProfiles(24,480)});
+  assert.ok(Buffer.byteLength(JSON.stringify(huge))>65536);
+  await rejected(await f.save(huge),400,[key,search]);
+  assert.equal(f.calls.saves,saves);assert.deepEqual(await f.readConfig('direct.json'),old);
 });
 
 test('legacy enabled call/manual prevents setup enumeration and mutation even when locked',async t=>{

@@ -11,7 +11,7 @@ import WebSocket from 'ws';
 import {fakeSeed,asr,tts} from './fake-seed.mjs';
 import {defaults} from '../src/delivery.ts';
 import {createDirectServer} from '../src/direct-server.ts';
-import {parseDirectConfig,recentDirectChats,DirectPersonaPlan} from '../src/direct-persona.ts';
+import {parseDirectConfig,parsePersonaProfiles,recentDirectChats,DirectPersonaPlan} from '../src/direct-persona.ts';
 import {DirectHost,directActions} from '../src/direct-host.ts';
 
 const sessionId='fixture-session',personaId='fixture-persona',matchName='测试鱼';
@@ -27,6 +27,31 @@ const row=(role,text,patch={})=>({type:'message',session:sessionId,persona_id:pe
   persona_revision:'revision-a',channel:'web',role,text,...patch});
 const pairRows=(question='今天走走吗',answer='去散散步吧',patch={})=>[row('user',question,patch),row('assistant',answer,patch)];
 const history=()=>[...pairRows(),...pairRows('晚上吃饭吧','好呀',{channel:'qq'})];
+
+test('persona profiles are bounded plain maps, retain exact voice bindings and reject unsafe keys/text',()=>{
+  const profiles={
+    'fixture-a':{voice:'S_fixture_a',ttsModel:'doubao-seed-tts-3.0',style:'  温柔轻声  ',background:'一起散步',sessionId:'fixture-session-a'},
+    'fixture-b':{voice:'fixture_b',style:'轻快',sessionId:''}
+  };
+  const parsed=parsePersonaProfiles(profiles);
+  assert.equal(Object.getPrototypeOf(parsed),null);
+  assert.deepEqual({...parsed},{'fixture-a':{voice:'S_fixture_a',ttsModel:'doubao-seed-tts-3.0',
+    style:'温柔轻声',background:'一起散步',sessionId:'fixture-session-a'},'fixture-b':{voice:'fixture_b',style:'轻快',background:''}});
+  assert.deepEqual({...config({profiles}).profiles},{...parsed});
+  assert.equal(Object.hasOwn(config(),'profiles'),false);
+  assert.equal(Object.keys(config({profiles:{}}).profiles).length,0);
+  const full=Object.fromEntries(Array.from({length:24},(_,i)=>['fixture-'+i,{voice:'fixture_'+i}]));
+  assert.equal(Object.keys(parsePersonaProfiles(full)).length,24);
+  for(const bad of [null,[],{...full,extra:{voice:'extra'}},JSON.parse('{"__proto__":{"voice":"fixture"}}'),
+    {constructor:{voice:'fixture'}},{prototype:{voice:'fixture'}},{' bad':{voice:'fixture'}},
+    {'fixture-a':{voice:'bad voice'}},{'fixture-a':{voice:'fixture',ttsModel:'bad'}},
+    {'fixture-a':{voice:'fixture',sessionId:' bad'}},{'fixture-a':{voice:'fixture',key:'fixture'}},
+    {'fixture-a':{voice:'fixture',style:'密码'}},{'fixture-a':{voice:'fixture',background:'https://example.invalid'}},
+    {'fixture-a':{voice:'fixture',style:'编号12345'}},{'fixture-a':{voice:'fixture',background:'\u202e控制'}}]){
+    assert.throws(()=>parsePersonaProfiles(bad));
+    assert.throws(()=>config({profiles:bad}));
+  }
+});
 
 test('direct configuration is disabled unless explicitly true, binds exact name and validates all allowlisted options',()=>{
   for(const value of [null,{},[],false,{enabled:false},{enabled:'true'}])assert.equal(parseDirectConfig(value),null);

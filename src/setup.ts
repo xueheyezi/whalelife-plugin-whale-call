@@ -8,8 +8,8 @@ import {lstat,realpath,mkdir,open,rename,unlink} from 'node:fs/promises';
 import {dirname,join,resolve} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {defaults,delivery} from './delivery.ts';
-import {seedOptions,validKey,webSearchConfig,type WebSearchConfig} from './seed.ts';
-import {parseDirectConfig,type DirectConfig} from './direct-persona.ts';
+import {seedOptions,validKey,webSearchConfig,parseCustomVoices,type WebSearchConfig} from './seed.ts';
+import {parseDirectConfig,parsePersonaProfiles,type DirectConfig,type PersonaProfile} from './direct-persona.ts';
 
 export const VOICE_PRESETS=[
   {id:'zh_female_vv_jupiter_bigtts',tone:'vivi',label:'Vivi 2.0 · 灵动女声（支持唱歌）'},
@@ -116,12 +116,19 @@ function validatedDirect(row:Row,sessionId:string,personaId:string,matchName:str
   return {...parsed,sessionId,personaId,matchName};
 }
 function defaultDirect():DirectConfig{return validatedDirect({},'','','');}
+function safeProfiles(raw:unknown):Record<string,PersonaProfile>{
+  try{return raw===undefined?Object.create(null):parsePersonaProfiles(raw);}
+  catch{return Object.create(null);}
+}
+function safeVoices(raw:unknown){
+  try{return raw===undefined?[]:parseCustomVoices(raw);}catch{return [];}
+}
 function directView(value:unknown){
   const row=plain(value)?value:{};
   let settings=defaultDirect();
   try{settings=validatedDirect(row,id(row.sessionId)??'',id(row.personaId)??'',
     typeof row.matchName==='string'?row.matchName:'');}catch{/* safe defaults */}
-  return {...settings,enabled:row.enabled===true,publicOrigin:settings.publicOrigin??''};
+  return {...settings,enabled:row.enabled===true,publicOrigin:settings.publicOrigin??'',profiles:safeProfiles(row.profiles)};
 }
 function realtimeView(value:unknown){
   const row=plain(value)?value:{};
@@ -130,13 +137,13 @@ function realtimeView(value:unknown){
   try{if(row.webSearch!==undefined)search=webSearchConfig(row.webSearch);}catch{/* defaults */}
   return {enabled:row.enabled===true,voice:voiceId(row.voice)?row.voice:defaultVoice,
     ttsModel:row.ttsModel==='doubao-seed-tts-3.0'?row.ttsModel:'',delivery:checkedDelivery,
-    enableMusic:row.enableMusic===true,webSearch:search};
+    enableMusic:row.enableMusic===true,webSearch:search,customVoices:safeVoices(row.customVoices)};
 }
 function noSecret(value:unknown,keys:(string|undefined)[]){
   // Treat any valid credential echoed into an otherwise permitted setting
   // as invalid, rather than accidentally reflecting it in a view.
   const contains=(item:unknown,key:string):boolean=>typeof item==='string'?item.includes(key):
-    !!item&&typeof item==='object'&&Object.values(item).some(child=>contains(child,key));
+    !!item&&typeof item==='object'&&Object.entries(item).some(([field,child])=>field.includes(key)||contains(child,key));
   if(keys.some(key=>validKey(key)&&contains(value,key)))throw invalid();
 }
 export async function readSetupView(ctx:Context,dataDir:string,state:SetupState){
@@ -159,7 +166,7 @@ export async function readSetupView(ctx:Context,dataDir:string,state:SetupState)
 
 const allowed=['revision','enabled','personaId','sessionId','port','maxSeconds','publicOrigin','style','background',
   'recentPairs','rememberCalls','shareWithChat','eotMode','bargeIn','voice','ttsModel','delivery','enableMusic',
-  'webSearch','voiceKey','clearVoiceKey','webSearchKey','clearWebSearchKey'];
+  'webSearch','voiceKey','clearVoiceKey','webSearchKey','clearWebSearchKey','customVoices','profiles'];
 const denied=(status:400|409|503,error:string)=>({ok:false as const,status,error});
 type Change={name:SecretName;prior:Secret;raw:string|undefined};
 function selectKey(row:Row,field:'voiceKey'|'webSearchKey',clear:'clearVoiceKey'|'clearWebSearchKey',
@@ -204,6 +211,10 @@ export async function saveSetup(ctx:Context,dataDir:string,rawInput:unknown,stat
       inspect(dataDir,'realtime.key'),inspect(dataDir,'websearch.key'),
       ctx.config.read('direct.json'),ctx.config.read('realtime.json')]);
     previousDirect=oldDirect;previousRealtime=oldRealtime;
+    const customVoices=row.customVoices!==undefined?parseCustomVoices(row.customVoices):
+      safeVoices(plain(oldRealtime)?oldRealtime.customVoices:undefined);
+    const nextProfiles=row.profiles!==undefined?parsePersonaProfiles(row.profiles):
+      safeProfiles(plain(oldDirect)?oldDirect.profiles:undefined);
     const v=selectKey(row,'voiceKey','clearVoiceKey',voicePrior,'realtime.key'),
       w=selectKey(row,'webSearchKey','clearWebSearchKey',searchPrior,'websearch.key');
     if(v.key&&v.key===w.key)throw invalid();
@@ -217,9 +228,16 @@ export async function saveSetup(ctx:Context,dataDir:string,rawInput:unknown,stat
     }else if(plain(oldDirect)&&oldDirect.personaId===personaId&&typeof oldDirect.matchName==='string'){
       matchName=directView(oldDirect).matchName;
     }
-    nextDirect={enabled,...validatedDirect(row,sessionId,personaId,matchName)};
+    const validated=validatedDirect(row,sessionId,personaId,matchName);
+    if(enabled){
+      nextProfiles[personaId]={voice,...(row.ttsModel==='doubao-seed-tts-3.0'?{ttsModel:row.ttsModel}:{}),
+        style:validated.style,background:validated.background,sessionId};
+    }
+    const profiles=parsePersonaProfiles(nextProfiles);
+    nextDirect={enabled,...validated,...(Object.keys(profiles).length?{profiles}:{})};
     nextRealtime={enabled,provider:'seeduplex',voice,
-      ...(row.ttsModel?{ttsModel:row.ttsModel}:{}),delivery:chosen,enableMusic,webSearch};
+      ...(row.ttsModel?{ttsModel:row.ttsModel}:{}),delivery:chosen,enableMusic,webSearch,
+      ...(customVoices.length||row.customVoices!==undefined||(plain(oldRealtime)&&oldRealtime.customVoices!==undefined)?{customVoices}:{})};
     if(enabled){
       if(!parseDirectConfig(nextDirect))throw invalid();
       seedOptions(nextRealtime,v.key,webSearch.enabled?w.key:undefined);

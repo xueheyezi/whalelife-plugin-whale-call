@@ -61,7 +61,7 @@
   const jaw=rest.slice();
   const teethPath=id('teeth');
   const mode=id('motion');
-  let manual=null,mouthSource=null;
+  let manual=true,mouthSource=null;
   function enabled(){return manual??!reduced.matches;}
   function showMouthSource(kind){
     if(kind!==mouthSource){mouthSource=kind;mode.setAttribute('data-mouth-source',kind);}
@@ -207,6 +207,6 @@
   mode.addEventListener('click',()=>setEnabled(!enabled()));
   window.whaleFace={start,stop,setEnabled};
   document.addEventListener('visibilitychange',syncMotion);
-  reduced.addEventListener?.('change',()=>{manual=null;syncMotion();});
+  reduced.addEventListener?.('change',()=>{manual=!reduced.matches;syncMotion();});
   syncMotion();
 })();

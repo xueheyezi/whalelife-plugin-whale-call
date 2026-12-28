@@ -151,7 +151,7 @@ async function readSetupBody(req:IncomingMessage,signal:AbortSignal){
     if(signal.aborted){abort();return undefined;}
     for await(const chunk of req.iterator({destroyOnReturn:false})){
       size+=chunk.length;
-      if(size>8192){chunk.fill(0);req.resume();return undefined;}
+      if(size>65536){chunk.fill(0);req.resume();return undefined;}
       chunks.push(chunk);
     }
     const data=Buffer.concat(chunks);
