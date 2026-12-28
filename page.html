@@ -173,6 +173,7 @@ button:disabled{cursor:default}
 <div><dt>默认自然插话</dt><dd id="directBarge">—</dd></div>
 <div><dt>联网搜索</dt><dd id="directWebSearch">—</dd></div>
 <div><dt>语气表现力</dt><dd id="directExpressiveness">—</dd></div>
+<div><dt>聊天通话邀请</dt><dd id="directChatInvite">—</dd></div>
 <div><dt>云端审核</dt><dd id="directAudit">—</dd></div>
 <div><dt>唱歌能力</dt><dd id="directMusic">—</dd></div>
 </dl>
@@ -206,6 +207,7 @@ button:disabled{cursor:default}
 </div>
 <div id="directPairButtons" hidden>
 <button type="button" id="directOpen">打开本机通话网页</button>
+<button type="button" id="directOpenMobile" hidden>打开手机通话页</button>
 <button type="button" id="directCopyCode">复制配对码</button>
 <button type="button" id="directCopyMobile" hidden>复制手机链接</button>
 </div>
@@ -288,6 +290,7 @@ button:disabled{cursor:default}
     </div>
     <label>判停方式<select id="setupEot"><option value="client">网页本地判停（更低延迟）</option><option value="server">云端判停</option></select></label>
     <label class="setupCheck"><input id="setupBargeIn" type="checkbox"><span>允许自然插话打断</span></label>
+    <label class="setupCheck"><input id="setupAllowChatInvite" type="checkbox"><span>允许人格在绑定私聊中发送一次性通话链接（5 分钟有效，无人连接自动停服；优先发手机 HTTPS 链接）</span></label>
     <label>手机 HTTPS Origin<input id="setupPublicOrigin" type="url" autocomplete="off" spellcheck="false" placeholder="可选，如 https://your-host.ts.net（不含路径）"><small>仅用于你已配置的 HTTPS 反向代理，不自动创建隧道。</small></label>
   </div>
 </fieldset>
@@ -495,6 +498,7 @@ function renderDirect(){
   byId('directBarge').textContent=d?(d.bargeIn?'启用':'关闭'):'—';
   const f=d?.features;
   byId('directExpressiveness').textContent=d?({calm:'沉稳克制',vivid:'丰富起伏'}[d.expressiveness]||'自然生动'):'—';
+  byId('directChatInvite').textContent=d?(d.allowChatInvite?'已启用':'已关闭'):'—';
   byId('directAudit').textContent=f?(f.strictAudit===false?'普通审核':'严格审核'):'—';
   byId('directWebSearch').textContent=f?(f.webSearchEnabled?(f.webSearchType==='web_global_api'?'已开启（Global）':'已开启（Custom）'):'未开启'):'—';
   byId('directMusic').textContent=f?(!f.enableMusic?'未开启':f.musicEffective?'已开启':'已开启（复刻/TTS3 自动跳过）'):'—';
@@ -522,8 +526,8 @@ function renderDirect(){
     (f?.webSearchEnabled?' 本次已开启内置联网搜索，可能产生额外的搜索 API 费用。':'');
   directConsentState();
   byId('directPairButtons').hidden=byId('directPairNotice').hidden=!running;
-  byId('directCopyMobile').hidden=!d?.hasRemote;
-  for(const id of ['directOpen','directCopyCode','directCopyMobile'])byId(id).disabled=!running||sending||setupSaving||pairingBusy;
+  byId('directOpenMobile').hidden=byId('directCopyMobile').hidden=!d?.hasRemote;
+  for(const id of ['directOpen','directOpenMobile','directCopyCode','directCopyMobile'])byId(id).disabled=!running||sending||setupSaving||pairingBusy;
   const r=d?.lastResult,m=r?.metrics;
   byId('directResult').hidden=!r;
   byId('directResultText').textContent=r?(r.closed?'云端关闭已确认':'云端关闭未确认')+
@@ -559,11 +563,18 @@ async function directPair(operation){
       byId('feedback').textContent='已请求打开本机通话网页；若被拦截，请核对弹窗权限。';
     }else{
       let value=pair.token;
-      if(operation==='mobile'){
+      if(operation==='mobile'||operation==='openMobile'){
         if(!view.direct.hasRemote||typeof pair.mobileUrl!=='string')throw Error();
         const mobile=new URL(pair.mobileUrl);
         if(mobile.protocol!=='https:'||pair.mobileUrl!==mobile.origin+'/'||mobile.username||mobile.password)throw Error();
         value=pair.mobileUrl+'#token='+pair.token;
+        if(operation==='openMobile'){
+          if(['127.0.0.1','localhost','[::1]','::1'].includes(location.hostname)){
+            window.open(value,'_blank','noopener,noreferrer');
+            byId('feedback').textContent='已请求打开手机通话页；若被拦截，请核对弹窗权限。';
+          }else location.assign(value);
+          return;
+        }
       }
       if(!navigator.clipboard?.writeText)throw Error();
       await navigator.clipboard.writeText(value);
@@ -596,7 +607,7 @@ function scrubSetupForm(){
   for(const id of ['setupPersona','setupSession','setupVoicePreset'])byId(id).replaceChildren();
   for(const id of ['setupVoiceId','setupStyle','setupBackground','setupPublicOrigin','setupPort','setupMaxSeconds',
     'setupNewVoiceLabel','setupNewVoiceId','setupBulkVoices'])setupSet(id,'');
-  for(const id of ['setupTts3','setupNormalize','setupWebSearch','setupMusic','setupRememberCalls','setupShareWithChat','setupBargeIn',
+  for(const id of ['setupTts3','setupNormalize','setupWebSearch','setupMusic','setupRememberCalls','setupShareWithChat','setupBargeIn','setupAllowChatInvite',
     'setupNewVoiceTts3','setupBulkTts3'])setupCheck(id,false);
   setupSet('setupSpeed','0');setupSet('setupLoudness','0');setupSet('setupRecentPairs','0');
   setupSet('setupStrictAudit','true');setupSet('setupExpressiveness','natural');
@@ -798,7 +809,7 @@ function populateSetup(data){
   setupSet('setupStyle',d.style);setupSet('setupBackground',d.background);setupSet('setupRecentPairs',d.recentPairs);
   setupCheck('setupRememberCalls',d.rememberCalls);setupCheck('setupShareWithChat',d.shareWithChat);
   setupSet('setupPort',d.port);setupSet('setupMaxSeconds',d.maxSeconds);setupSet('setupEot',d.eotMode);
-  setupCheck('setupBargeIn',d.bargeIn);setupSet('setupPublicOrigin',d.publicOrigin);
+  setupCheck('setupBargeIn',d.bargeIn);setupCheck('setupAllowChatInvite',d.allowChatInvite);setupSet('setupPublicOrigin',d.publicOrigin);
   byId('setupDisable').hidden=!d.enabled;
   currentPersonaId=setupValue('setupPersona');profileDirty=!!d.personaId&&d.personaId===currentPersonaId;
   renderVoicePresets();
@@ -916,7 +927,7 @@ function setupPayload(enabled){
     expressiveness:active?.expressiveness??setupValue('setupExpressiveness'),strictAudit:setupValue('setupStrictAudit')==='true',
     style:active?.style??setupValue('setupStyle'),background:active?.background??setupValue('setupBackground'),recentPairs:Number(setupValue('setupRecentPairs')),
     rememberCalls:setupChecked('setupRememberCalls'),shareWithChat:setupChecked('setupShareWithChat'),
-    eotMode:setupValue('setupEot'),bargeIn:setupChecked('setupBargeIn'),voice:setupValue('setupVoiceId').trim(),
+    eotMode:setupValue('setupEot'),bargeIn:setupChecked('setupBargeIn'),allowChatInvite:setupChecked('setupAllowChatInvite'),voice:setupValue('setupVoiceId').trim(),
     ttsModel:setupChecked('setupTts3')?'doubao-seed-tts-3.0':'',
     delivery:{tone:'configured',speed:Number(setupValue('setupSpeed')),loudness:Number(setupValue('setupLoudness')),
       normalize:setupChecked('setupNormalize'),interruption:setupData.realtime.delivery.interruption},
@@ -1184,6 +1195,7 @@ byId('directConfirm').onclick=()=>{
 };
 byId('directStop').onclick=()=>update('directStop');
 byId('directOpen').onclick=()=>directPair('open');
+byId('directOpenMobile').onclick=()=>directPair('openMobile');
 byId('directCopyCode').onclick=()=>directPair('code');
 byId('directCopyMobile').onclick=()=>directPair('mobile');
 byId('tone').onclick = () => update('tone');

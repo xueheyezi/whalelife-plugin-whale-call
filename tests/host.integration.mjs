@@ -22,7 +22,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { output } from '../scripts/build.mjs';
 
 const host = process.env.WHALELIFE_ROOT?resolve(process.env.WHALELIFE_ROOT):null;
-const hostAvailable=!!host&&['runtime','plugin-web','memory','memory-engine'].every(name=>
+const hostAvailable=!!host&&['runtime','plugin-web','memory','memory-engine','tools'].every(name=>
   existsSync(join(host,'core',name+'.ts')));
 // Do not substitute a production installation or install dependencies when
 // an independent source fixture has not been explicitly provided.
@@ -146,6 +146,8 @@ async function withHost(t, bridge, verify) {
   try {
     const {Memory}=await fromHost('memory');
     const {MemoryEngine}=await fromHost('memory-engine');
+    const {Tools}=await fromHost('tools'),tools=new Tools(logger);
+    await runtime.builtin('tools',tools);
     const {prepareSessionBackground}=await fromHost('session-background');
     const memory=new Memory(join(root,'memory'),logger);
     await memory.init();
@@ -185,9 +187,10 @@ async function withHost(t, bridge, verify) {
       }
     }
     const base = 'http://127.0.0.1:' + server.address().port + '/plugins/whale-call/';
-    await verify(base,memory,{data});
+    await verify(base,memory,{data,tools});
     await runtime.stop('whale-call');
     if (bridge?.afterStop) await bridge.afterStop();
+    assert.ok(!tools.list().some(t=>t.function.name==='whale_call_invite'));
     assert.equal(routes.pages().length, 0);
     assert.equal((await fetch(base + 'diagnose',{method:'POST'})).status, 404);
     assert.equal((await fetch(base + 'settings')).status, 404);
@@ -445,7 +448,7 @@ function chunkedPairing(base){
     req.on('error',reject);req.write('x');req.end();
   });
 }
-async function directClient(pair){
+async function directClient(pair,ready=true){
   const origin=new URL(pair.localUrl).origin;
   const ws=new WebSocket(pair.localUrl.replace('http:','ws:')+'ws',{origin}),events=[],frames=[];
   ws.on('error',()=>{});
@@ -453,7 +456,7 @@ async function directClient(pair){
   await once(ws,'open');
   const send=message=>ws.send(JSON.stringify(message));
   const wait=async predicate=>{await until(()=>events.some(predicate));return events.find(predicate);};
-  send({type:'auth',token:pair.token});await wait(e=>e.type==='ready');
+  send({type:'auth',token:pair.token});if(ready)await wait(e=>e.type==='ready');
   return {ws,events,frames,send,wait};
 }
 function directUtterance(seed,n,user,assistant,finish=true){
@@ -463,9 +466,9 @@ function directUtterance(seed,n,user,assistant,finish=true){
   seed.output('started',n);seed.output('delta',n,{delta:sample(3000,1920)});
   if(finish)seed.output('done',n);
 }
-async function assertReleased(seed,port){
+async function assertReleased(seed,port,minClose=2){
   await until(()=>seed.sessions.every(({socket})=>socket.readyState===3));
-  assert.ok(seed.events('session.close').length>=2);
+  assert.ok(seed.events('session.close').length>=minClose);
   // Prove the old port is no longer held without connecting to anything.
   const probe=createServer();
   try{probe.listen(port,'127.0.0.1');await once(probe,'listening');}
@@ -572,7 +575,7 @@ test('真实隔离宿主直连配对、完整播放记忆和私有跨次恢复�
 async function withMockDirectHost(t,settings,verify){
   const {plugin,data}=await disposablePackage(t);
   if(settings.seed)await seedFixture(data,settings.seed,settings.noKey,settings.freshSetup);
-  const abort=new AbortController(),routes=new Map(),cleanups=[],docs=new Map(),experiences=[];
+  const abort=new AbortController(),routes=new Map(),cleanups=[],docs=new Map(),experiences=[],tools=new Map();
   const configs={'direct.json':settings.direct,'call.json':settings.binding,'manual.json':settings.manual,
     'realtime.json':settings.seed&&!settings.freshSetup?{enabled:true,provider:'seeduplex'}:null};
   const ctx={signal:abort.signal,
@@ -581,6 +584,8 @@ async function withMockDirectHost(t,settings,verify){
       if(!['direct.json','realtime.json'].includes(name))throw Error('unexpected fixture config file');
       await writeFile(join(data,name),JSON.stringify(value));configs[name]=value;
     }},
+    tools:{registerTransient:tool=>{assert.ok(!tools.has(tool.name));tools.set(tool.name,tool);
+      return ()=>{if(tools.get(tool.name)===tool)tools.delete(tool.name);};}},
     effect:setup=>{const cleanup=setup();cleanups.push(cleanup);return cleanup;},
     personas:{list:()=>[{id:'demo-persona',name:'小潮'},...(settings.multiPersona?[{id:'demo-persona-b',name:'小汐'}]:[])]},
     sessions:{list:async()=>[{id:'demo-session'},...(settings.multiPersona?[{id:'demo-session-b',name:'合成会话乙'}]:[])],
@@ -611,10 +616,10 @@ async function withMockDirectHost(t,settings,verify){
       catch(error){if(attempt>=9||!['EADDRINUSE','EACCES'].includes(error.code))throw error;}
     }
     const base='http://127.0.0.1:'+server.address().port+'/plugins/whale-call/';
-    await verify(base,{docs,experiences},{data});
+    await verify(base,{docs,experiences},{data,tools});
   }finally{
     abort.abort();
-    await Promise.all(cleanups.map(fn=>fn()));
+    await Promise.all(cleanups.map(fn=>fn()));assert.equal(tools.size,0);
     await new Promise(resolve=>{server.close(()=>resolve());server.closeAllConnections();});
   }
 }
@@ -639,7 +644,7 @@ nodeTest('发布副本入口 mock Context：实际环回配对、记忆文档、
     const scripts=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
     assert.equal(scripts.length,1);new Script(scripts[0][1]);
     for(const id of ['directStart','directStop','directInfoConsent','directPaidConsent','directConfirm',
-      'directOpen','directCopyCode','directCopyMobile','directMemoryStats','directResultTiming','directWebSearch','directMusic','directExpressiveness','directAudit',
+      'directOpen','directOpenMobile','directChatInvite','setupAllowChatInvite','directCopyCode','directCopyMobile','directMemoryStats','directResultTiming','directWebSearch','directMusic','directExpressiveness','directAudit',
       'directMusicHint','setupBox','setupSummary','setupFields','setupPersona','setupSession','setupVoiceKey',
       'setupVoiceKeyState','setupClearVoiceWrap','setupClearVoiceKey','setupVoicePreset','setupVoiceId','setupTts3',
       'setupSpeed','setupSpeedValue','setupLoudness','setupLoudnessValue','setupNormalize','setupWebSearch','setupWebSearchType','setupStrictAudit','setupExpressiveness',
@@ -746,7 +751,9 @@ async function setupBrowserRoundtrip(base,seed,fixture,chromium){
     assert.equal(await page.locator('#setupWebSearchKey').getAttribute('type'),'password');
     assert.equal(await page.locator('#setupStrictAudit').inputValue(),'true');
     assert.equal(await page.locator('#setupExpressiveness').inputValue(),'natural');
+    assert.equal(await page.locator('#setupAllowChatInvite').isChecked(),false);
     step='save official voice';
+    await page.check('#setupAllowChatInvite');
     await page.selectOption('#setupStrictAudit','false');await page.selectOption('#setupExpressiveness','vivid');
     await page.fill('#setupVoiceKey',seed.key);
     await page.selectOption('#setupVoicePreset','zh_female_vv_jupiter_bigtts');
@@ -759,6 +766,8 @@ async function setupBrowserRoundtrip(base,seed,fixture,chromium){
     assert.equal(await page.locator('#directWebSearch').innerText(),'已开启（Custom）');
     assert.equal(await page.locator('#directExpressiveness').innerText(),'丰富起伏');
     assert.equal(await page.locator('#directAudit').innerText(),'普通审核');
+    assert.equal(await page.locator('#directChatInvite').innerText(),'已启用');
+    assert.equal(await page.locator('#setupAllowChatInvite').isChecked(),false);
     assert.equal(await page.locator('#setupExpressiveness').inputValue(),'natural');
     assert.equal(await page.locator('#setupStrictAudit').inputValue(),'true');
     assert.equal(await page.locator('#directMusic').innerText(),'已开启');
@@ -772,6 +781,28 @@ async function setupBrowserRoundtrip(base,seed,fixture,chromium){
     await page.click('#directStart');await page.check('#directInfoConsent');await page.check('#directPaidConsent');
     assert.match(await page.locator('#directConsentText').innerText(),/额外的搜索 API 费用/);
     await page.click('#directConfirm');await page.getByText('直连服务就绪',{exact:true}).waitFor();
+    step='open mobile from loopback';
+    assert.ok(await page.locator('#directOpenMobile').isVisible());
+    const pairing=await (await directApi(base).pairing()).json();
+    await page.evaluate(()=>{window.__mobileOpened=false;window.open=(target,tab,features)=>{
+      window.__mobileOpened=typeof target==='string'&&target.startsWith('https://')&&/#token=[A-Za-z0-9_-]{43}$/.test(target)&&tab==='_blank'&&features==='noopener,noreferrer';return null;
+    };});
+    await page.click('#directOpenMobile');await page.waitForFunction(()=>window.__mobileOpened===true);
+    safe(await page.content(),pairing.token,setupOrigin);
+    step='open mobile from remote console';
+    const remote=await browser.newPage({viewport:{width:320,height:720},serviceWorkers:'block'});
+    const consoleBase='http://setup-controller.fixture.invalid/plugins/whale-call/';
+    try{
+      await remote.route('**/*',async route=>{
+        const url=route.request().url();
+        if(url.startsWith(consoleBase))return route.fulfill({response:await route.fetch({url:base+url.slice(consoleBase.length)})});
+        if(new URL(url).origin===setupOrigin)return route.fulfill({contentType:'text/plain',body:'synthetic mobile page'});
+        return route.abort();
+      });
+      await remote.goto(consoleBase+'settings');await remote.locator('#directOpenMobile').waitFor();
+      await remote.click('#directOpenMobile');await remote.waitForURL(u=>u.origin===setupOrigin);
+      assert.ok(await remote.evaluate(token=>location.hash==='#token='+token,pairing.token));
+    }finally{await remote.close();}
     step='running settings lock';
     await page.click('#setupSummary');await page.waitForFunction(()=>document.getElementById('setupPersona').options.length>0);
     // Fieldset's native disabled property is authoritative; Playwright's
@@ -782,12 +813,14 @@ async function setupBrowserRoundtrip(base,seed,fixture,chromium){
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     assert.equal(await page.locator('#setupExpressiveness').inputValue(),'vivid');
     assert.equal(await page.locator('#setupStrictAudit').inputValue(),'false');
+    assert.equal(await page.locator('#setupAllowChatInvite').isChecked(),true);
     step='running settings scrub';
     await page.click('#setupSummary');
     await page.waitForFunction(()=>document.getElementById('setupPersona').options.length===0);
     safe(await page.content(),seed.key,search,setupOrigin,setupStyle,setupBackground,'demo-persona','demo-session');
     assert.equal(await page.locator('#setupExpressiveness').inputValue(),'natural');
     assert.equal(await page.locator('#setupStrictAudit').inputValue(),'true');
+    assert.equal(await page.locator('#setupAllowChatInvite').isChecked(),false);
     step='loopback feature call';
     await assertFeatureCall(base,seed,search,{audit:false,prompt:/语气表现力：情感充沛、语调起伏明显/});
     await page.click('#directStop');await page.getByText('等待启动',{exact:true}).waitFor();
@@ -795,12 +828,15 @@ async function setupBrowserRoundtrip(base,seed,fixture,chromium){
     await page.click('#setupSummary');await page.waitForFunction(()=>document.getElementById('setupPersona').options.length>0);
     assert.match(await page.locator('#setupVoiceKeyState').innerText(),/已保存/);
     assert.match(await page.locator('#setupWebSearchKeyState').innerText(),/已保存/);
+    assert.equal(await page.locator('#setupAllowChatInvite').isChecked(),true);
+    await page.uncheck('#setupAllowChatInvite');
     await page.fill('#setupVoiceId','S_test_clone');assert.equal(await page.locator('#setupVoicePreset').inputValue(),'custom');
     await page.check('#setupTts3');assert.match(await page.locator('#setupMusicNote').innerText(),/自动跳过/);
     await page.check('#setupRememberCalls');await page.check('#setupShareWithChat');await page.uncheck('#setupRememberCalls');
     assert.ok(await page.locator('#setupShareWithChat').isDisabled());assert.equal(await page.locator('#setupShareWithChat').isChecked(),false);
     await page.click('#setupSave');
     await page.waitForFunction(()=>document.getElementById('directMusic').textContent.includes('复刻/TTS3 自动跳过'));
+    assert.equal(await page.locator('#directChatInvite').innerText(),'已关闭');
     assert.equal(await page.locator('#setupBox').evaluate(e=>e.open),false);
     assert.ok(await readFile(join(fixture.data,'realtime.key'),'utf8')===seed.key);
     assert.ok(await readFile(join(fixture.data,'websearch.key'),'utf8')===search);
@@ -1504,4 +1540,67 @@ if (process.env.WHALECALL_PLAYWRIGHT) test('Chrome 小屏调整本次声音，�
       assert.deepEqual(errors,[]);
     } finally { await browser.close(); }
   });
+});
+
+const inviteToolName='whale_call_invite';
+const privateSession={id:'demo-session',personaId:'demo-persona',permission:'full',channel:'qq',peer:'direct:synthetic'};
+const outOfScope=[{id:'other-session'},{personaId:'other-persona'},{peer:'group:synthetic'},
+  {peer:undefined},{peer:'unknown'},{channel:undefined},{channel:'plugin',peer:'direct:synthetic'},
+  {channel:'plugin',peer:'demo-session'},{contextScope:'isolated'},{contextScope:'task'},
+  {permission:'off'},{signal:AbortSignal.abort()}];
+async function verifyInviteCall(base,seed,content,receipt){
+  assert.equal(content.ok,true);assert.equal(content.kind,'mobile');assert.equal(content.expiresInSec,300);
+  const invite=new URL(content.url),api=directApi(base);
+  assert.ok(invite.origin===setupOrigin&&/^#token=[A-Za-z0-9_-]{43}$/.test(invite.hash));
+  const token=invite.hash.slice(7),state=await api.state();
+  safe(receipt,token,invite.href,setupOrigin,'#token=');
+  assert.deepEqual(receipt,{invited:true,kind:'mobile',expiresInSec:300});
+  assert.equal(state.direct.phase,'running');
+  const pairing=await (await api.pairing()).json();assert.ok(token!==pairing.token);
+  safe(state,token,invite.href,setupOrigin,pairing.token,seed.key);safe(receipt,token,invite.href,setupOrigin);
+  assert.equal(seed.sessions.length,0);
+  const c=await directClient({...pairing,token});await c.wait(m=>m.type==='ready');
+  c.send({type:'start'});await c.wait(m=>m.kind==='ready');assert.equal(seed.sessions.length,1);
+  c.send({type:'stop'});await c.wait(m=>m.type==='ended');
+  await api.wait(s=>s.direct?.phase==='running');
+  const replay=await directClient({...pairing,token},false);
+  assert.equal((await replay.wait(m=>m.type==='error')).reason,'auth');
+  return state.direct.port;
+}
+nodeTest('独立 mock Context 私聊工具：拒绝非私聊、正常签发、回执隔离、消费及卸载',async t=>{
+  const seed=await fakeSeed(t);let port;
+  await withMockDirectHost(t,{direct:{...directConfig(),publicOrigin:setupOrigin,allowChatInvite:true},seed},
+    async(base,_memory,{tools})=>{
+      const tool=tools.get(inviteToolName);assert.ok(tool);assert.equal(tool.danger,'safe');
+      for(const patch of outOfScope){
+        const result=await tool.run({},{...privateSession,...patch});
+        assert.equal(result.content.ok,false);assert.equal(result.receipt.invited,false);
+        safe(result.receipt,'#token=',setupOrigin,seed.key);
+      }
+      assert.equal((await directApi(base).state()).direct.phase,'idle');assert.equal(seed.sessions.length,0);
+      const result=await tool.run({},privateSession);
+      port=await verifyInviteCall(base,seed,result.content,result.receipt);
+    });
+  await assertReleased(seed,port,1);
+});
+
+test('独立真实 Tools：注册、拒绝非私聊与隔离作用域、正常签发消费、回执脱敏及卸载',async t=>{
+  const seed=await fakeSeed(t);let port;
+  await withHost(t,{direct:{...directConfig(),publicOrigin:setupOrigin,allowChatInvite:true},seed},
+    async(base,_memory,{tools})=>{
+      assert.ok(tools.list().some(t=>t.function.name===inviteToolName));
+      for(const patch of outOfScope){
+        const result=await tools.call(inviteToolName,{},{...privateSession,...patch});
+        if(patch.permission==='off'||patch.signal?.aborted||patch.contextScope){assert.equal(result.ok,false);}
+        else{assert.equal(result.ok,true);assert.equal(result.result.ok,false);}
+        safe(tools.stored(result),'#token=',setupOrigin,seed.key);
+      }
+      assert.equal((await directApi(base).state()).direct.phase,'idle');
+      const result=await tools.call(inviteToolName,{},privateSession);
+      assert.equal(result.ok,true);
+      const receipt=tools.stored(result);
+      assert.equal(receipt.transient,true);
+      port=await verifyInviteCall(base,seed,result.result,receipt.result);
+    });
+  await assertReleased(seed,port,1);
 });

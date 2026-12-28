@@ -56,7 +56,7 @@ test('persona profiles are bounded plain maps, retain exact voice bindings and r
 test('direct configuration is disabled unless explicitly true, binds exact name and validates all allowlisted options',()=>{
   for(const value of [null,{},[],false,{enabled:false},{enabled:'true'}])assert.equal(parseDirectConfig(value),null);
   assert.deepEqual(config(),{sessionId,personaId,matchName,port:6130,maxSeconds:120,expressiveness:'natural',style:'',background:'',
-    recentPairs:0,rememberCalls:false,shareWithChat:false,eotMode:'client',bargeIn:true});
+    recentPairs:0,rememberCalls:false,shareWithChat:false,eotMode:'client',bargeIn:true,allowChatInvite:false});
   const valid=config({port:0,publicOrigin,maxSeconds:600,recentPairs:5,rememberCalls:true,shareWithChat:true,
     eotMode:'server',bargeIn:false,style:'温和',background:'一起散步'});
   assert.equal(valid.port,0);assert.equal(valid.publicOrigin,publicOrigin);assert.equal(valid.recentPairs,5);
@@ -259,13 +259,13 @@ test('direct note writes are serialized, and history revoked during a document r
   assert.equal(f.calls.writes,2);assert.equal(f.calls.shared,2);
 });
 
-async function client(pair){
+async function client(pair,ready=true){
   const origin=new URL(pair.localUrl).origin,ws=new WebSocket(pair.localUrl.replace('http:','ws:')+'ws',{origin});
   const messages=[],frames=[];
   ws.on('error',()=>{});ws.on('message',(raw,binary)=>{if(binary)frames.push(Buffer.from(raw));else messages.push(JSON.parse(raw.toString()));});
   await once(ws,'open');ws.send(JSON.stringify({type:'auth',token:pair.token}));
   const wait=async fn=>{await until(()=>messages.some(fn));return messages.find(fn);};
-  await wait(m=>m.type==='ready');
+  if(ready)await wait(m=>m.type==='ready');
   return {ws,messages,frames,wait,send:msg=>ws.send(JSON.stringify(msg))};
 }
 
@@ -472,4 +472,92 @@ test('successful preparation supplies only its fresh prompt and delivery to the 
   assert.equal(seed.input[0].session.audio.output.speed,-8);
   assert.ok(seed.input[0].session.instructions.includes('安全的测试预设')&&!seed.input[0].session.instructions.includes(sentinel));
   c.send({type:'stop'});await c.wait(m=>m.type==='ended');assert.equal(lifetime.aborted,true);
+});
+
+// Invitation capability is opt-in, independent of the reusable console pairing.
+test('chat invitation config defaults off and validates only booleans',()=>{
+  assert.equal(config().allowChatInvite,false);
+  for(const value of [true,false])assert.equal(config({allowChatInvite:value}).allowChatInvite,value);
+  for(const value of ['true',null,0,1,{},[]])assert.throws(()=>config({allowChatInvite:value}),/直连配置无效/);
+});
+
+test('invite ticket replacement, expiry after auth, reconnect before start, atomic consumption and close',async t=>{
+  const seed=await fakeSeed(t),gate=Promise.withResolvers();
+  const server=createDirectServer({model:seed.options,personaName:matchName,staticDir:'unused',port:0,
+    prepareSession:()=>gate.promise});
+  t.after(async()=>{gate.resolve({instructions:'fixture'});await server.close();});
+  assert.equal(server.issueInvite(),null);
+  const info=await server.start(),manual={localUrl:info.url,token:info.token};
+  for(const ttl of [0,999,900001,1000.5,NaN])assert.equal(server.issueInvite(ttl),null);
+  const first=server.issueInvite(2000);
+  assert.ok(first.token!==manual.token&&/^[A-Za-z0-9_-]{43}$/.test(first.token));
+  const stale=await client(first),replacement=server.issueInvite(1000);
+  assert.ok(replacement.token!==first.token);
+  stale.send({type:'start'});assert.equal((await stale.wait(m=>m.type==='error')).reason,'auth');
+  await until(()=>!server.status().connected);
+  const expired=await client(replacement);
+  await delay(Math.max(0,replacement.expiresAt-Date.now())+25);
+  expired.send({type:'start'});assert.equal((await expired.wait(m=>m.type==='error')).reason,'auth');
+  await until(()=>!server.status().connected);
+  const invalid=await client(replacement,false);assert.equal((await invalid.wait(m=>m.type==='error')).reason,'auth');
+  const current=server.issueInvite();
+  const preview=await client(current);preview.ws.close();await until(()=>!server.status().connected);
+  assert.equal(seed.sessions.length,0);
+  const call=await client(current);call.send({type:'start'});
+  await delay(30); // the provider preparation remains deliberately blocked
+  const replay=await client(current,false);assert.equal((await replay.wait(m=>m.type==='error')).reason,'auth');
+  gate.resolve({instructions:'fixture'});await call.wait(m=>m.kind==='ready');
+  assert.equal(seed.sessions.length,1);
+  call.send({type:'stop'});await call.wait(m=>m.type==='ended');await until(()=>!server.status().connected);
+  const consumed=await client(current,false);assert.equal((await consumed.wait(m=>m.type==='error')).reason,'auth');
+  const consoleClient=await client(manual);consoleClient.ws.close();await until(()=>!server.status().connected);
+  const pending=server.issueInvite();assert.ok(pending);
+  await server.close();assert.equal(server.issueInvite(),null);
+});
+
+test('automatic invitation lifecycle, manual stop independence and sanitized state',async t=>{
+  const seed=await fakeSeed(t);
+  const make=(patch={},opts={})=>{
+    const f=personaFixture({port:0,...patch}),host=new DirectHost({ctx:f.ctx,config:f.cfg,model:seed.options,staticDir:'unused',
+      inviteTtlMs:1000,inviteIdleAfterCallMs:90,...opts});
+    t.after(()=>host.close());return {f,host};
+  };
+  const {host:disabled}=make();assert.deepEqual(await disabled.invite(),{ok:false,reason:'disabled'});
+  const {host:remote}=make({allowChatInvite:true,publicOrigin});
+  const mobile=await remote.invite();assert.equal(mobile.ok,true);assert.equal(mobile.kind,'mobile');
+  assert.ok(mobile.url.startsWith(publicOrigin+'/#token='));
+  assert.equal(mobile.autoStarted,true);assert.equal(remote.status().direct.allowChatInvite,true);
+  const mobileToken=new URL(mobile.url).hash.slice(7);
+  noLeak(remote.status(),mobile.url,mobileToken,publicOrigin,remote.pairing().token);
+  assert.equal(seed.sessions.length,0);await until(()=>remote.status().direct.phase==='idle');
+  assert.equal(remote.pairing(),null);
+  const {host}=make({allowChatInvite:true});
+  const link=await host.invite();assert.equal(link.ok,true);assert.equal(link.kind,'local');
+  const url=new URL(link.url),pair={localUrl:url.origin+'/',token:url.hash.slice(7)};
+  const c=await client(pair);assert.deepEqual(await host.invite(),{ok:false,reason:'busy'});
+  c.send({type:'start'});await c.wait(m=>m.kind==='ready');
+  assert.deepEqual(await host.invite(),{ok:false,reason:'busy'});
+  await delay(1100);assert.equal(host.status().direct.phase,'calling');
+  c.send({type:'stop'});await c.wait(m=>m.type==='ended');await until(()=>host.status().direct.phase==='idle');
+  assert.equal(host.pairing(),null);
+  const {host:manual}=make({allowChatInvite:true});
+  assert.equal(manual.act('directStart',manual.status().revision),true);await until(()=>manual.pairing()!==null);
+  assert.equal((await manual.invite()).autoStarted,false);
+  const manualPair=manual.pairing(),m=await client(manualPair);m.send({type:'start'});await m.wait(e=>e.kind==='ready');
+  m.send({type:'stop'});await m.wait(e=>e.type==='ended');await until(()=>manual.status().direct.phase==='running');
+  await delay(1100);assert.equal(manual.status().direct.phase,'running');
+  await manual.close();assert.deepEqual(await manual.invite(),{ok:false,reason:'closed'});
+});
+
+test('invitation start respects mismatch, abort and concurrent callers without provider activity',async t=>{
+  const seed=await fakeSeed(t),f=personaFixture({allowChatInvite:true,port:0});
+  const host=new DirectHost({ctx:f.ctx,config:f.cfg,model:seed.options,staticDir:'unused',inviteTtlMs:1000});
+  t.after(()=>host.close());f.state.dupe=true;
+  assert.deepEqual(await host.invite(),{ok:false,reason:'mismatch'});
+  f.state.dupe=false;
+  const a=host.invite(),b=host.invite();assert.deepEqual(await b,{ok:false,reason:'busy'});
+  assert.equal((await a).ok,true);await until(()=>host.status().direct.phase==='idle');
+  const controller=new AbortController();controller.abort();
+  assert.deepEqual(await host.invite(controller.signal),{ok:false,reason:'closed'});
+  assert.equal(host.status().direct.phase,'idle');assert.equal(seed.sessions.length,0);
 });

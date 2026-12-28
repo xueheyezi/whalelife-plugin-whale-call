@@ -34,6 +34,7 @@ type Client={
   socket:WebSocket; authenticated:boolean; authTimer?:NodeJS.Timeout; idleTimer?:NodeJS.Timeout;
   limitTimer?:NodeJS.Timeout; eotMode:EotMode; bargeIn:boolean; session?:DirectSession;
   preparing?:AbortController; onFinish?:PreparedDirect['finish'];
+  viaInvite?:boolean;inviteToken?:string;
   finishing:boolean; done?:Promise<void>;
 };
 
@@ -89,6 +90,7 @@ export class DirectServer {
   private maxSeconds:number;
   private idleMs:number;
   private pairing=randomBytes(32).toString('base64url');
+  private invite?:{token:string;expiresAt:number};
   private allowedOrigins:Set<string>;
   private publicOrigin?:string;
   private publicHost?:string;
@@ -157,6 +159,21 @@ export class DirectServer {
     this.http.on('error',()=>{void this.close();});
     return {url:this.url,port:this.port,token:this.pairing,
       ...(this.publicOrigin?{publicUrl:this.publicOrigin+'/'}:{})};
+  }
+  issueInvite(ttlMs=300_000){
+    if(!this.started||!this.port||this.closing||!uint(ttlMs,1000,900_000))return null;
+    let token:string;
+    do{token=randomBytes(32).toString('base64url');}while(token===this.pairing||token===this.invite?.token);
+    const expiresAt=Date.now()+ttlMs;
+    this.invite={token,expiresAt};
+    return {localUrl:this.url,...(this.publicOrigin?{mobileUrl:this.publicOrigin+'/'}:{}),token,expiresAt};
+  }
+  private validInvite(){
+    if(this.invite&&Date.now()>=this.invite.expiresAt)this.invite=undefined;
+    return this.invite;
+  }
+  private matchesToken(secret:string,expected:string){
+    return Buffer.byteLength(secret)===Buffer.byteLength(expected)&&timingSafeEqual(Buffer.from(secret),Buffer.from(expected));
   }
   status(){return {active:!!this.active?.session?.status().active,
     connected:!!this.active,metrics:this.active?.session?.metrics()??metricsEmpty()};}
@@ -231,11 +248,13 @@ export class DirectServer {
           let auth:Packet;try{auth=record(JSON.parse(data.toString()));}catch{this.deny(client,'auth');return;}
           const secret=auth.token;
           if(auth.type!=='auth' || Object.keys(auth).length!==2 || typeof secret!=='string' ||
-             Buffer.byteLength(secret)!==Buffer.byteLength(this.pairing) ||
-             !timingSafeEqual(Buffer.from(secret),Buffer.from(this.pairing))){
+             !/^[A-Za-z0-9_-]{43}$/.test(secret)){
             this.deny(client,'auth');return;
           }
+          const invite=this.validInvite(),paired=this.matchesToken(secret,this.pairing);
+          if(!paired&&(!invite||!this.matchesToken(secret,invite.token))){this.deny(client,'auth');return;}
           if(this.active){this.deny(client,'busy');return;}
+          if(!paired){client.viaInvite=true;client.inviteToken=secret;}
           clearTimeout(client.authTimer);client.authenticated=true;this.active=client;
           this.refreshIdle(client);
           this.send(client,{type:'ready',personaName:this.opts.personaName,maxSeconds:this.maxSeconds,
@@ -278,6 +297,16 @@ export class DirectServer {
     return this.send(client,frame);
   }
   private async startSession(client:Client){
+    // Authentication by invitation is only a reservation. Recheck the
+    // current token and expiry, and consume it synchronously before any
+    // await or provider connection. A replaced/expired socket cannot call.
+    if(client.viaInvite){
+      const invite=this.validInvite();
+      if(!invite||!client.inviteToken||!this.matchesToken(client.inviteToken,invite.token)){
+        this.deny(client,'auth');return;
+      }
+      this.invite=undefined;client.inviteToken=undefined;
+    }
     const job=client.preparing=new AbortController();
     this.refreshIdle(client);
     client.limitTimer=setTimeout(()=>{void this.finish(client,'limit');},this.maxSeconds*1000);
@@ -368,7 +397,7 @@ export class DirectServer {
   }
   close():Promise<boolean>{
     if(this.closingJob)return this.closingJob;
-    this.closing=true;
+    this.closing=true;this.invite=undefined;
     this.closingJob=(async()=>{
       const clients=[...this.clients];
       await Promise.all(clients.map(client=>this.finish(client,'closed')));

@@ -4,6 +4,7 @@
  */
 import type {Context} from 'whalelife';
 import {randomUUID} from 'node:crypto';
+import {setTimeout as delay} from 'node:timers/promises';
 import {defaults,delivery,type Delivery} from './delivery.ts';
 import {supportsMusic,type SeedOptions} from './seed.ts';
 import {createDirectServer,type DirectServerOptions,type DirectStatus,type DirectServer} from './direct-server.ts';
@@ -13,12 +14,15 @@ import type {DirectMetrics} from './direct-session.ts';
 export const directActions=['directStart','directStop'] as const;
 export type DirectAction=typeof directActions[number];
 type Phase='idle'|'starting'|'running'|'connected'|'calling'|'ending'|'failed'|'mismatch';
-type Server=Pick<DirectServer,'start'|'close'>;
+type Server=Pick<DirectServer,'start'|'close'|'issueInvite'>;
+export type InviteResult={ok:true;url:string;kind:'mobile'|'local';expiresInSec:number;autoStarted:boolean}|
+  {ok:false;reason:'disabled'|'closed'|'ending'|'busy'|'mismatch'|'failed'};
 type Pairing={localUrl:string;mobileUrl?:string;token:string};
 type Result={reason:string;closed:boolean;metrics?:Partial<DirectMetrics>};
 export type DirectHostOptions={
   ctx:Context;config:DirectConfig;model:SeedOptions;staticDir:string;
   createServer?:(options:DirectServerOptions)=>Server;
+  inviteTtlMs?:number;inviteIdleAfterCallMs?:number;
 };
 const messages:Record<Phase,string>={
   idle:'本机直连尚未启动。开始后仍需在配对网页手动发起通话。',
@@ -78,9 +82,21 @@ export class DirectHost{
   private job?:AbortController;
   private done?:Promise<boolean>;
   private closed=false;
+  private server?:Server;
+  private autoStarted=false;
+  private autoTimer?:NodeJS.Timeout;
+  private inviteExpiresAt=0;
+  private called=false;
+  private inviting=false;
+  private inviteTtlMs:number;
+  private inviteIdleAfterCallMs:number;
 
   constructor(options:DirectHostOptions){
     this.opts=options;
+    this.inviteTtlMs=options.inviteTtlMs??300_000;
+    this.inviteIdleAfterCallMs=options.inviteIdleAfterCallMs??60_000;
+    if(!Number.isInteger(this.inviteTtlMs)||this.inviteTtlMs<1000||this.inviteTtlMs>900_000||
+       !Number.isInteger(this.inviteIdleAfterCallMs)||this.inviteIdleAfterCallMs<1||this.inviteIdleAfterCallMs>900_000)throw Error('invalid invitation durations');
     this.config={...options.config};this.port=this.config.port;
     this.baseDelivery=delivery(options.model.delivery??defaults);
     this.persona=new DirectPersonaPlan(options.ctx,this.config);
@@ -91,7 +107,7 @@ export class DirectHost{
     const message=messages[this.phase]+(!this.lastClosed&&this.phase!=='starting'?' 上次云端关闭未确认，请核对服务用量。':'');
     return {phase:'direct' as const,revision:this.revision,actions,message,direct:{phase:this.phase,
       port:this.port,maxSeconds:this.config.maxSeconds,hasRemote:!!this.config.publicOrigin,
-      expressiveness:this.config.expressiveness,eotMode:this.config.eotMode,bargeIn:this.config.bargeIn,persona:this.persona.status(),
+      allowChatInvite:this.config.allowChatInvite,expressiveness:this.config.expressiveness,eotMode:this.config.eotMode,bargeIn:this.config.bargeIn,persona:this.persona.status(),
       features:{strictAudit:this.opts.model.strictAudit!==false,enableMusic:Boolean(this.opts.model.enableMusic),
         musicEffective:Boolean(this.opts.model.enableMusic&&supportsMusic(this.opts.model.voice,
           (this.activeDelivery??this.baseDelivery).tone,this.opts.model.ttsModel)),
@@ -109,17 +125,68 @@ export class DirectHost{
     if(revision!==this.revision||!this.status().actions.some(a=>a===action))return false;
     if(action==='directStop'){
       if(customDelivery!==undefined)return false;
-      this.revision=randomUUID();this.phase='ending';this.pair=undefined;this.job?.abort();
+      this.clearAutoTimer();this.revision=randomUUID();this.phase='ending';this.pair=undefined;this.job?.abort();
       return true;
     }
     let selected:Delivery;
     try{selected=customDelivery===undefined?{...this.baseDelivery}:delivery(customDelivery);}
     catch{return false;}
+    this.startJob(selected,false);return true;
+  }
+  private startJob(selected:Delivery,autoStarted:boolean){
+    this.clearAutoTimer();this.autoStarted=autoStarted;this.called=false;this.inviteExpiresAt=0;
     this.revision=randomUUID();this.phase='starting';this.activeDelivery=selected;
     this.lastResult=undefined;this.lastClosed=true;this.pair=undefined;
     const job=this.job=new AbortController();
     this.done=this.run(job,selected);
-    return true;
+  }
+  private clearAutoTimer(){
+    clearTimeout(this.autoTimer);this.autoTimer=undefined;
+  }
+  private armAutoTimer(ms:number){
+    this.clearAutoTimer();
+    const job=this.job;
+    if(!this.autoStarted||!job||job.signal.aborted||this.phase!=='running')return;
+    this.autoTimer=setTimeout(()=>{
+      this.autoTimer=undefined;
+      if(this.autoStarted&&this.job===job&&this.phase==='running')this.act('directStop',this.revision);
+    },Math.max(0,ms));
+    this.autoTimer.unref();
+  }
+  private inviteFailure(signal?:AbortSignal):Extract<InviteResult,{ok:false}>|undefined{
+    if(!this.config.allowChatInvite)return {ok:false,reason:'disabled'};
+    if(this.closed||this.opts.ctx.signal.aborted||signal?.aborted)return {ok:false,reason:'closed'};
+    if(this.phase==='ending')return {ok:false,reason:'ending'};
+    if(this.phase==='connected'||this.phase==='calling')return {ok:false,reason:'busy'};
+  }
+  async invite(signal?:AbortSignal):Promise<InviteResult>{
+    const failure=this.inviteFailure(signal);
+    if(failure)return failure;
+    if(this.inviting)return {ok:false,reason:'busy'};
+    this.inviting=true;
+    try{
+      if(!this.job)this.startJob({...this.baseDelivery},true);
+      const job=this.job,active=AbortSignal.any([this.opts.ctx.signal,...(signal?[signal]:[])]);
+      const deadline=Date.now()+6000;
+      while(this.phase==='starting'&&this.job===job&&Date.now()<deadline){
+        await delay(20,undefined,{signal:active});
+      }
+      const blocked=this.inviteFailure(signal);
+      if(blocked)return blocked;
+      if(this.phase==='mismatch')return {ok:false,reason:'mismatch'};
+      if(this.phase!=='running'||!this.server||!this.pair||job!==this.job){
+        if(this.phase==='starting'&&this.autoStarted&&this.job===job)this.act('directStop',this.revision);
+        return {ok:false,reason:'failed'};
+      }
+      const info=this.server.issueInvite(this.inviteTtlMs);
+      if(!info||info.token===this.pair.token||!Number.isSafeInteger(info.expiresAt)||info.expiresAt<=Date.now())return {ok:false,reason:'failed'};
+      const pair=checkedPairing({url:info.localUrl,publicUrl:info.mobileUrl,port:this.port,token:info.token},this.config);
+      this.inviteExpiresAt=info.expiresAt;this.called=false;
+      this.armAutoTimer(info.expiresAt-Date.now());
+      return {ok:true,url:(pair.mobileUrl??pair.localUrl)+'#token='+pair.token,kind:pair.mobileUrl?'mobile':'local',
+        expiresInSec:Math.ceil((info.expiresAt-Date.now())/1000),autoStarted:this.autoStarted};
+    }catch{return this.inviteFailure(signal)??{ok:false,reason:'failed'};}
+    finally{this.inviting=false;}
   }
   private report(job:AbortController,status:DirectStatus){
     if(this.job!==job)return;
@@ -127,9 +194,14 @@ export class DirectHost{
     if(summary)this.lastResult=summary;
     if(job.signal.aborted||this.opts.ctx.signal.aborted||this.phase==='ending')return;
     if(!this.pair)return;
-    if(status.phase==='connected')this.phase='connected';
-    else if(status.phase==='calling')this.phase='calling';
-    else if(status.phase==='idle')this.phase='running';
+    if(status.phase==='connected'){this.phase='connected';this.clearAutoTimer();}
+    else if(status.phase==='calling'){this.phase='calling';this.called=true;this.clearAutoTimer();}
+    else if(status.phase==='idle'){
+      this.phase='running';
+      // A browser can reconnect before using its ticket. After a real call,
+      // the shorter post-call idle window applies.
+      this.armAutoTimer(this.called?this.inviteIdleAfterCallMs:Math.max(0,this.inviteExpiresAt-Date.now()));
+    }
   }
   private async run(job:AbortController,selected:Delivery):Promise<boolean>{
     const active=AbortSignal.any([job.signal,this.opts.ctx.signal]);
@@ -154,7 +226,8 @@ export class DirectHost{
           });
           const info=await server.start();
           if(!active.aborted){
-            this.pair=checkedPairing(info,config);this.port=info.port;this.phase='running';end='idle';
+            this.pair=checkedPairing(info,config);this.server=server;this.port=info.port;this.phase='running';end='idle';
+            this.inviteExpiresAt=Date.now()+this.inviteTtlMs;this.armAutoTimer(this.inviteTtlMs);
             await new Promise<void>(resolve=>{
               if(active.aborted)resolve();
               else active.addEventListener('abort',()=>resolve(),{once:true});
@@ -164,7 +237,7 @@ export class DirectHost{
       }
     }catch{end='failed';}
     finally{
-      this.pair=undefined;
+      this.clearAutoTimer();this.pair=undefined;this.server=undefined;
       if(server){
         if(this.job===job)this.phase='ending';
         try{closed=(await server.close())===true;}catch{closed=false;}
@@ -173,13 +246,14 @@ export class DirectHost{
         this.lastClosed=closed;
         if(!closed&&!this.lastResult)this.lastResult={reason:'closed',closed:false};
         this.phase=active.aborted?'idle':end;
+        this.autoStarted=false;this.called=false;this.inviteExpiresAt=0;
         this.activeDelivery=undefined;this.port=this.config.port;this.job=undefined;this.revision=randomUUID();
       }
     }
     return closed;
   }
   async close():Promise<boolean>{
-    this.closed=true;this.pair=undefined;
+    this.closed=true;this.clearAutoTimer();this.pair=undefined;
     if(this.job){this.phase='ending';this.job.abort();}
     return await (this.done??Promise.resolve(this.lastClosed));
   }

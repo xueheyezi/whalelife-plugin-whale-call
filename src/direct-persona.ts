@@ -20,7 +20,7 @@ export type PersonaProfile={voice:string;expressiveness?:Expressiveness;ttsModel
 export type DirectConfig={
   sessionId:string;personaId:string;matchName:string;port:number;maxSeconds:number;
   publicOrigin?:string;expressiveness:Expressiveness;style:string;background:string;recentPairs:number;
-  rememberCalls:boolean;shareWithChat:boolean;eotMode:EotMode;bargeIn:boolean;
+  rememberCalls:boolean;shareWithChat:boolean;eotMode:EotMode;bargeIn:boolean;allowChatInvite:boolean;
   profiles?:Record<string,PersonaProfile>;
 };
 const object=(value:unknown):value is Row=>!!value&&typeof value==='object'&&!Array.isArray(value);
@@ -68,19 +68,19 @@ export function parsePersonaProfiles(raw:unknown):Record<string,PersonaProfile>{
 export function parseDirectConfig(raw:unknown):DirectConfig|null{
   if(!object(raw)||raw.enabled!==true)return null;
   const allowed=['enabled','sessionId','personaId','matchName','port','maxSeconds','publicOrigin',
-    'style','background','recentPairs','rememberCalls','shareWithChat','eotMode','bargeIn','expressiveness','profiles'];
+    'style','background','recentPairs','rememberCalls','shareWithChat','eotMode','bargeIn','expressiveness','profiles','allowChatInvite'];
   const {sessionId,personaId,port=6130,maxSeconds=120,recentPairs=0,rememberCalls=false,
-    shareWithChat=false,eotMode='client',bargeIn=true,expressiveness='natural'}=raw;
+    shareWithChat=false,eotMode='client',bargeIn=true,expressiveness='natural',allowChatInvite=false}=raw;
   if(Object.keys(raw).some(k=>!allowed.includes(k))||!identifier(sessionId)||!identifier(personaId)||
      !(port===0||int(port,1024,65535))||!int(maxSeconds,10,600)||!int(recentPairs,0,5)||
      typeof rememberCalls!=='boolean'||typeof shareWithChat!=='boolean'||(shareWithChat&&!rememberCalls)||
-     (eotMode!=='server'&&eotMode!=='client')||typeof bargeIn!=='boolean'||!isExpressiveness(expressiveness))
+     (eotMode!=='server'&&eotMode!=='client')||typeof bargeIn!=='boolean'||!isExpressiveness(expressiveness)||typeof allowChatInvite!=='boolean')
     throw Error('直连配置无效');
   const matchName=setting(raw.matchName,80,true);
   if(matchName!==raw.matchName)throw Error('直连人格名称无效');
   const publicOrigin=raw.publicOrigin===undefined?undefined:validatePublicOrigin(raw.publicOrigin);
   return {sessionId,personaId,matchName,port,maxSeconds,...(publicOrigin?{publicOrigin}:{}),
-    expressiveness,style:setting(raw.style,480),background:setting(raw.background,480),recentPairs,rememberCalls,shareWithChat,eotMode,bargeIn,
+    expressiveness,style:setting(raw.style,480),background:setting(raw.background,480),recentPairs,rememberCalls,shareWithChat,eotMode,bargeIn,allowChatInvite,
     ...(raw.profiles!==undefined?{profiles:parsePersonaProfiles(raw.profiles)}:{})};
 }
 

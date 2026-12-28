@@ -52,8 +52,8 @@ async function fixture(t,initial={},multi=false){
   };
   const writeConfig=async(file,value)=>{await mkdir(data,{recursive:true});await writeFile(join(data,file),JSON.stringify(value));};
   for(const [file,value] of Object.entries(initial))await writeConfig(file,value);
-  const controller=new AbortController(),routes=new Map(),cleanup=[];
-  const calls={personas:0,sessions:0,saves:0},hooks={beforeSave:null};
+  const controller=new AbortController(),routes=new Map(),cleanup=[],tools=new Map();
+  const calls={personas:0,sessions:0,saves:0,registered:0,unregistered:0},hooks={beforeSave:null};
   const ctx={signal:controller.signal,
     config:{read:readConfig,save:async(file,value)=>{
       calls.saves++;await hooks.beforeSave?.(file,value);await writeConfig(file,value);
@@ -62,6 +62,10 @@ async function fixture(t,initial={},multi=false){
     sessions:{list:async()=>{calls.sessions++;return [{id:sessionId,name:'  测试会话  '},{id:'unnamed-session'},
       ...(multi?[{id:otherSession,name:'测试会话乙'}]:[])];},
       context:async()=>{throw Error('history must not be read');}},
+    tools:{registerTransient:tool=>{
+      assert.ok(!tools.has(tool.name));tools.set(tool.name,tool);calls.registered++;
+      return ()=>{if(tools.get(tool.name)===tool){tools.delete(tool.name);calls.unregistered++;}};
+    }},
     memory:{readSession:async()=>{throw Error('history must not be read');}},
     effect:fn=>{const stop=fn();cleanup.push(stop);return stop;},
     web:{api:(path,handler)=>{routes.set(path,handler);return ()=>routes.delete(path);},
@@ -98,7 +102,7 @@ async function fixture(t,initial={},multi=false){
   const save=body=>post('setup-save',body);
   const act=async(action,revision,extra={})=> post('action',{action,revision,...extra});
   const readKey=async file=>{try{return await readFile(join(data,file),'utf8');}catch(error){if(missing(error))return undefined;throw error;}};
-  return {dir,data,seed,calls,hooks,view,state,save,act,post,readConfig,readKey,close,cleanup,base};
+  return {dir,data,seed,calls,hooks,view,state,save,act,post,readConfig,readKey,close,cleanup,base,tools};
 }
 function settings(revision,patch={}){
   return {revision,enabled:true,personaId,sessionId,port:0,maxSeconds:60,style:'自然轻快',background:'',
@@ -334,4 +338,32 @@ test('standalone direct grant extends strictly, retains verified preset name and
   assert.equal(captured.personaName,preset.name);assert.equal(model.enableMusic,true);
   assert.equal(model.webSearch.type,'web_global_api');assert.ok(model.webSearch.apiKey===search);
   noLeak(reports,key,search);pipe.write('stop\n');await task;pipe.destroy();
+});
+
+test('optional private chat invite: settings migration, validation and scoped tool lifetime',async t=>{
+  const f=await fixture(t);
+  const fresh=await f.view();assert.equal(fresh.direct.allowChatInvite,false);assert.equal(f.tools.size,0);
+  const base={voiceKey:f.seed.key,webSearch:{enabled:false,type:'web_custom_api'}};
+  const initial=await accepted(await f.save(settings(fresh.revision,base)),[f.seed.key]);
+  assert.equal(initial.setup.direct.allowChatInvite,false);assert.equal(f.tools.size,0);
+  for(const allowChatInvite of [null,'true',0,{}])
+    await rejected(await f.save(settings(initial.setup.revision,{...base,allowChatInvite})),400,[f.seed.key]);
+  const enabled=await accepted(await f.save(settings(initial.setup.revision,{...base,allowChatInvite:true})),[f.seed.key]);
+  assert.equal(enabled.setup.direct.allowChatInvite,true);
+  assert.equal(enabled.state.direct.allowChatInvite,true);
+  assert.equal((await f.readConfig('direct.json')).allowChatInvite,true);
+  const tool=f.tools.get('whale_call_invite');assert.ok(tool);assert.equal(f.calls.registered,1);
+  const session={id:personaId,personaId,channel:'qq',peer:'direct:synthetic',permission:'full'};
+  const denied=await tool.run({},session);assert.equal(denied.content.ok,false);assert.equal(denied.receipt.invited,false);
+  const again=await accepted(await f.save(settings(enabled.setup.revision,{...base,allowChatInvite:true})),[f.seed.key]);
+  assert.equal(f.tools.size,1);assert.equal(f.calls.registered,2);assert.equal(f.calls.unregistered,1);
+  const disabled=await accepted(await f.save(settings(again.setup.revision,{...base,allowChatInvite:false})),[f.seed.key]);
+  assert.equal(disabled.setup.direct.allowChatInvite,false);assert.equal(disabled.state.direct.allowChatInvite,false);
+  assert.equal(f.calls.unregistered,2);assert.equal(f.tools.size,0);
+  const stale=await tool.run({},{...session,id:sessionId});
+  assert.equal(stale.content.ok,false);assert.equal(stale.receipt.invited,false);
+  const final=await accepted(await f.save(settings(disabled.setup.revision,{...base,allowChatInvite:true})),[f.seed.key]);
+  assert.equal(final.setup.direct.allowChatInvite,true);
+  await f.close();assert.equal(f.tools.size,0);assert.equal(f.calls.registered,f.calls.unregistered);
+  assert.equal(f.seed.sessions.length,0);
 });

@@ -19,6 +19,20 @@ export interface SessionBackgroundReceipt {
   recordIds: string[];
   duplicate: boolean;
 }
+export interface ToolSession {
+  id?: string;
+  permission: 'off' | 'ask' | 'full';
+  signal?: AbortSignal;
+  personaId?: string;
+  channel?: string;
+  peer?: string;
+  readonly transientContext?: boolean;
+  readonly contextScope?: 'isolated' | 'task';
+}
+export interface TransientToolOutput<Content = unknown, Receipt = unknown> {
+  content: Content;
+  receipt: Receipt | null;
+}
 export interface Context {
   readonly signal: AbortSignal;
   config: {
@@ -38,6 +52,13 @@ export interface Context {
     saveDocument<T=unknown>(id:string,input:{key:string;revision:string|null;data:T}):Promise<{revision:string|null;data:T|null}>;
     recordExperience(id:string,input:{event_id:string;outcome:'succeeded';text:string;occurred_at:string;
       origin:{platform:string;action:string}}):Promise<unknown>;
+  };
+  tools?: {
+    registerTransient<Arguments = Record<string, unknown>, Content = unknown, Receipt = unknown>(tool: {
+      name: string; description: string; schema: Record<string, unknown>; danger?: 'safe' | 'ask' | 'full';
+      origin?: { platform?: string; action?: string };
+      run(args: Arguments, session: ToolSession): TransientToolOutput<Content, Receipt> | Promise<TransientToolOutput<Content, Receipt>>;
+    }): () => void;
   };
   web: {
     page(path: string, handler: Handler, entry?: { title: string; settings?: boolean }): () => void;

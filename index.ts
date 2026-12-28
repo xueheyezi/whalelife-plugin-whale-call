@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
-import type { Context } from 'whalelife';
+import type { Context, ToolSession } from 'whalelife';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { actions, type Action } from './src/bridge.ts';
 import { ManualDesk, manualOptions, deskActions, type DeskAction } from './src/manual.ts';
@@ -50,7 +50,7 @@ async function voiceConfig(ctx:Context, tokens:string[]):Promise<SeedOptions|'in
 
 type Control=CallControl|ManualDesk|DirectHost;
 type Loaded={control:Control;dispose:()=>unknown;mode:'call'|'manual'|'direct'};
-async function start(ctx: Context,rawCall:unknown,rawDesk:unknown,rawDirect:unknown):Promise<Loaded|null> {
+async function start(ctx: Context,rawCall:unknown,rawDesk:unknown,rawDirect:unknown,canInvite:()=>boolean):Promise<Loaded|null> {
   const binding = parseBinding(rawCall ?? {});
   const configDesk=manualOptions(rawDesk);
   const configDirect=parseDirectConfig(rawDirect);
@@ -61,7 +61,43 @@ async function start(ctx: Context,rawCall:unknown,rawDesk:unknown,rawDirect:unkn
     if(!model||model==='invalid')throw Error('直连语音设置无效');
     const host=new DirectHost({ctx,config:configDirect,model,
       staticDir:fileURLToPath(new URL('./web-call/',import.meta.url))});
-    return {control:host,dispose:()=>host.close(),mode:'direct'};
+    let disposeTool:(()=>void)|undefined;
+    const denied=(reason:string,message:string)=>({content:{ok:false,reason,message},receipt:{invited:false,reason}});
+    try{
+      if(configDirect.allowChatInvite&&typeof ctx.tools?.registerTransient==='function'){
+        disposeTool=ctx.tools.registerTransient<Record<string,unknown>,Record<string,unknown>,Record<string,unknown>>({
+          name:'whale_call_invite',danger:'safe',schema:{},
+          description:'为当前已绑定的私聊生成一条一次性实时语音通话邀请链接（5 分钟内有效）。仅当用户希望语音通话，或你想主动邀请用户语音通话时调用。请将返回的 url 原样发给用户，用户点击即可跳转进入通话页并手动点开始通话。',
+          origin:{platform:'鲸语直连',action:'生成通话邀请链接'},
+          run:async(_args,session:ToolSession)=>{
+            try{
+              // WhaleLife marks every registerTransient invocation with transientContext:true
+              // so delegated fact writes know not to persist. Reject plugin-originated runs,
+              // isolated/task scopes, group chats and unbound sessions/personas instead.
+              const privatePeer=typeof session?.peer==='string'&&
+                (session.channel==='web'?session.peer===session.id:
+                  typeof session.channel==='string'&&!!session.channel&&session.channel!=='plugin'&&
+                  /^direct:[^\s\x00-\x1f\x7f]+$/u.test(session.peer));
+              if(session?.id!==configDirect.sessionId||session?.personaId!==configDirect.personaId||
+                 session?.contextScope||!privatePeer||session?.peer?.startsWith('group:')||
+                 (session.permission!=='ask'&&session.permission!=='full')||session.signal?.aborted||ctx.signal.aborted)
+                return denied('scope_mismatch','仅限在已绑定的私聊会话中为当前人格生成通话链接。');
+              if(!canInvite())return denied('busy','配置正在更新，请稍后再试。');
+              const res=await host.invite(session.signal);
+              if(!res.ok)return denied(res.reason,({
+                disabled:'聊天邀请尚未开启。',closed:'通话服务或本次请求已结束。',ending:'通话服务正在停止。',
+                busy:'通话服务正在使用，请稍后再试。',mismatch:'绑定人格无法核对。',failed:'未能生成通话邀请，请检查直连配置。'
+              })[res.reason]);
+              if(session.signal?.aborted||ctx.signal.aborted)return denied('closed','本次请求已结束。');
+              return {content:{ok:true,url:res.url,kind:res.kind,expiresInSec:res.expiresInSec,
+                note:'请把 url 原样发给用户（一次性链接，5 分钟内有效）。用户点击跳转后需手动点击开始通话才会接通并计费。'},
+                receipt:{invited:true,kind:res.kind,expiresInSec:res.expiresInSec}};
+            }catch{return denied('failed','未能生成通话邀请，请稍后再试。');}
+          },
+        });
+      }
+    }catch{await host.close();throw Error('通话邀请工具无法注册');}
+    return {control:host,dispose:async()=>{try{disposeTool?.();}finally{await host.close();}},mode:'direct'};
   }
   if (configDesk) {
     const desk=new ManualDesk(configDesk,async(id,name)=>{
@@ -192,7 +228,7 @@ export async function apply(ctx: Context) {
         otherMode=enabled(rawCall)?'call':enabled(rawDesk)?'manual':null;
         scopeKnown=true;
         if([rawCall,rawDesk,rawDirect].filter(enabled).length>=2)throw Error();
-        const next=await start(ctx,rawCall,rawDesk,rawDirect);
+        const next=await start(ctx,rawCall,rawDesk,rawDirect,()=>!setupBusy&&!stopping);
         if(stopping||ctx.signal.aborted){await next?.dispose();return;}
         loaded=next;control=next?.control??null;activeMode=next?.mode??'none';
         inactive.phase='disabled';
