@@ -1,6 +1,6 @@
 {
   "name": "whalelife-plugin-whale-call",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "private": true,
   "type": "module",
   "license": "AGPL-3.0-only",
@@ -11,7 +11,7 @@
     "test": "node --test tests/*.test.ts tests/*.test.mjs",
     "check": "tsc --noEmit",
     "bench:duplex": "node scripts/duplex-benchmark.mjs",
-    "test:interrupt": "node --test tests/interrupt.test.mjs tests/local*.test.mjs",
+    "test:interrupt": "node --test tests/interrupt.test.mjs tests/local*.test.mjs tests/response-speed.test.mjs tests/onset-quality.test.mjs",
     "bench:realtime": "node scripts/realtime-benchmark.mjs",
     "bench:audio": "node scripts/audio-benchmark.ts",
     "doctor": "node scripts/doctor.ts",
