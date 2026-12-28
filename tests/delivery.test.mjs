@@ -72,6 +72,26 @@ test('联网搜索必须显式开启、使用独立有效密钥，JSON 不容许
   assert.equal(createSession('fixture_voice').extension.dialog.extra.volc_websearch_api_key,undefined);
 });
 
+test('审核档位只接受布尔值；旧配置不改变会话载荷',()=>{
+  const raw={enabled:true,provider:'seeduplex'},key='fixture-audit-123456';
+  for(const strictAudit of [undefined,true,false]){
+    const opts=seedOptions(strictAudit===undefined?raw:{...raw,strictAudit},key);
+    const extra=createSession(opts.voice,undefined,opts.delivery,opts.ttsModel,opts).extension.dialog.extra;
+    assert.equal(Object.hasOwn(opts,'strictAudit'),strictAudit!==undefined);
+    assert.equal(Object.hasOwn(extra,'strict_audit'),strictAudit!==undefined);
+    assert.equal(extra.strict_audit,strictAudit);
+  }
+  for(const strictAudit of [null,'false','true',0,1,{},[]])
+    assert.throws(()=>seedOptions({...raw,strictAudit},key),/语音设置无效/);
+});
+for(const strictAudit of [undefined,true,false])test('Realtime 审核档位环回：'+(strictAudit??'旧配置'),async t=>{
+  const f=await fakeSeed(t),voice=new Realtime({...f.options,...(strictAudit===undefined?{}:{strictAudit})},
+    {write:()=>false,clear:()=>true,pending:()=>0});
+  t.after(()=>voice.stop());voice.start();await until(()=>voice.status().phase==='listening');
+  const extra=f.events('session.create')[0].extension.dialog.extra;
+  assert.equal(Object.hasOwn(extra,'strict_audit'),strictAudit!==undefined);assert.equal(extra.strict_audit,strictAudit);
+  voice.stop();assert.equal(await voice.whenClosed(),true);
+});
 test('Realtime 将额外开关仅转发到本地模拟的会话建立数据',async t=>{
   const f=await fakeSeed(t),search='fixture-realtime-search-987654';
   const voice=new Realtime({...f.options,enableMusic:true,webSearch:{type:'web_custom_api',apiKey:search}},

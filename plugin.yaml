@@ -1,6 +1,6 @@
 id: whale-call
 name: 鲸语 · WhaleCall
-version: 0.15.0
+version: 0.16.0
 description: 低延迟实时语音对话插件，支持浏览器/手机 PWA 直连、WhaleLife 内置设置、多音色导入及人格音色绑定、豆包 Seeduplex 3.0 内置及复刻音色、可选联网搜索和唱歌、双向通话记忆及独立 QQ 模式。通话默认关闭。
 apiVersion: "1.0.0"
 depends: [web, sessions, personas, memory]

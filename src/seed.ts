@@ -11,7 +11,7 @@ export type TtsModel='doubao-seed-tts-3.0';
 export type CustomVoice={id:string;label:string;ttsModel?:TtsModel};
 export type WebSearchType='web_custom_api'|'web_global_api';
 export type WebSearchConfig={enabled:boolean;type:WebSearchType};
-export type SeedFeatures={enableMusic?:boolean;webSearch?:{type:WebSearchType;apiKey:string}};
+export type SeedFeatures={strictAudit?:boolean;enableMusic?:boolean;webSearch?:{type:WebSearchType;apiKey:string}};
 export type SeedOptions = { voice:string; open:()=>WebSocket; delivery?:Delivery; ttsModel?:TtsModel } & SeedFeatures;
 
 export function validKey(value:unknown):value is string {
@@ -50,16 +50,17 @@ export function webSearchConfig(raw:unknown):WebSearchConfig{
 }
 export function seedOptions(raw:unknown, key:string,webSearchKey?:string): SeedOptions {
   const config=record(raw);
-  const {enabled, provider, voice='zh_female_vv_jupiter_bigtts', ttsModel,enableMusic}=config;
+  const {enabled, provider, voice='zh_female_vv_jupiter_bigtts', ttsModel,enableMusic,strictAudit}=config;
   if (enabled!==true || provider!=='seeduplex' || typeof voice!=='string' ||
       !/^[a-zA-Z0-9_-]{1,96}$/.test(voice) || !validKey(key) ||
       (ttsModel!==undefined && ttsModel!=='doubao-seed-tts-3.0') ||
+      (strictAudit!==undefined&&typeof strictAudit!=='boolean')||
       (enableMusic!==undefined&&typeof enableMusic!=='boolean')||
-      Object.keys(config).some(k=>!['enabled','provider','voice','delivery','ttsModel','enableMusic','webSearch','customVoices'].includes(k))) throw Error('语音设置无效');
+      Object.keys(config).some(k=>!['enabled','provider','voice','delivery','ttsModel','enableMusic','strictAudit','webSearch','customVoices'].includes(k))) throw Error('语音设置无效');
   if(config.customVoices!==undefined)parseCustomVoices(config.customVoices);
   const search=config.webSearch===undefined?undefined:webSearchConfig(config.webSearch);
   if(search?.enabled&&(!validKey(webSearchKey)||webSearchKey===key))throw Error('语音设置无效');
-  return {voice, ...(ttsModel?{ttsModel}:{}),...(enableMusic!==undefined?{enableMusic}:{}),
+  return {voice, ...(strictAudit!==undefined?{strictAudit}:{}),...(ttsModel?{ttsModel}:{}),...(enableMusic!==undefined?{enableMusic}:{}),
     ...(search?.enabled&&validKey(webSearchKey)?{webSearch:{type:search.type,apiKey:webSearchKey}}:{}),
     delivery:config.delivery===undefined ? defaults : delivery(config.delivery), open:()=>new WebSocket(endpoint,{
     headers:{'X-Api-Key':key}, agent:false, followRedirects:false, handshakeTimeout:6000,
@@ -74,6 +75,7 @@ export function createSession(voice:string,instructions?:string,settings:Deliver
   if (ttsModel==='doubao-seed-tts-3.0' && tone==='configured') ttsExtra.model_id=ttsModel;
   const dialogExtra={enable_music:Boolean(features?.enableMusic&&supportsMusic(voice,tone,ttsModel)),
     enable_loudness_norm:normalize,
+    ...(features?.strictAudit!==undefined?{strict_audit:features.strictAudit}:{}),
     ...(features?.webSearch?{enable_volc_websearch:true,volc_websearch_type:features.webSearch.type,
       volc_websearch_api_key:features.webSearch.apiKey}:{})};
   return {

@@ -34,6 +34,7 @@ const fromHost = name => import(pathToFileURL(join(host, 'core', name + '.ts')).
 // Fresh headless profiles only. Each page additionally intercepts every
 // request outside its exact loopback fixture URL.
 const safeChrome=chromium=>chromium.launch({channel:'chrome',headless:true,args:[
+  '--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--mute-audio',
   '--disable-background-networking','--disable-sync','--disable-component-update','--no-first-run',
   '--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost',
 ]});
@@ -638,10 +639,10 @@ nodeTest('发布副本入口 mock Context：实际环回配对、记忆文档、
     const scripts=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
     assert.equal(scripts.length,1);new Script(scripts[0][1]);
     for(const id of ['directStart','directStop','directInfoConsent','directPaidConsent','directConfirm',
-      'directOpen','directCopyCode','directCopyMobile','directMemoryStats','directResultTiming','directWebSearch','directMusic',
+      'directOpen','directCopyCode','directCopyMobile','directMemoryStats','directResultTiming','directWebSearch','directMusic','directExpressiveness','directAudit',
       'directMusicHint','setupBox','setupSummary','setupFields','setupPersona','setupSession','setupVoiceKey',
       'setupVoiceKeyState','setupClearVoiceWrap','setupClearVoiceKey','setupVoicePreset','setupVoiceId','setupTts3',
-      'setupSpeed','setupSpeedValue','setupLoudness','setupLoudnessValue','setupNormalize','setupWebSearch','setupWebSearchType',
+      'setupSpeed','setupSpeedValue','setupLoudness','setupLoudnessValue','setupNormalize','setupWebSearch','setupWebSearchType','setupStrictAudit','setupExpressiveness',
       'setupWebSearchKey','setupWebSearchKeyState','setupClearSearchWrap','setupClearWebSearchKey','setupMusic','setupMusicNote',
       'setupStyle','setupBackground','setupRecentPairs','setupRememberCalls','setupShareWithChat','setupPort','setupMaxSeconds',
       'setupEot','setupBargeIn','setupPublicOrigin','setupSave','setupDisable','setupReload','setupFeedback',
@@ -673,7 +674,7 @@ const setupPayload=(revision,patch={})=>({revision,enabled:true,personaId:'demo-
   voice:'zh_female_vv_jupiter_bigtts',ttsModel:'',
   delivery:{tone:'configured',speed:0,loudness:0,normalize:false,interruption:'instant'},
   enableMusic:true,webSearch:{enabled:true,type:'web_custom_api'},...patch});
-async function assertFeatureCall(base,seed,search){
+async function assertFeatureCall(base,seed,search,{audit,prompt}){
   const api=directApi(base),pairResponse=await api.pairing();
   assert.equal(pairResponse.status,200);const pair=await pairResponse.json();
   const c=await directClient(pair);
@@ -681,6 +682,7 @@ async function assertFeatureCall(base,seed,search){
   c.send({type:'start'});await c.wait(m=>m.kind==='ready');
   const packet=seed.events('session.create').at(-1),extra=packet.extension.dialog.extra;
   assert.equal(extra.enable_music,true);assert.equal(extra.enable_volc_websearch,true);
+  assert.equal(extra.strict_audit,audit);assert.match(packet.session.instructions,prompt);
   assert.equal(extra.volc_websearch_type,'web_custom_api');assert.ok(extra.volc_websearch_api_key===search);
   assert.ok(seed.sessions.at(-1).authorized);
   safe([await api.state(),c.events],seed.key,search,pair.token,setupOrigin);
@@ -699,7 +701,7 @@ async function setupRoundtrip(base,seed,fixture){
   assert.equal(result.state.phase,'direct');assert.equal(result.state.direct.features.musicEffective,true);
   assert.equal(result.state.direct.features.webSearchEnabled,true);safe(result,seed.key,search);
   assert.equal((await direct.act('directStart',result.state.revision)).status,200);
-  await direct.wait(v=>v.direct?.phase==='running');await assertFeatureCall(base,seed,search);
+  await direct.wait(v=>v.direct?.phase==='running');await assertFeatureCall(base,seed,search,{audit:true,prompt:/语气表现力：自然有情绪起伏/});
   const active=await direct.state();assert.equal((await direct.act('directStop',active.revision)).status,200);
   await direct.wait(v=>v.direct?.phase==='idle');
   const second=await api.save(setupPayload(result.setup.revision,{voice:'S_test_clone',ttsModel:'doubao-seed-tts-3.0'}));
@@ -742,7 +744,10 @@ async function setupBrowserRoundtrip(base,seed,fixture,chromium){
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     assert.equal(await page.locator('#setupVoiceKey').getAttribute('type'),'password');
     assert.equal(await page.locator('#setupWebSearchKey').getAttribute('type'),'password');
+    assert.equal(await page.locator('#setupStrictAudit').inputValue(),'true');
+    assert.equal(await page.locator('#setupExpressiveness').inputValue(),'natural');
     step='save official voice';
+    await page.selectOption('#setupStrictAudit','false');await page.selectOption('#setupExpressiveness','vivid');
     await page.fill('#setupVoiceKey',seed.key);
     await page.selectOption('#setupVoicePreset','zh_female_vv_jupiter_bigtts');
     await page.check('#setupWebSearch');await page.selectOption('#setupWebSearchType','web_custom_api');
@@ -752,6 +757,10 @@ async function setupBrowserRoundtrip(base,seed,fixture,chromium){
     await page.click('#setupSave');await page.locator('#direct').waitFor({state:'visible'});
     await page.waitForFunction(()=>document.getElementById('directMusic').textContent==='已开启');
     assert.equal(await page.locator('#directWebSearch').innerText(),'已开启（Custom）');
+    assert.equal(await page.locator('#directExpressiveness').innerText(),'丰富起伏');
+    assert.equal(await page.locator('#directAudit').innerText(),'普通审核');
+    assert.equal(await page.locator('#setupExpressiveness').inputValue(),'natural');
+    assert.equal(await page.locator('#setupStrictAudit').inputValue(),'true');
     assert.equal(await page.locator('#directMusic').innerText(),'已开启');
     assert.equal(await page.locator('#setupBox').evaluate(e=>e.open),false);
     assert.equal(await page.locator('#setupVoiceKey').inputValue(),'');
@@ -771,12 +780,16 @@ async function setupBrowserRoundtrip(base,seed,fixture,chromium){
       await page.locator('#setupSave').isDisabled()&&await page.locator('#setupDisable').isDisabled());
     assert.match(await page.locator('#setupLock').innerText(),/请先停止服务/);
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    assert.equal(await page.locator('#setupExpressiveness').inputValue(),'vivid');
+    assert.equal(await page.locator('#setupStrictAudit').inputValue(),'false');
     step='running settings scrub';
     await page.click('#setupSummary');
     await page.waitForFunction(()=>document.getElementById('setupPersona').options.length===0);
     safe(await page.content(),seed.key,search,setupOrigin,setupStyle,setupBackground,'demo-persona','demo-session');
+    assert.equal(await page.locator('#setupExpressiveness').inputValue(),'natural');
+    assert.equal(await page.locator('#setupStrictAudit').inputValue(),'true');
     step='loopback feature call';
-    await assertFeatureCall(base,seed,search);
+    await assertFeatureCall(base,seed,search,{audit:false,prompt:/语气表现力：情感充沛、语调起伏明显/});
     await page.click('#directStop');await page.getByText('等待启动',{exact:true}).waitFor();
     step='switch clone';
     await page.click('#setupSummary');await page.waitForFunction(()=>document.getElementById('setupPersona').options.length>0);
@@ -841,9 +854,12 @@ async function multiVoiceBrowserFlow(base,seed,fixture,chromium){
     await page.waitForFunction(()=>document.getElementById('setupPersona').options.length===2);
     assert.ok(await page.evaluate(()=>{
       const original=setupData;
-      populateSetup({...original,direct:{...original.direct,personaId:'fixture-unavailable',style:'旧风格',background:'旧背景'}});
-      const cleared=setupValue('setupStyle')===''&&setupValue('setupBackground')==='';
-      populateSetup(original);setupControls();return cleared;
+      populateSetup({...original,direct:{...original.direct,personaId:'fixture-unavailable',expressiveness:'vivid',style:'旧风格',background:'旧背景'}});
+      const cleared=setupValue('setupStyle')===''&&setupValue('setupBackground')===''&&setupValue('setupExpressiveness')==='natural';
+      populateSetup({...original,direct:{...original.direct,personaId:'',expressiveness:'vivid',
+        profiles:{'demo-persona':{voice:original.realtime.voice,style:'',background:''}}}});
+      const legacy=setupValue('setupExpressiveness')==='natural';
+      populateSetup(original);setupControls();return cleared&&legacy;
     }));
     await page.fill('#setupVoiceKey',seed.key);await page.fill('#setupPort','0');await page.check('#setupMusic');
     await page.locator('#setupVoiceLib summary').click();
@@ -861,6 +877,7 @@ async function multiVoiceBrowserFlow(base,seed,fixture,chromium){
     step='switch unsaved profiles';
     await page.selectOption('#setupVoicePreset',a);assert.equal(await page.locator('#setupVoiceId').inputValue(),a);
     assert.equal(await page.locator('#setupTts3').isChecked(),true);
+    await page.selectOption('#setupExpressiveness','vivid');
     await page.fill('#setupStyle','风格甲');await page.fill('#setupBackground','背景甲');
     await page.selectOption('#setupSession','demo-session');
     await page.selectOption('#setupPersona','demo-persona-b');
@@ -868,12 +885,15 @@ async function multiVoiceBrowserFlow(base,seed,fixture,chromium){
     assert.equal(await page.locator('#setupStyle').inputValue(),'');
     await page.selectOption('#setupVoicePreset',b);assert.equal(await page.locator('#setupVoiceId').inputValue(),b);
     assert.equal(await page.locator('#setupTts3').isChecked(),false);
+    assert.equal(await page.locator('#setupExpressiveness').inputValue(),'natural');
+    await page.selectOption('#setupExpressiveness','calm');
     await page.fill('#setupStyle','风格乙');await page.fill('#setupBackground','背景乙');
     await page.selectOption('#setupSession','demo-session-b');
     await page.locator('#setupBindings .setupListItem').filter({hasText:'小潮'}).getByText('切到此人格',{exact:true}).click();
     assert.equal(await page.locator('#setupPersona').inputValue(),'demo-persona');
     assert.equal(await page.locator('#setupVoiceId').inputValue(),a);
     assert.equal(await page.locator('#setupTts3').isChecked(),true);
+    assert.equal(await page.locator('#setupExpressiveness').inputValue(),'vivid');
     assert.equal(await page.locator('#setupStyle').inputValue(),'风格甲');
     assert.equal(await page.locator('#setupBackground').inputValue(),'背景甲');
     assert.equal(await page.locator('#setupSession').inputValue(),'demo-session');
@@ -910,6 +930,12 @@ async function multiVoiceBrowserFlow(base,seed,fixture,chromium){
     await page.selectOption('#setupPersona','demo-persona-b');
     assert.equal(await page.locator('#setupVoiceId').inputValue(),b);
     assert.equal(await page.locator('#setupTts3').isChecked(),false);
+    assert.equal(await page.locator('#setupExpressiveness').inputValue(),'calm');
+    // Merely changing expressiveness must dirty a restored, otherwise untouched binding.
+    await page.selectOption('#setupExpressiveness','natural');await page.selectOption('#setupPersona','demo-persona');
+    assert.equal(await page.locator('#setupExpressiveness').inputValue(),'vivid');
+    await page.selectOption('#setupPersona','demo-persona-b');assert.equal(await page.locator('#setupExpressiveness').inputValue(),'natural');
+    await page.selectOption('#setupExpressiveness','calm');
     assert.equal(await page.locator('#setupStyle').inputValue(),'风格乙');
     assert.equal(await page.locator('#setupBackground').inputValue(),'背景乙');
     assert.equal(await page.locator('#setupSession').inputValue(),'demo-session-b');

@@ -152,7 +152,7 @@ export class Realtime {
       ws.on('close',()=>this.stop('network'));
       ws.on('open',()=>{
         this.send(createSession(this.config.voice,this.instructions,this.config.delivery,this.config.ttsModel,
-          {enableMusic:this.config.enableMusic,webSearch:this.config.webSearch}));
+          {strictAudit:this.config.strictAudit,enableMusic:this.config.enableMusic,webSearch:this.config.webSearch}));
         this.instructions=undefined;
       });
       ws.on('message',(data,binary)=>{

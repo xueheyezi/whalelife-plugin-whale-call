@@ -91,8 +91,8 @@ export class DirectHost{
     const message=messages[this.phase]+(!this.lastClosed&&this.phase!=='starting'?' 上次云端关闭未确认，请核对服务用量。':'');
     return {phase:'direct' as const,revision:this.revision,actions,message,direct:{phase:this.phase,
       port:this.port,maxSeconds:this.config.maxSeconds,hasRemote:!!this.config.publicOrigin,
-      eotMode:this.config.eotMode,bargeIn:this.config.bargeIn,persona:this.persona.status(),
-      features:{enableMusic:Boolean(this.opts.model.enableMusic),
+      expressiveness:this.config.expressiveness,eotMode:this.config.eotMode,bargeIn:this.config.bargeIn,persona:this.persona.status(),
+      features:{strictAudit:this.opts.model.strictAudit!==false,enableMusic:Boolean(this.opts.model.enableMusic),
         musicEffective:Boolean(this.opts.model.enableMusic&&supportsMusic(this.opts.model.voice,
           (this.activeDelivery??this.baseDelivery).tone,this.opts.model.ttsModel)),
         webSearchEnabled:Boolean(this.opts.model.webSearch),webSearchType:this.opts.model.webSearch?.type??null,

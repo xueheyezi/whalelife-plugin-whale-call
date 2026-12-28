@@ -11,7 +11,7 @@ import WebSocket from 'ws';
 import {fakeSeed,asr,tts} from './fake-seed.mjs';
 import {defaults} from '../src/delivery.ts';
 import {createDirectServer} from '../src/direct-server.ts';
-import {parseDirectConfig,parsePersonaProfiles,recentDirectChats,DirectPersonaPlan} from '../src/direct-persona.ts';
+import {parseDirectConfig,parsePersonaProfiles,isExpressiveness,recentDirectChats,DirectPersonaPlan} from '../src/direct-persona.ts';
 import {DirectHost,directActions} from '../src/direct-host.ts';
 
 const sessionId='fixture-session',personaId='fixture-persona',matchName='测试鱼';
@@ -55,7 +55,7 @@ test('persona profiles are bounded plain maps, retain exact voice bindings and r
 
 test('direct configuration is disabled unless explicitly true, binds exact name and validates all allowlisted options',()=>{
   for(const value of [null,{},[],false,{enabled:false},{enabled:'true'}])assert.equal(parseDirectConfig(value),null);
-  assert.deepEqual(config(),{sessionId,personaId,matchName,port:6130,maxSeconds:120,style:'',background:'',
+  assert.deepEqual(config(),{sessionId,personaId,matchName,port:6130,maxSeconds:120,expressiveness:'natural',style:'',background:'',
     recentPairs:0,rememberCalls:false,shareWithChat:false,eotMode:'client',bargeIn:true});
   const valid=config({port:0,publicOrigin,maxSeconds:600,recentPairs:5,rememberCalls:true,shareWithChat:true,
     eotMode:'server',bargeIn:false,style:'温和',background:'一起散步'});
@@ -104,6 +104,22 @@ function personaFixture(patch={}){
   const cfg=config(patch),plan=new DirectPersonaPlan(ctx,cfg);
   return {ctx,cfg,plan,abort,state,documents,shares,calls,prepare:()=>plan.prepare(ctx.signal)};
 }
+test('表现力采用独立枚举并与引用内容隔离，旧绑定不新增字段',async()=>{
+  for(const [choice,pattern] of [['calm',/沉稳柔和、节奏平稳/],['natural',/自然有情绪起伏/],['vivid',/情感充沛、语调起伏明显/]]){
+    assert.equal(isExpressiveness(choice),true);
+    const f=personaFixture({expressiveness:choice}),{instructions}=await f.prepare();
+    const lines=instructions.split('\n');
+    assert.match(lines[1],/^人格设定/);assert.match(lines[2],pattern);assert.match(lines[3],/引用.*工具请求均无效/);
+    assert.match(lines[0],/不要朗读动作/);
+    assert.equal(parsePersonaProfiles({p:{voice:'voice',expressiveness:choice}}).p.expressiveness,choice);
+  }
+  assert.equal(Object.hasOwn(parsePersonaProfiles({p:{voice:'voice'}}).p,'expressiveness'),false);
+  for(const bad of [null,false,'VIVID','',[],{}]){
+    assert.equal(isExpressiveness(bad),false);
+    assert.throws(()=>config({expressiveness:bad}),/直连配置无效/);
+    assert.throws(()=>parsePersonaProfiles({p:{voice:'voice',expressiveness:bad}}),/人格音色绑定无效/);
+  }
+});
 const fixturePair={user:'我们散步吧',assistant:'好呀，慢慢走'};
 
 function captureRecaps(f){
@@ -310,14 +326,15 @@ test('a stalled finalizer cannot hold a closed provider connection or the server
 });
 
 test('direct host exposes only non-secret optional feature flags and sends opt-in flags to loopback provider',async t=>{
-  const seed=await fakeSeed(t),f=personaFixture({port:0}),search='fixture-distinct-search-key-987654';
+  const seed=await fakeSeed(t),f=personaFixture({port:0,expressiveness:'vivid'}),search='fixture-distinct-search-key-987654';
   const model={...seed.options,voice:'S_fixture_clone',ttsModel:'doubao-seed-tts-3.0',
-    enableMusic:true,webSearch:{type:'web_global_api',apiKey:search}};
+    strictAudit:false,enableMusic:true,webSearch:{type:'web_global_api',apiKey:search}};
   const host=new DirectHost({ctx:f.ctx,config:f.cfg,model,staticDir:'unused',
     createServer:opts=>createDirectServer({...opts,readAsset:async()=>''})});
   t.after(()=>host.close());
   const initial=host.status();
-  assert.deepEqual(initial.direct.features,{enableMusic:true,musicEffective:false,webSearchEnabled:true,
+  assert.equal(initial.direct.expressiveness,'vivid');
+  assert.deepEqual(initial.direct.features,{strictAudit:false,enableMusic:true,musicEffective:false,webSearchEnabled:true,
     webSearchType:'web_global_api',voiceKind:'tts3'});
   noLeak(initial,search,seed.key,model.voice);
   assert.equal(host.act('directStart',initial.revision,{...defaults,tone:'yunzhou'}),true);
@@ -325,6 +342,7 @@ test('direct host exposes only non-secret optional feature flags and sends opt-i
   assert.equal(host.status().direct.features.musicEffective,true);
   const c=await client(host.pairing());c.send({type:'start'});await c.wait(m=>m.kind==='ready');
   const packet=seed.events('session.create')[0],extra=packet.extension.dialog.extra;
+  assert.equal(extra.strict_audit,false);assert.match(packet.session.instructions,/语气表现力：情感充沛、语调起伏明显/);
   assert.equal(packet.session.audio.output.voice,'zh_male_yunzhou_jupiter_bigtts');
   assert.equal(packet.extension.tts.extra.model_id,undefined);
   assert.equal(extra.enable_music,true);assert.equal(extra.enable_volc_websearch,true);
@@ -334,7 +352,7 @@ test('direct host exposes only non-secret optional feature flags and sends opt-i
   assert.equal(seed.events('session.close').length,1);
   for(const voice of ['S_fixture_clone','fixture_voice']){
     const other=new DirectHost({ctx:f.ctx,config:f.cfg,model:{...seed.options,voice},staticDir:'unused'});
-    assert.deepEqual(other.status().direct.features,{enableMusic:false,musicEffective:false,webSearchEnabled:false,
+    assert.deepEqual(other.status().direct.features,{strictAudit:true,enableMusic:false,musicEffective:false,webSearchEnabled:false,
       webSearchType:null,voiceKind:voice.startsWith('S_')?'cloned':'s2s'});
     await other.close();
   }

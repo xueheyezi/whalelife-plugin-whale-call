@@ -121,6 +121,7 @@ test('fresh setup view, distinct credentials, hot reload, preserve/clear keys, b
   assert.equal(fresh.hasWebSearchKey,false);assert.equal(fresh.voicePresets.length,4);
   assert.deepEqual(fresh.personas,[{id:personaId,name}]);
   assert.deepEqual(fresh.sessions,[{id:sessionId,name:'测试会话'},{id:'unnamed-session',name:'unnamed-session'}]);
+  assert.equal(fresh.realtime.strictAudit,true);assert.equal(fresh.direct.expressiveness,'natural');
   assert.equal(fresh.realtime.enableMusic,false);assert.equal(fresh.realtime.webSearch.enabled,false);
   assert.equal((await fetch(f.base+'setup-view')).status,405);
   await rejected(await f.post('setup-view',undefined,{'X-Whale-Call':'wrong'}),400);
@@ -129,7 +130,7 @@ test('fresh setup view, distinct credentials, hot reload, preserve/clear keys, b
     'Content-Type':'application/json'},body:'x'.repeat(65537)})).status,400);
   const first=await accepted(await f.save(settings(fresh.revision,{voiceKey:f.seed.key,webSearchKey:search})),keys);
   assert.equal(first.state.phase,'direct');assert.equal(first.setup.revision===fresh.revision,false);
-  assert.deepEqual(first.state.direct.features,{enableMusic:true,musicEffective:false,webSearchEnabled:true,
+  assert.deepEqual(first.state.direct.features,{strictAudit:true,enableMusic:true,musicEffective:false,webSearchEnabled:true,
     webSearchType:'web_custom_api',voiceKind:'tts3'});
   assert.equal(first.setup.hasVoiceKey,true);assert.equal(first.setup.hasWebSearchKey,true);
   assert.ok(await f.readKey('realtime.key')===f.seed.key&&await f.readKey('websearch.key')===search);
@@ -138,7 +139,7 @@ test('fresh setup view, distinct credentials, hot reload, preserve/clear keys, b
   const rev=first.setup.revision,saves=f.calls.saves;
   for(const patch of [{voiceKey:search},{webSearch:{enabled:true,type:'web_custom_api',apiKey:search}},
     {clearVoiceKey:true,voiceKey:f.seed.key},{personaId:'unknown'},{sessionId:'unknown'},
-    {publicOrigin:'http://fixture.invalid'},{enableMusic:null},{clearWebSearchKey:'yes'},
+    {publicOrigin:'http://fixture.invalid'},{enableMusic:null},{strictAudit:'false'},{strictAudit:null},{expressiveness:'wrong'},{clearWebSearchKey:'yes'},
     {delivery:{...defaults,untrusted:true}},{enabled:false,maxSeconds:9},{junk:true}]){
     await rejected(await f.save(settings(rev,patch)),400,keys);
   }
@@ -213,25 +214,30 @@ test('multi-voice library and two per-persona profiles persist across active swi
     {id:'fixture_s2s_b',label:'测试音色乙'}];
   const profiles={
     [personaId]:{voice:views[0].id,ttsModel:views[0].ttsModel,style:'轻声甲',background:'合成背景甲',sessionId},
-    [otherPersona]:{voice:views[1].id,style:'轻声乙',background:'合成背景乙',sessionId:otherSession}
+    [otherPersona]:{voice:views[1].id,expressiveness:'calm',style:'轻声乙',background:'合成背景乙',sessionId:otherSession}
   };
   const fresh=await f.view();assert.deepEqual(fresh.realtime.customVoices,[]);assert.deepEqual(fresh.direct.profiles,{});
   const first=await accepted(await f.save(settings(fresh.revision,{voiceKey:key,webSearchKey:search,
-    voice:views[0].id,ttsModel:views[0].ttsModel,style:'生效甲',background:'合成背景甲',customVoices:views,profiles})),keys);
-  const expected={...profiles,[personaId]:{...profiles[personaId],style:'生效甲'}};
+    voice:views[0].id,ttsModel:views[0].ttsModel,expressiveness:'vivid',strictAudit:false,style:'生效甲',background:'合成背景甲',customVoices:views,profiles})),keys);
+  const expected={...profiles,[personaId]:{...profiles[personaId],expressiveness:'vivid',style:'生效甲'}};
+  assert.equal(first.setup.realtime.strictAudit,false);assert.equal(first.state.direct.expressiveness,'vivid');
+  assert.equal((await f.readConfig('realtime.json')).strictAudit,false);assert.equal((await f.view()).realtime.strictAudit,false);
   assert.deepEqual(first.setup.realtime.customVoices,views);assert.deepEqual(first.setup.direct.profiles,expected);
   assert.equal(first.state.direct.features.musicEffective,false);assert.equal(first.state.direct.persona.name,name);
   noLeak(first.state,...keys,views[0].id,views[1].id,personaId,otherPersona,sessionId,otherSession,'合成背景甲','合成背景乙');
   const second=await accepted(await f.save(settings(first.setup.revision,{personaId:otherPersona,sessionId:otherSession,
-    voice:views[1].id,ttsModel:'',style:'轻声乙',background:'合成背景乙'})),keys);
+    voice:views[1].id,ttsModel:'',expressiveness:'calm',style:'轻声乙',background:'合成背景乙'})),keys);
   assert.equal(second.state.direct.persona.name,otherName);assert.equal(second.state.direct.features.musicEffective,true);
   assert.deepEqual(second.setup.direct.profiles,expected);assert.deepEqual(second.setup.realtime.customVoices,views);
   const savedDirect=await f.readConfig('direct.json'),savedRealtime=await f.readConfig('realtime.json');
   assert.deepEqual(savedDirect.profiles,expected);assert.deepEqual(savedRealtime.customVoices,views);
+  assert.equal(savedDirect.expressiveness,'calm');assert.equal(savedRealtime.strictAudit,true);
+  assert.equal((await f.view()).direct.expressiveness,'calm');assert.equal((await f.view()).realtime.strictAudit,true);
   assert.equal(savedDirect.personaId,otherPersona);assert.equal(savedRealtime.voice,views[1].id);
   assert.ok(await f.readKey('realtime.key')===key&&await f.readKey('websearch.key')===search);
   const count=f.calls.saves;
   for(const patch of [{customVoices:[...views,views[0]]},{customVoices:[{id:key,label:'合成条目'}]},
+    {profiles:{[otherPersona]:{voice:'fixture_voice',expressiveness:'wrong'}}},
     {profiles:{[key]:{voice:'fixture_voice'}}},{profiles:JSON.parse('{"__proto__":{"voice":"fixture"}}')},
     {profiles:{[personaId]:{voice:'fixture_voice',style:'密码'}}},
     {profiles:Object.fromEntries(Array.from({length:24},(_,i)=>['inactive-'+i,{voice:'fixture_voice'}]))}]){
@@ -248,12 +254,13 @@ test('multi-voice library and two per-persona profiles persist across active swi
   await until(()=>events.some(e=>e.type==='ready'));assert.equal(events.find(e=>e.type==='ready').personaName,otherName);
   ws.send(JSON.stringify({type:'start'}));await until(()=>events.some(e=>e.kind==='ready'));
   const packet=f.seed.events('session.create')[0];assert.ok(packet.session.audio.output.voice===views[1].id);
+  assert.equal(packet.extension.dialog.extra.strict_audit,true);assert.match(packet.session.instructions,/语气表现力：沉稳柔和/);
   assert.equal(packet.extension.dialog.extra.enable_music,true);
   noLeak(await f.state(),...keys,views[1].id,otherPersona,otherSession,pair.token);
   assert.equal((await f.act('directStop',(await f.state()).revision)).status,200);
   await until(async()=> (await f.state()).direct?.phase==='idle');
   const removed=await accepted(await f.save(settings(second.setup.revision,{personaId:otherPersona,sessionId:otherSession,
-    voice:views[1].id,ttsModel:'',style:'轻声乙',background:'合成背景乙',customVoices:[],profiles:{}})),keys);
+    voice:views[1].id,ttsModel:'',expressiveness:'calm',style:'轻声乙',background:'合成背景乙',customVoices:[],profiles:{}})),keys);
   assert.deepEqual(removed.setup.realtime.customVoices,[]);
   assert.deepEqual(removed.setup.direct.profiles,{[otherPersona]:expected[otherPersona]});
 });

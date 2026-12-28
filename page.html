@@ -172,6 +172,8 @@ button:disabled{cursor:default}
 <div><dt>默认判停</dt><dd id="directEot">—</dd></div>
 <div><dt>默认自然插话</dt><dd id="directBarge">—</dd></div>
 <div><dt>联网搜索</dt><dd id="directWebSearch">—</dd></div>
+<div><dt>语气表现力</dt><dd id="directExpressiveness">—</dd></div>
+<div><dt>云端审核</dt><dd id="directAudit">—</dd></div>
 <div><dt>唱歌能力</dt><dd id="directMusic">—</dd></div>
 </dl>
 <div id="directMemory">
@@ -256,9 +258,11 @@ button:disabled{cursor:default}
       <label>回复音量 <output id="setupLoudnessValue" for="setupLoudness"></output><input id="setupLoudness" type="range" min="-25" max="25"></label>
     </div>
     <label class="setupCheck"><input id="setupNormalize" type="checkbox"><span>平衡不同句子的响度</span></label>
+    <small>关闭可保留轻声与拔高的情绪起伏；开启后各句响度趋于一致。</small>
   </div>
   <div class="setupGroup">
     <h3>03 · 能力开关</h3>
+    <label>云端内容审核<select id="setupStrictAudit"><option value="true">严格审核（服务商默认）</option><option value="false">普通审核（减少日常亲密称呼与玩笑误伤）</option></select><small>遵循豆包云端基础内容安全规则，普通审核仅降低日常对话误判。</small></label>
     <label class="setupCheck"><input id="setupWebSearch" type="checkbox"><span>启用豆包内置联网搜索（需在火山引擎另开通融合信息搜索 API，可能单独计费）</span></label>
     <label>搜索类型<select id="setupWebSearchType"><option value="web_custom_api">Custom 版（低延迟，推荐实时语音）</option><option value="web_global_api">Global 版（全球站点覆盖更广）</option></select></label>
     <label>独立搜索密钥<input id="setupWebSearchKey" type="password" autocomplete="off" spellcheck="false" maxlength="512" placeholder="输入融合信息搜索 API Key（与语音密钥分开）"></label>
@@ -269,6 +273,7 @@ button:disabled{cursor:default}
   </div>
   <div class="setupGroup">
     <h3>04 · 通话设定与记忆</h3>
+    <label>语气表现力<select id="setupExpressiveness"><option value="calm">沉稳克制</option><option value="natural" selected>自然生动（推荐）</option><option value="vivid">丰富起伏（更强调情绪、停顿与笑意）</option></select><small>按人格分别保存；复刻音色听感偏平时，建议选「丰富起伏」并关闭响度均衡。</small></label>
     <label>通话风格<textarea id="setupStyle" rows="2" maxlength="480" placeholder="可选：补充声音语气、口癖或通话风格"></textarea></label>
     <label>共同背景<textarea id="setupBackground" rows="2" maxlength="480" placeholder="可选：补充共同背景（请勿填入密钥、链接或敏感号码）"></textarea></label>
     <label>参考近期聊天<select id="setupRecentPairs"><option value="0">0 轮（不读取）</option><option value="1">1 轮</option><option value="2">2 轮</option><option value="3">3 轮</option><option value="4">4 轮</option><option value="5">5 轮</option></select></label>
@@ -489,6 +494,8 @@ function renderDirect(){
   byId('directEot').textContent=d?(d.eotMode==='client'?'网页本地判停':'云端判停'):'—';
   byId('directBarge').textContent=d?(d.bargeIn?'启用':'关闭'):'—';
   const f=d?.features;
+  byId('directExpressiveness').textContent=d?({calm:'沉稳克制',vivid:'丰富起伏'}[d.expressiveness]||'自然生动'):'—';
+  byId('directAudit').textContent=f?(f.strictAudit===false?'普通审核':'严格审核'):'—';
   byId('directWebSearch').textContent=f?(f.webSearchEnabled?(f.webSearchType==='web_global_api'?'已开启（Global）':'已开启（Custom）'):'未开启'):'—';
   byId('directMusic').textContent=f?(!f.enableMusic?'未开启':f.musicEffective?'已开启':'已开启（复刻/TTS3 自动跳过）'):'—';
   const n=value=>Number.isSafeInteger(value)&&value>=0?value:'—';
@@ -592,6 +599,7 @@ function scrubSetupForm(){
   for(const id of ['setupTts3','setupNormalize','setupWebSearch','setupMusic','setupRememberCalls','setupShareWithChat','setupBargeIn',
     'setupNewVoiceTts3','setupBulkTts3'])setupCheck(id,false);
   setupSet('setupSpeed','0');setupSet('setupLoudness','0');setupSet('setupRecentPairs','0');
+  setupSet('setupStrictAudit','true');setupSet('setupExpressiveness','natural');
   setupSet('setupWebSearchType','web_custom_api');setupSet('setupEot','client');
   for(const id of ['setupVoiceKeyState','setupWebSearchKeyState','setupMusicNote','setupSpeedValue','setupLoudnessValue','setupFeedback',
     'setupVoiceLibMsg','setupProfileHint'])byId(id).textContent='';
@@ -712,20 +720,22 @@ function renderBindings(){
 function stashProfile(force=false){
   if(!currentPersonaId){if(force)byId('setupFeedback').textContent='请选择有效的人格与会话。';return !force;}
   if(!force&&!profileDirty)return true;
+  const expressiveness=setupValue('setupExpressiveness');
   const voice=setupValue('setupVoiceId').trim(),style=profileText(setupValue('setupStyle')),
     background=profileText(setupValue('setupBackground')),sessionId=setupValue('setupSession');
-  if(!validPersonaId(currentPersonaId)||!validVoiceId(voice)||style===null||background===null||
+  if(!validPersonaId(currentPersonaId)||!validVoiceId(voice)||style===null||background===null||!['calm','natural','vivid'].includes(expressiveness)||
      containsEnteredKey(currentPersonaId,voice,sessionId)||
      (!Object.hasOwn(draftProfiles,currentPersonaId)&&Object.keys(draftProfiles).length>=24)){
     byId('setupFeedback').textContent='当前人格的音色或通话设定无效，或绑定已满 24 个；请修正后再切换或保存。';
     return false;
   }
   draftProfiles[currentPersonaId]={voice,...(setupChecked('setupTts3')?{ttsModel:'doubao-seed-tts-3.0'}:{}),
-    style,background,...(sessionId?{sessionId}:{})};
+    expressiveness,style,background,...(sessionId?{sessionId}:{})};
   removedProfiles.delete(currentPersonaId);profileDirty=false;renderBindings();return true;
 }
 function loadProfile(profile){
   setupSet('setupVoiceId',profile.voice);setupCheck('setupTts3',profile.ttsModel==='doubao-seed-tts-3.0');
+  setupSet('setupExpressiveness',profile.expressiveness??'natural');
   setupSet('setupStyle',profile.style);setupSet('setupBackground',profile.background);
   if(profile.sessionId&&[...byId('setupSession').options].some(o=>o.value===profile.sessionId))setupSet('setupSession',profile.sessionId);
   syncVoicePreset();
@@ -737,7 +747,7 @@ function switchSetupPersona(next){
   }
   currentPersonaId=next;profileDirty=false;
   if(Object.hasOwn(draftProfiles,next))loadProfile(draftProfiles[next]);
-  else{setupSet('setupStyle','');setupSet('setupBackground','');}
+  else{setupSet('setupStyle','');setupSet('setupBackground','');setupSet('setupExpressiveness','natural');}
   byId('setupFeedback').textContent='';renderBindings();setupControls();
 }
 function addDraftVoice(voice){
@@ -779,6 +789,7 @@ function populateSetup(data){
   setupSet('setupVoiceId',r.voice);setupCheck('setupTts3',r.ttsModel==='doubao-seed-tts-3.0');
   setupSet('setupSpeed',r.delivery.speed);setupSet('setupLoudness',r.delivery.loudness);
   setupCheck('setupNormalize',r.delivery.normalize);
+  setupSet('setupStrictAudit',String(r.strictAudit!==false));setupSet('setupExpressiveness',d.expressiveness??'natural');
   setupCheck('setupWebSearch',r.webSearch.enabled);setupSet('setupWebSearchType',r.webSearch.type);
   setupCheck('setupMusic',r.enableMusic);
   byId('setupVoiceKeyState').textContent=data.hasVoiceKey?'已保存（留空保持不变）':'未配置（启用必填）';
@@ -795,7 +806,7 @@ function populateSetup(data){
   else if(d.personaId&&d.personaId!==currentPersonaId){
     // The previously active persona may no longer be available; do not
     // copy its private style/background into the replacement selection.
-    setupSet('setupStyle','');setupSet('setupBackground','');
+    setupSet('setupStyle','');setupSet('setupBackground','');setupSet('setupExpressiveness','natural');
   }
   renderVoiceLibrary();renderBindings();
 }
@@ -892,7 +903,7 @@ byId('setupVoiceId').oninput=()=>{
 byId('setupPersona').onchange=()=>switchSetupPersona(setupValue('setupPersona'));
 byId('setupTts3').onchange=()=>{markProfileDirty();syncVoicePreset();setupControls();};
 for(const id of ['setupStyle','setupBackground','setupSession'])byId(id).oninput=markProfileDirty;
-byId('setupSession').onchange=markProfileDirty;
+byId('setupExpressiveness').onchange=byId('setupSession').onchange=markProfileDirty;
 byId('setupFields').oninput=setupControls;
 byId('setupWebSearch').onchange=()=>{if(!setupChecked('setupWebSearch'))setupSet('setupWebSearchKey','');setupControls();};
 byId('setupClearVoiceKey').onchange=()=>{if(setupChecked('setupClearVoiceKey'))setupSet('setupVoiceKey','');setupControls();};
@@ -902,6 +913,7 @@ function setupPayload(enabled){
   const active=enabled?draftProfiles[currentPersonaId]:null;
   return {revision:setupData.revision,enabled,personaId:setupValue('setupPersona'),sessionId:setupValue('setupSession'),
     port:Number(setupValue('setupPort')),maxSeconds:Number(setupValue('setupMaxSeconds')),publicOrigin:setupValue('setupPublicOrigin').trim(),
+    expressiveness:active?.expressiveness??setupValue('setupExpressiveness'),strictAudit:setupValue('setupStrictAudit')==='true',
     style:active?.style??setupValue('setupStyle'),background:active?.background??setupValue('setupBackground'),recentPairs:Number(setupValue('setupRecentPairs')),
     rememberCalls:setupChecked('setupRememberCalls'),shareWithChat:setupChecked('setupShareWithChat'),
     eotMode:setupValue('setupEot'),bargeIn:setupChecked('setupBargeIn'),voice:setupValue('setupVoiceId').trim(),

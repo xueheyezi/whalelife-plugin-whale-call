@@ -103,7 +103,7 @@ const defaultSearch:WebSearchConfig={enabled:false,type:'web_custom_api'};
 const id=(value:unknown)=>typeof value==='string'&&value.length<=128&&value===value.trim()&&
   !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/u.test(value)?value:undefined;
 const voiceId=(value:unknown):value is string=>typeof value==='string'&&/^[a-zA-Z0-9_-]{1,96}$/.test(value);
-const directKeys=['port','maxSeconds','style','background','recentPairs','rememberCalls','shareWithChat','eotMode','bargeIn'] as const;
+const directKeys=['port','maxSeconds','style','background','expressiveness','recentPairs','rememberCalls','shareWithChat','eotMode','bargeIn'] as const;
 function validatedDirect(row:Row,sessionId:string,personaId:string,matchName:string){
   const supplied=Object.fromEntries(directKeys.filter(k=>own(row,k)).map(k=>[k,row[k]]));
   const origin=row.publicOrigin;
@@ -137,7 +137,7 @@ function realtimeView(value:unknown){
   try{if(row.webSearch!==undefined)search=webSearchConfig(row.webSearch);}catch{/* defaults */}
   return {enabled:row.enabled===true,voice:voiceId(row.voice)?row.voice:defaultVoice,
     ttsModel:row.ttsModel==='doubao-seed-tts-3.0'?row.ttsModel:'',delivery:checkedDelivery,
-    enableMusic:row.enableMusic===true,webSearch:search,customVoices:safeVoices(row.customVoices)};
+    strictAudit:row.strictAudit!==false,enableMusic:row.enableMusic===true,webSearch:search,customVoices:safeVoices(row.customVoices)};
 }
 function noSecret(value:unknown,keys:(string|undefined)[]){
   // Treat any valid credential echoed into an otherwise permitted setting
@@ -165,7 +165,7 @@ export async function readSetupView(ctx:Context,dataDir:string,state:SetupState)
 }
 
 const allowed=['revision','enabled','personaId','sessionId','port','maxSeconds','publicOrigin','style','background',
-  'recentPairs','rememberCalls','shareWithChat','eotMode','bargeIn','voice','ttsModel','delivery','enableMusic',
+  'recentPairs','rememberCalls','shareWithChat','eotMode','bargeIn','voice','ttsModel','delivery','enableMusic','expressiveness','strictAudit',
   'webSearch','voiceKey','clearVoiceKey','webSearchKey','clearWebSearchKey','customVoices','profiles'];
 const denied=(status:400|409|503,error:string)=>({ok:false as const,status,error});
 type Change={name:SecretName;prior:Secret;raw:string|undefined};
@@ -204,7 +204,8 @@ export async function saveSetup(ctx:Context,dataDir:string,rawInput:unknown,stat
     if(row.ttsModel!==undefined&&row.ttsModel!==''&&row.ttsModel!=='doubao-seed-tts-3.0')throw invalid();
     const chosen=row.delivery===undefined?{...defaults}:delivery(row.delivery);
     const enableMusic=row.enableMusic===undefined?false:row.enableMusic;
-    if(typeof enableMusic!=='boolean')throw invalid();
+    const strictAudit=row.strictAudit===undefined?true:row.strictAudit;
+    if(typeof strictAudit!=='boolean'||typeof enableMusic!=='boolean')throw invalid();
     const webSearch=row.webSearch===undefined?{...defaultSearch}:webSearchConfig(row.webSearch);
     if(row.webSearch!==undefined&&(!plain(row.webSearch)||!own(row.webSearch,'type')))throw invalid();
     const [voicePrior,searchPrior,oldDirect,oldRealtime]=await Promise.all([
@@ -231,12 +232,12 @@ export async function saveSetup(ctx:Context,dataDir:string,rawInput:unknown,stat
     const validated=validatedDirect(row,sessionId,personaId,matchName);
     if(enabled){
       nextProfiles[personaId]={voice,...(row.ttsModel==='doubao-seed-tts-3.0'?{ttsModel:row.ttsModel}:{}),
-        style:validated.style,background:validated.background,sessionId};
+        expressiveness:validated.expressiveness,style:validated.style,background:validated.background,sessionId};
     }
     const profiles=parsePersonaProfiles(nextProfiles);
     nextDirect={enabled,...validated,...(Object.keys(profiles).length?{profiles}:{})};
     nextRealtime={enabled,provider:'seeduplex',voice,
-      ...(row.ttsModel?{ttsModel:row.ttsModel}:{}),delivery:chosen,enableMusic,webSearch,
+      ...(row.ttsModel?{ttsModel:row.ttsModel}:{}),delivery:chosen,enableMusic,strictAudit,webSearch,
       ...(customVoices.length||row.customVoices!==undefined||(plain(oldRealtime)&&oldRealtime.customVoices!==undefined)?{customVoices}:{})};
     if(enabled){
       if(!parseDirectConfig(nextDirect))throw invalid();
