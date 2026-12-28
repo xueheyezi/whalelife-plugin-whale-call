@@ -11,6 +11,7 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/styles.css">
+  <script defer src="/face.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -30,6 +31,10 @@
           <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 19v-3m5 3v-7m5 7V8m5 11V4"/></svg>
           <span id="protocol">本机直连</span>
         </div>
+        <button id="motion" type="button" aria-label="眨眼和口型" aria-pressed="false" hidden>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 10v.5m7-.5v.5M8 14q4 5 8 0"/></svg>
+          <span id="motionLabel">表情关</span>
+        </button>
         <button id="theme" type="button" aria-label="切换到夜间模式" title="切换到夜间模式">
           <svg class="moon" aria-hidden="true" viewBox="0 0 24 24"><path d="M20.7 14.3A9 9 0 0 1 9.8 3.2a9 9 0 1 0 10.9 11.1Z"/><path d="M17.5 2.8v5M15 5.3h5"/></svg>
           <svg class="sun" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M19 5l-1.5 1.5m-11 11L5 19"/></svg>
@@ -38,7 +43,48 @@
     </header>
 
     <section id="orb" class="scene" data-state="pairing" aria-labelledby="persona">
-      <div class="portrait" aria-hidden="true"></div>
+      <div class="portrait" aria-hidden="true">
+        <!-- The facial paths share the illustration's coordinates and cover fit. -->
+        <svg id="face" viewBox="0 0 1536 1024" preserveAspectRatio="xMidYMin slice">
+          <defs>
+            <radialGradient id="cheek">
+              <stop offset="0" stop-color="var(--skin)"/>
+              <stop offset=".72" stop-color="var(--skin)"/>
+              <stop offset="1" stop-color="var(--skin)" stop-opacity="0"/>
+            </radialGradient>
+            <linearGradient id="lid" x1="0" y1="0" x2=".15" y2="1">
+              <stop stop-color="var(--skin)"/>
+              <stop offset=".48" stop-color="var(--skin)"/>
+              <stop offset="1" stop-color="var(--blush)"/>
+            </linearGradient>
+            <radialGradient id="mouthFill" cx=".56" cy="1" r=".94">
+              <stop stop-color="#ffc2b6"/><stop offset=".64" stop-color="#ff9993"/>
+              <stop offset=".67" stop-color="#ed777b"/><stop offset=".85" stop-color="#c44752"/>
+              <stop offset="1" stop-color="#922f3d"/>
+            </radialGradient>
+            <filter id="soften"><feGaussianBlur stdDeviation="1.8"/></filter>
+            <mask id="lids" maskUnits="userSpaceOnUse" x="750" y="360" width="400" height="205">
+              <path fill="white" filter="url(#soften)" d="M770 530L779 520Q770 489 780 451L794 468Q816 438 843 441Q862 463 891 467L898 516C863 519 843 549 821 548Q795 542 789 534L767 534Z
+                M968 427Q1006 371 1058 381Q1089 406 1117 419L1132 440L1118 444C1105 467 1096 481 1060 480Q1023 480 990 484Z"/>
+            </mask>
+          </defs>
+          <g id="blink" visibility="hidden">
+            <g mask="url(#lids)">
+              <path id="lowerLids" fill="url(#lid)"/>
+              <path id="leftLid" fill="url(#lid)"/>
+              <path id="rightLid" fill="url(#lid)"/>
+            </g>
+            <path id="creases" fill="none" stroke="#cd696e" opacity=".43" stroke-width="1.6"/>
+            <path id="lashes" fill="#351932"/>
+          </g>
+          <g transform="translate(957 546) rotate(-17)">
+            <ellipse rx="63" ry="54" cy="18" fill="url(#cheek)"/>
+            <path id="lips" d="M-32 0 Q-12 14 1 9 Q18 14 32 0 Q19 18 1 10 Q-14 17-32 0" fill="url(#mouthFill)" stroke="#94313f" stroke-width="2.6"/>
+            <clipPath id="inside"><use href="#lips"/></clipPath>
+            <path id="teeth" clip-path="url(#inside)" fill="#fff5ef" stroke="none" opacity="0"/>
+          </g>
+        </svg>
+      </div>
       <div class="call">
         <div class="status">
           <span class="sound" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>

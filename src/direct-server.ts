@@ -19,7 +19,7 @@ export type DirectStatus={
 };
 export type PreparedDirect={instructions?:string;remember?:(pair:Pair)=>void;delivery?:Delivery};
 type Packet=Record<string,unknown>;
-type Asset='index.html'|'app.js'|'worklet.js'|'styles.css'|'manifest.webmanifest'|'icon.svg'|'icon-192.png'|'icon-512.png'|'apple-touch-icon.png'|'day.webp'|'night.webp';
+type Asset='index.html'|'app.js'|'worklet.js'|'styles.css'|'manifest.webmanifest'|'icon.svg'|'icon-192.png'|'icon-512.png'|'apple-touch-icon.png'|'day.webp'|'night.webp'|'face.js';
 export type DirectServerOptions={
   model:SeedOptions; instructions?:string; personaName:string; staticDir:string;
   host?:'127.0.0.1'|'localhost'|'::1'; port?:number; maxSeconds?:number; idleMs?:number;
@@ -44,6 +44,7 @@ const assets:Record<string,{file:Asset;mime:string}>={
   '/styles.css':{file:'styles.css',mime:'text/css; charset=utf-8'},
   '/day.webp':{file:'day.webp',mime:'image/webp'},
   '/night.webp':{file:'night.webp',mime:'image/webp'},
+  '/face.js':{file:'face.js',mime:'text/javascript; charset=utf-8'},
   '/manifest.webmanifest':{file:'manifest.webmanifest',mime:'application/manifest+json;charset=utf-8'},
   '/icon.svg':{file:'icon.svg',mime:'image/svg+xml;charset=utf-8'},
   '/icon-192.png':{file:'icon-192.png',mime:'image/png'},

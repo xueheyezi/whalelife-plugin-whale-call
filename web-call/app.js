@@ -223,6 +223,7 @@ if(typeof window!=='undefined')(()=>{
     else if(callActive){resumeAudio();void holdWake();}
   }
   function releaseMedia(){
+    window.whaleFace?.stop();
     hidden.reset();releaseWake();
     const old=media;media=null;
     if(old){
@@ -250,6 +251,7 @@ if(typeof window!=='undefined')(()=>{
   }
   function clearLocal(turn,source){
     if(turn<minTurn)return;
+    window.whaleFace?.stop();
     minTurn=turn;currentTurn=Math.max(currentTurn,turn);playing=serverSpeaking=replyPending=false;
     clearAt=performance.now();const requestId=++clearRequest;
     if(media?.playout)media.playout.port.postMessage({type:'clear',turnId:turn,requestId});
@@ -308,9 +310,11 @@ if(typeof window!=='undefined')(()=>{
     if(message.turnId<minTurn||message.turnId!==currentTurn)return;
     if(message.type==='first_audio'){
       playing=true;
+      window.whaleFace?.start(owner.playout);
       if(speechEndAt!==null)showTiming('firstAudio',Math.round(performance.now()-speechEndAt));
       state('speaking','听得到声音时，可以直接插话。');
     }else if(message.type==='drained'){
+      window.whaleFace?.stop();
       playing=replyPending=false;
       if(!serverSpeaking){
         if(message.turnId>0)json({type:'played',turnId:message.turnId});
@@ -350,6 +354,7 @@ if(typeof window!=='undefined')(()=>{
         if(speechEndAt===null&&vad.lastVoiceAt!==null)speechEndAt=vad.lastVoiceAt;
         break;
       case 'speaking':
+        window.whaleFace?.stop();
         currentTurn=turn;serverSpeaking=replyPending=true;playing=false;vad.reset();
         state('speaking','正在接收回复。');break;
       case 'listening':

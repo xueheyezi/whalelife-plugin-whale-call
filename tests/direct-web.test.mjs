@@ -31,7 +31,7 @@ const allowedLocal=async(t,extra={})=>{
 
 test('direct page serves only local CSP-protected assets with no inline script/style or remote code',async t=>{
   const {info}=await allowedLocal(t);
-  for(const path of ['/','/styles.css','/app.js','/worklet.js','/manifest.webmanifest','/icon.svg','/icon-192.png','/icon-512.png','/apple-touch-icon.png','/day.webp','/night.webp']){
+  for(const path of ['/','/styles.css','/app.js','/worklet.js','/manifest.webmanifest','/icon.svg','/icon-192.png','/icon-512.png','/apple-touch-icon.png','/day.webp','/night.webp','/face.js']){
     const res=await fetch(new URL(path,info.url));assert.equal(res.status,200);
     if(path.endsWith('.webp'))assert.equal(res.headers.get('content-type'),'image/webp');
     const csp=res.headers.get('content-security-policy');
@@ -74,7 +74,7 @@ test('portrait PWA manifest, icon and build allowlist include only local assets'
   const css=await (await fetch(new URL('/styles.css',info.url))).text();
   assert.match(css,/safe-area-inset-bottom/);
   const build=await readFile(new URL('../scripts/build.mjs',import.meta.url),'utf8');
-  for(const file of ['web-call/manifest.webmanifest','web-call/icon.svg','web-call/icon-192.png','web-call/icon-512.png','web-call/apple-touch-icon.png','web-call/day.webp','web-call/night.webp'])assert.ok(build.includes("'"+file+"'"));
+  for(const file of ['web-call/manifest.webmanifest','web-call/icon.svg','web-call/icon-192.png','web-call/icon-512.png','web-call/apple-touch-icon.png','web-call/day.webp','web-call/night.webp','web-call/face.js'])assert.ok(build.includes("'"+file+"'"));
 });
 
 function processors(rate){
@@ -375,3 +375,81 @@ test('optional headless Chrome: 390px portrait, fragment and manual pairing, buf
     }catch{throw Error('headless direct browser fixture failed');}
     finally{if(browser)await browser.close();}
   });
+test('portrait blinks at rest and moves lips only on local playback, closing on pause, interrupt and reduced motion',
+  {skip:chromium?false:'WHALECALL_PLAYWRIGHT with installed Chromium not available'},async t=>{
+    const f=await allowedLocal(t);
+    const browser=await chromium.launch({...(browserChannel?{channel:browserChannel}:{}),headless:true,
+      args:['--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--mute-audio']});
+    t.after(()=>browser.close());
+    const page=await browser.newPage({permissions:['microphone'],reducedMotion:'no-preference',viewport:{width:360,height:800}});
+    const errors=[];
+    page.on('pageerror',()=>errors.push('pageerror'));
+    await page.route('**/*',r=>new URL(r.request().url()).origin===new URL(f.info.url).origin?r.continue():r.abort());
+    await page.goto(f.info.url+'#token='+f.info.token);
+    await page.waitForSelector('#start:enabled');
+    const shape=()=>page.getAttribute('#lips','d');
+    const rest=await shape();
+    const moved=()=>page.waitForFunction(d=>document.getElementById('lips').getAttribute('d')!==d,rest,{timeout:2000});
+    const blinkPhase=v=>page.waitForFunction(visibility=>document.getElementById('blink').getAttribute('visibility')===visibility,v,{timeout:7000});
+    await blinkPhase('visible');await blinkPhase('hidden');
+    await page.click('label[for="barge"]');
+    await page.click('#start');
+    await until(()=>f.seed.events('input_audio_buffer.append').length>6);
+    assert.equal(await shape(),rest);
+    const play=(count,value)=>f.seed.output('delta',1,{delta:Buffer.from(pcm(count,value)).toString('base64')});
+    f.seed.output('started',1);
+    play(4800,0);await delay(110);
+    assert.equal(await shape(),rest);
+    play(12000,5000);
+    await moved();
+    play(9600,0);
+    await page.waitForFunction(d=>document.getElementById('lips').getAttribute('d')===d,rest,{timeout:1800});
+    play(18000,4500);await moved();
+    await page.emulateMedia({reducedMotion:'reduce'});
+    await page.waitForFunction(d=>document.getElementById('lips').getAttribute('d')===d,rest,{timeout:800});
+    assert.equal(await page.getAttribute('#blink','visibility'),'hidden');
+    assert.equal(await page.getAttribute('#motion','aria-pressed'),'false');
+    await page.click('#motion');
+    await moved();
+    await page.click('#motion');
+    assert.equal(await shape(),rest);
+    await page.emulateMedia({reducedMotion:'no-preference'});
+    await moved();await page.click('#interrupt');
+    assert.equal(await shape(),rest);await delay(100);assert.equal(await shape(),rest);
+    f.seed.send('response.canceled',{response_id:'r1'});
+    await page.click('#hangup');
+    assert.equal(await shape(),rest);
+    assert.deepEqual(errors,[]);
+  });
+test('timed portrait cues follow speaker time, skip missed frames, handle closure and leave no timer after stop',async()=>{
+  const code=await readFile(new URL('../web-call/face.js',import.meta.url),'utf8');
+  const elements=new Map(),frames=new Map();
+  const getElementById=name=>{
+    if(!elements.has(name)){
+      const attrs=new Map([['d','rest']]);
+      elements.set(name,{getAttribute:key=>attrs.get(key),setAttribute:(key,value)=>attrs.set(key,value),addEventListener(){}});
+    }
+    return elements.get(name);
+  };
+  let index=0,time=0;
+  const window={};
+  vm.runInNewContext(code,{window,document:{getElementById,addEventListener(){},hidden:false},
+    matchMedia:()=>({matches:false}),setTimeout:()=>0,clearTimeout(){},performance:{now:()=>time},
+    requestAnimationFrame:fn=>{frames.set(++index,fn);return index;},cancelAnimationFrame:key=>frames.delete(key)});
+  const ctx={state:'running',currentTime:30,getOutputTimestamp:()=>({contextTime:time/1000})};
+  const shape=()=>getElementById('lips').getAttribute('d');
+  const tick=ms=>{
+    time=ms;
+    const callbacks=[...frames.values()];frames.clear();
+    callbacks.forEach(fn=>fn(ms));
+    return shape();
+  };
+  window.whaleFace.start({context:ctx},{startTime:1,cues:[[0,2],[200,6],[400,7],[600,21],[800,1],[1000,0]]});
+  assert.equal(tick(800),'rest');
+  const poses=[tick(1100),tick(1300),tick(1500)];
+  assert.ok(!poses.includes('rest'));assert.equal(new Set(poses).size,3);
+  assert.equal(tick(1700),'rest');
+  assert.notEqual(tick(1900),'rest');
+  assert.equal(tick(2400),'rest');
+  window.whaleFace.stop();assert.equal(frames.size,0);
+});
