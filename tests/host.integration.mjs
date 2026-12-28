@@ -2,16 +2,18 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
-import { test } from 'node:test';
+import { test as nodeTest } from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import { createServer, request } from 'node:http';
 import { randomInt } from 'node:crypto';
 import { once } from 'node:events';
-import { cp, mkdir, writeFile, readFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { cp, mkdir, writeFile, readFile, mkdtemp, realpath, lstat, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { join, resolve, dirname, basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { Script } from 'node:vm';
 import ts from 'typescript';
-import { temporaryDirectory } from './temporary-directory.ts';
+import WebSocket from 'ws';
 import { fakeMedia, until } from './fake-media.mjs';
 import { fakeBridge } from './fake-bridge.mjs';
 import { fakeSeed, asr, tts, sample } from './fake-seed.mjs';
@@ -19,9 +21,61 @@ import { profile, messages, speak } from './persona-fixture.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { output } from '../scripts/build.mjs';
 
-if (!process.env.WHALELIFE_ROOT) throw Error('请将 WHALELIFE_ROOT 指向已有的 WhaleLife 源码目录');
-const host = resolve(process.env.WHALELIFE_ROOT);
+const host = process.env.WHALELIFE_ROOT?resolve(process.env.WHALELIFE_ROOT):null;
+const hostAvailable=!!host&&['runtime','plugin-web','memory','memory-engine'].every(name=>
+  existsSync(join(host,'core',name+'.ts')));
+// Do not substitute a production installation or install dependencies when
+// an independent source fixture has not been explicitly provided.
+const test=(name,options,fn)=>{
+  if(typeof options==='function'){fn=options;options={};}
+  return nodeTest(name,{...options,skip:hostAvailable?options.skip:'WHALELIFE_ROOT independent source fixture unavailable'},fn);
+};
 const fromHost = name => import(pathToFileURL(join(host, 'core', name + '.ts')).href);
+
+async function isolatedDirectory(t){
+  const project=await realpath(process.cwd()),parent=join(project,'.artifacts','tests');
+  await mkdir(parent,{recursive:true});
+  if(await realpath(parent)!==parent||(await lstat(parent)).isSymbolicLink())throw Error('fixture parent is not local');
+  const root=await mkdtemp(join(parent,'host-')),created=await realpath(root);
+  if(dirname(created)!==parent||!basename(created).startsWith('host-'))throw Error('fixture path escaped');
+  t.after(async()=>{
+    const actual=await realpath(root).catch(error=>{if(error.code==='ENOENT')return null;throw error;});
+    if(actual===null)return;
+    if(actual!==created||dirname(actual)!==parent||(await lstat(root)).isSymbolicLink())throw Error('fixture cleanup refused');
+    await rm(root,{recursive:true,force:true,maxRetries:3});
+  });
+  return root;
+}
+async function disposablePackage(t){
+  const root=await isolatedDirectory(t),plugin=join(root,'plugins','whale-call');
+  await cp(output,plugin,{recursive:true});
+  // The real diagnostic function enumerates Windows QQ/audio endpoints.
+  // Keep the production source/build untouched and replace that function
+  // only in each newly created fixture with the existing pure assessment.
+  const diagnostics=join(plugin,'src','diagnostics.ts'),source=await readFile(diagnostics,'utf8');
+  const boundary=source.indexOf('export async function diagnose(');
+  assert.ok(boundary>0);
+  await writeFile(diagnostics,source.slice(0,boundary)+[
+    'export async function diagnose(signal:AbortSignal){',
+    '  signal.throwIfAborted();',
+    "  if(process.platform!=='win32'||process.arch!=='x64')throw Error('fixture platform');",
+    '  return assess({versions:[],hash:null,endpoints:[],listeners:[]});',
+    '}',
+  ].join('\n'));
+  const data=join(plugin,'data');await mkdir(data);
+  return {root,plugin,data};
+}
+async function seedFixture(data,seed,noKey=false){
+  // Only a disposable copy may connect, and only to a loopback mock.
+  const source=join(data,'..','src','seed.ts'),code=await readFile(source,'utf8');
+  const target='wss://openspeech.bytedance.com/api/v3/duplex/realtime/dialogue';
+  assert.match(seed.url,/^ws:\/\/127\.0\.0\.1:\d+\/voice$/);
+  assert.equal(code.split(target).length,2);
+  const local=code.replace(target,seed.url);assert.ok(!local.includes('wss://'));
+  await writeFile(source,local);
+  await writeFile(join(data,'realtime.json'),JSON.stringify({enabled:true,provider:'seeduplex'}));
+  if(!noKey)await writeFile(join(data,'realtime.key'),seed.key);
+}
 
 test('按宿主导出的真实类型检查发布入口', async () => {
   const pkg = JSON.parse(await readFile(join(host, 'package.json'), 'utf8'));
@@ -37,12 +91,10 @@ test('按宿主导出的真实类型检查发布入口', async () => {
 async function withHost(t, bridge, verify) {
   const { Runtime } = await fromHost('runtime');
   const { PluginWebRegistry } = await fromHost('plugin-web');
-  const root = await temporaryDirectory(t);
-  await cp(output, join(root, 'plugins', 'whale-call'), {recursive:true});
+  const {root,data}=await disposablePackage(t);
   if (bridge) {
-    const data = join(root, 'plugins', 'whale-call', 'data');
-    await mkdir(data);
     if (bridge.binding) await writeFile(join(data,'call.json'),JSON.stringify(bridge.binding));
+    if (bridge.direct) await writeFile(join(data,'direct.json'),JSON.stringify(bridge.direct));
     if (bridge.token) await writeFile(join(data,'control.token'),bridge.token);
     if (bridge.manual) {
       await writeFile(join(data,'manual.json'),JSON.stringify(bridge.manual));
@@ -70,17 +122,7 @@ async function withHost(t, bridge, verify) {
       await writeFile(join(data,'media.token'),token);
     }
     if (bridge.seed) {
-      // Only the disposable host copy points to a loopback server. Production has no URL override.
-      const source=join(data,'..','src','seed.ts');
-      const code=await readFile(source,'utf8');
-      const target='wss://openspeech.bytedance.com/api/v3/duplex/realtime/dialogue';
-      assert.match(bridge.seed.url,/^ws:\/\/127\.0\.0\.1:\d+\/voice$/);
-      assert.equal(code.split(target).length,2);
-      const local=code.replace(target,bridge.seed.url);
-      assert.ok(!local.includes('wss://'));
-      await writeFile(source,local);
-      await writeFile(join(data,'realtime.json'),JSON.stringify({enabled:true,provider:'seeduplex'}));
-      await writeFile(join(data,'realtime.key'),bridge.seed.key);
+      await seedFixture(data,bridge.seed,bridge.noKey);
       if (bridge.profile) await writeFile(join(data,'persona.json'),JSON.stringify(bridge.profile));
     }
   }
@@ -134,7 +176,9 @@ async function withHost(t, bridge, verify) {
     assert.equal((await fetch(base + 'settings')).status, 404);
     assert.equal((await fetch(base + 'state',{method:'POST'})).status, 404);
     assert.equal((await fetch(base + 'action',{method:'POST'})).status, 404);
+    assert.equal((await fetch(base + 'direct-pairing',{method:'POST',headers:{'X-Whale-Call':'control'}})).status,404);
   } finally {
+    try{await runtime.stop('whale-call');}catch{/* Also revoke a failed disposable test. */}
     server.close();
     server.closeAllConnections();
     runtime.beginClose();
@@ -348,6 +392,260 @@ function speechPanel(base) {
 
 const deskConfig=()=>({enabled:true,toolsRoot:'C:/stage-nine-fixture',personaId:'demo-persona',
   preset:{name:'小潮',style:'本回归的私有语气',delivery:{tone:'vivi',speed:0,loudness:0,normalize:false,interruption:'instant'}}});
+
+const directOrigin='https://direct.fixture.invalid:8443';
+const directConfig=(patch={})=>({enabled:true,sessionId:'demo-session',personaId:'demo-persona',matchName:'小潮',
+  port:0,maxSeconds:120,publicOrigin:directOrigin,style:'本次测试语气温和',background:'一起散步',
+  recentPairs:2,rememberCalls:true,shareWithChat:true,...patch});
+const directRows=()=>[
+  ...messages('direct-qq','测试月亮话题','一起去看'),
+  ...messages('direct-web','测试网页聊天','好呀等一下',{channel:'web',origin:{plugin:'web',channel:'web'}}).slice(0,2),
+];
+const confirmedUser='测试完整播放的摘录',confirmedAnswer='测试已完整听到的回答';
+const interruptedUser='测试撤销摘录',interruptedAnswer='测试未完成回答';
+function safe(obj,...markers){assert.ok(markers.every(marker=>!JSON.stringify(obj).includes(marker)));}
+function directApi(base){
+  const header={'X-Whale-Call':'control'};
+  const state=async()=> (await fetch(base+'state',{method:'POST'})).json();
+  const act=(action,revision,extra={})=>fetch(base+'action',{method:'POST',headers:{...header,'Content-Type':'application/json'},
+    body:JSON.stringify({action,revision,...extra})});
+  const pairing=(options={})=>fetch(base+'direct-pairing',{method:'POST',headers:header,...options});
+  const wait=async predicate=>{
+    for(let i=0;i<120;i++){
+      const result=await state();if(predicate(result))return result;await delay(35);
+    }
+    throw Error('direct host fixture deadline');
+  };
+  return {header,state,act,pairing,wait};
+}
+function chunkedPairing(base){
+  return new Promise((resolve,reject)=>{
+    const req=request(new URL('direct-pairing',base),{method:'POST',headers:{'X-Whale-Call':'control','Transfer-Encoding':'chunked'}},res=>{
+      const status=res.statusCode;res.resume();res.on('end',()=>resolve(status));
+    });
+    req.on('error',reject);req.write('x');req.end();
+  });
+}
+async function directClient(pair){
+  const origin=new URL(pair.localUrl).origin;
+  const ws=new WebSocket(pair.localUrl.replace('http:','ws:')+'ws',{origin}),events=[],frames=[];
+  ws.on('error',()=>{});
+  ws.on('message',(raw,binary)=>{if(binary)frames.push(Buffer.from(raw));else events.push(JSON.parse(raw.toString()));});
+  await once(ws,'open');
+  const send=message=>ws.send(JSON.stringify(message));
+  const wait=async predicate=>{await until(()=>events.some(predicate));return events.find(predicate);};
+  send({type:'auth',token:pair.token});await wait(e=>e.type==='ready');
+  return {ws,events,frames,send,wait};
+}
+function directUtterance(seed,n,user,assistant,finish=true){
+  seed.send(asr+'started',{item_id:'direct-i'+n});
+  seed.send(asr+'completed',{item_id:'direct-i'+n,transcript:user});
+  seed.send('response.output_text.done',{question_id:'q'+n,response_id:'r'+n,text:assistant});
+  seed.output('started',n);seed.output('delta',n,{delta:sample(3000,1920)});
+  if(finish)seed.output('done',n);
+}
+async function assertReleased(seed,port){
+  await until(()=>seed.sessions.every(({socket})=>socket.readyState===3));
+  assert.ok(seed.events('session.close').length>=2);
+  // Prove the old port is no longer held without connecting to anything.
+  const probe=createServer();
+  try{probe.listen(port,'127.0.0.1');await once(probe,'listening');}
+  finally{await new Promise(resolve=>probe.close(()=>resolve()));}
+}
+async function directFlow(base,seed,assertSaved){
+  const {state,act,pairing,wait}=directApi(base);
+  const initial=await wait(v=>v.phase==='direct');
+  assert.deepEqual(initial.actions,['directStart']);assert.equal(initial.direct.phase,'idle');
+  assert.equal(initial.direct.persona.name,'小潮');assert.equal(initial.direct.hasRemote,true);
+  safe(initial,seed.key,directOrigin,'本次测试语气温和','测试月亮话题');
+  assert.equal((await pairing()).status,409);
+  assert.equal((await pairing({headers:{}})).status,400);
+  assert.equal((await pairing({body:'x'})).status,400);
+  assert.equal(await chunkedPairing(base),400);
+  assert.ok([404,405].includes((await pairing({method:'GET'})).status));
+  assert.equal((await fetch(base+'diagnose',{method:'POST'})).status,409);
+  for(const action of ['dial','voiceStart','deskDrill','deskStop'])assert.equal((await act(action,initial.revision)).status,409);
+  assert.equal((await act('directStart',initial.revision,{delivery:{...initial.direct.delivery,extra:'invalid'}})).status,400);
+  assert.equal(seed.sessions.length,0);
+  const start=await act('directStart',initial.revision,{delivery:{...initial.direct.delivery,speed:-6}});
+  assert.equal(start.status,200);const starting=await start.json();
+  const running=await wait(v=>v.direct?.phase==='running');
+  assert.equal(running.direct.activeDelivery.speed,-6);
+  assert.equal((await act('directStart',initial.revision)).status,409);
+  const res=await pairing();assert.equal(res.status,200);assert.equal(res.headers.get('cache-control'),'no-store');
+  const pair=await res.json();assert.deepEqual(Object.keys(pair).sort(),['localUrl','mobileUrl','token']);
+  assert.ok(/^http:\/\/127\.0\.0\.1:\d+\/$/.test(pair.localUrl)&&/^[A-Za-z0-9_-]{43}$/.test(pair.token));
+  assert.equal(pair.mobileUrl,directOrigin+'/');safe([starting,running],pair.token,pair.localUrl,seed.key,directOrigin);
+  assert.equal(seed.sessions.length,0);
+  const a=await directClient(pair);a.send({type:'start',eotMode:'client',bargeIn:true});await a.wait(e=>e.kind==='ready');
+  const first=seed.events('session.create')[0];assert.ok(first.session.instructions.includes('测试月亮话题')&&first.session.instructions.includes('测试网页聊天'));
+  assert.equal(first.session.audio.output.speed,-6);safe(confirmedUser,seed.key,pair.token);
+  a.ws.send(Buffer.alloc(640,1));await until(()=>seed.events('input_audio_buffer.append').length>0);
+  directUtterance(seed,1,confirmedUser,confirmedAnswer);
+  const spoken=await a.wait(e=>e.kind==='speaking');await a.wait(e=>e.kind==='listening'&&e.turnId===spoken.turnId);
+  await until(()=>a.frames.length>0);
+  assert.equal(a.frames[0].readUInt32LE(0),spoken.turnId);
+  assert.equal((await state()).direct.persona.saved,0);
+  a.send({type:'played',turnId:spoken.turnId});a.send({type:'played',turnId:spoken.turnId});
+  const saved=await wait(v=>v.direct?.persona.saved===1&&v.direct.persona.shared===1);
+  safe([saved,a.events],confirmedUser,confirmedAnswer,pair.token,seed.key,directOrigin);
+  await assertSaved();
+  directUtterance(seed,2,interruptedUser,interruptedAnswer,false);
+  const cut=await a.wait(e=>e.kind==='speaking'&&e.turnId>spoken.turnId);
+  a.send({type:'interrupt',source:'manual'});
+  await until(()=>seed.events('response.cancel').length===1);
+  seed.send('response.canceled',{response_id:'r2'});seed.output('done',2);
+  await a.wait(e=>e.kind==='clear'&&e.turnId>cut.turnId);
+  a.send({type:'played',turnId:cut.turnId});a.send({type:'stop'});
+  assert.equal((await a.wait(e=>e.type==='ended')).closed,true);
+  await wait(v=>v.direct?.phase==='running');
+  assert.equal((await state()).direct.persona.saved,1);await assertSaved();
+  const nextPair=await (await pairing()).json(),b=await directClient(nextPair);
+  b.send({type:'start'});await b.wait(e=>e.kind==='ready');
+  const second=seed.events('session.create')[1].session.instructions;
+  assert.ok(second.includes(confirmedUser)&&second.includes(confirmedAnswer)&&
+    !second.includes(interruptedUser)&&!second.includes(interruptedAnswer));
+  const latest=await state();assert.equal(latest.direct.persona.calls,1);
+  safe(latest,confirmedUser,confirmedAnswer,nextPair.token,seed.key);
+  // Intentionally leave the second call active for plugin-disable cleanup.
+  return Number(new URL(pair.localUrl).port);
+}
+
+test('真实隔离宿主拒绝直连与 QQ/手动模式混用，缺少测试密钥时锁定', {timeout:24000}, async t=>{
+  const binding={enabled:true,selfId:'10000001',peerId:'10000002',sessionId:'demo-session',personaId:'demo-persona'};
+  for(const extra of [{binding},{manual:deskConfig()}]){
+    await withHost(t,{direct:directConfig(),...extra},async base=>{
+      const api=directApi(base);assert.equal((await api.state()).phase,'locked');assert.equal((await api.pairing()).status,409);
+    });
+  }
+  const seed=await fakeSeed(t);
+  await withHost(t,{direct:directConfig(),seed,noKey:true},async base=>{
+    assert.equal((await directApi(base).state()).phase,'locked');assert.equal(seed.sessions.length,0);
+  });
+});
+test('真实隔离宿主直连配对、完整播放记忆和私有跨次恢复，停用等待关闭并释放端口', {timeout:30000}, async t=>{
+  const seed=await fakeSeed(t),bridge={direct:directConfig(),seed,fixtures:directRows()};let port;
+  bridge.afterStop=()=>assertReleased(seed,port);
+  await withHost(t,bridge,async (base,memory)=>{
+    port=await directFlow(base,seed,async()=>{
+      const experiences=(await memory.engine.state('demo-session')).records.filter(row=>row.source==='whale-call');
+      assert.equal(experiences.length,1);
+      assert.ok(experiences[0].text.includes(confirmedUser)&&experiences[0].text.includes('浏览器完整播放'));
+      assert.equal((await memory.readSession('demo-session')).length,bridge.fixtures.length);
+    });
+  });
+});
+
+// An executable publish-copy entrypoint fixture even when the external host
+// source is unavailable. It is not a substitute for the real MemoryEngine
+// tests above: all context/config/memory dependencies below are in-memory.
+async function withMockDirectHost(t,settings,verify){
+  const {plugin,data}=await disposablePackage(t);
+  if(settings.seed)await seedFixture(data,settings.seed,settings.noKey);
+  const abort=new AbortController(),routes=new Map(),cleanups=[],docs=new Map(),experiences=[];
+  const configs={'direct.json':settings.direct,'call.json':settings.binding,'manual.json':settings.manual,
+    'realtime.json':settings.seed?{enabled:true,provider:'seeduplex'}:null};
+  const ctx={signal:abort.signal,
+    config:{read:async name=>configs[name]??null,save:async()=>{throw Error('unexpected config write');}},
+    effect:setup=>{const cleanup=setup();cleanups.push(cleanup);return cleanup;},
+    personas:{list:()=>[{id:'demo-persona',name:'小潮'}]},
+    sessions:{list:async()=>[{id:'demo-session'}],context:async(id)=>({id,persona:'小潮',policy:{history_enabled:true},available_messages:8})},
+    memory:{
+      readSession:async()=>settings.fixtures??[],
+      readDocument:async(id,key)=>docs.get(id+'|'+key)??{revision:null,data:null},
+      saveDocument:async(id,{key,revision,data})=>{
+        const scope=id+'|'+key;
+        assert.equal(revision,docs.get(scope)?.revision??null);
+        const next={revision:String(Number(revision)+1),data};docs.set(scope,next);return next;
+      },
+      recordExperience:async(id,record)=>experiences.push({id,record}),
+    },
+    web:{api:(path,handler)=>routes.set(path,handler),page:(path,handler)=>routes.set(path,handler)}
+  };
+  const server=createServer((req,res)=>{
+    const handler=routes.get(req.url);
+    if(!handler){res.writeHead(404).end();return;}
+    Promise.resolve(handler(req,res,{signal:abort.signal})).catch(()=>{if(!res.writableEnded)res.writeHead(500).end();});
+  });
+  try{
+    const {apply}=await import(pathToFileURL(join(plugin,'index.ts')).href);
+    await apply(ctx);
+    for(let attempt=0;;attempt++){
+      server.listen(randomInt(49152,65536),'127.0.0.1');
+      try{await once(server,'listening');break;}
+      catch(error){if(attempt>=9||!['EADDRINUSE','EACCES'].includes(error.code))throw error;}
+    }
+    const base='http://127.0.0.1:'+server.address().port+'/plugins/whale-call/';
+    await verify(base,{docs,experiences});
+  }finally{
+    abort.abort();
+    await Promise.all(cleanups.map(fn=>fn()));
+    await new Promise(resolve=>{server.close(()=>resolve());server.closeAllConnections();});
+  }
+}
+nodeTest('发布副本入口 mock Context：直连与其他模式互斥、缺少 dummy key 时锁定',async t=>{
+  const binding={enabled:true,selfId:'10000001',peerId:'10000002',sessionId:'demo-session',personaId:'demo-persona'};
+  for(const extra of [{binding},{manual:deskConfig()}]){
+    await withMockDirectHost(t,{direct:directConfig(),...extra},async base=>{
+      const api=directApi(base);assert.equal((await api.state()).phase,'locked');assert.equal((await api.pairing()).status,409);
+    });
+  }
+  const seed=await fakeSeed(t);
+  await withMockDirectHost(t,{direct:directConfig(),seed,noKey:true},async base=>{
+    assert.equal((await directApi(base).state()).phase,'locked');assert.equal(seed.sessions.length,0);
+  });
+});
+nodeTest('发布副本入口 mock Context：实际环回配对、记忆文档、确认回执和停用关闭',async t=>{
+  const seed=await fakeSeed(t);let port;
+  await withMockDirectHost(t,{direct:directConfig(),seed,fixtures:directRows()},async (base,memory)=>{
+    const html=await (await fetch(base+'settings')).text();
+    assert.match(html,/id="direct"/);assert.match(html,/src="data:image\/png;base64,iVBOR/);
+    assert.doesNotMatch(html,/\{\{whaleIcon\}\}/);
+    const scripts=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    assert.equal(scripts.length,1);new Script(scripts[0][1]);
+    for(const id of ['directStart','directStop','directInfoConsent','directPaidConsent','directConfirm',
+      'directOpen','directCopyCode','directCopyMobile','directMemoryStats','directResultTiming']){
+      assert.equal(html.split('id="'+id+'"').length,2);
+    }
+    port=await directFlow(base,seed,async()=>{
+      assert.equal(memory.docs.size,1);assert.equal(memory.experiences.length,1);
+      const [key,doc]=[...memory.docs.entries()][0];
+      assert.ok(/^demo-session\|direct_calls_[a-f0-9]{48}$/.test(key));
+      assert.equal(doc.data.notes.length,1);assert.ok(doc.data.notes[0].user===confirmedUser);
+      assert.deepEqual(memory.experiences[0].record.origin,{platform:'鲸语直连',action:'浏览器完整播放'});
+    });
+  });
+  await assertReleased(seed,port);
+});
+
+test('可选 Chrome 320px 直连设置面板二次授权、启动停止且无凭据泄露',
+  {timeout:30000,skip:!process.env.WHALECALL_PLAYWRIGHT?'preinstalled Playwright unavailable':false},async t=>{
+    const seed=await fakeSeed(t),bridge={direct:directConfig({recentPairs:0,rememberCalls:false,shareWithChat:false}),seed};
+    const {chromium}=await import(pathToFileURL(process.env.WHALECALL_PLAYWRIGHT).href);
+    await withHost(t,bridge,async base=>{
+      const browser=await chromium.launch({channel:'chrome',headless:true});
+      try{
+        const page=await browser.newPage({viewport:{width:320,height:720}}),errors=[];
+        page.on('pageerror',()=>errors.push(1));page.on('console',msg=>{if(msg.type()==='error')errors.push(1);});
+        await page.route('**/*',route=>route.request().url().startsWith(base)?route.continue():route.abort());
+        await page.goto(base+'settings');await page.locator('#direct').waitFor({state:'visible'});
+        assert.ok(await page.locator('#desk').isHidden()&&await page.locator('#automatic').isHidden()&&await page.locator('#diagnostics').isHidden());
+        assert.equal(await page.locator('h1').innerText(),'直连语音通话');
+        assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+        await page.click('#directStart');assert.ok(await page.locator('#directConfirm').isDisabled());
+        await page.check('#directInfoConsent');assert.ok(await page.locator('#directConfirm').isDisabled());
+        await page.click('#directCancel');assert.equal(seed.sessions.length,0);
+        await page.click('#directStart');await page.check('#directInfoConsent');await page.check('#directPaidConsent');
+        await page.click('#directConfirm');await page.getByText('直连服务就绪',{exact:true}).waitFor();
+        const pair=await (await directApi(base).pairing()).json();
+        safe(await page.content(),pair.token,seed.key,pair.localUrl,directOrigin);
+        assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+        await page.click('#directStop');await page.getByText('等待启动',{exact:true}).waitFor();
+        assert.equal(seed.sessions.length,0);assert.equal(errors.length,0);
+      }catch{throw Error('headless direct host fixture failed');}
+      finally{await browser.close();}
+    });
+  });
 
 test('隔离宿主手动小窗拒绝混用、注入与重放，停用即撤销尚未开始的模拟窗', {timeout:15000},async t=>{
   const b={manual:deskConfig()};

@@ -75,6 +75,30 @@ meter{display:block;width:100%;height:14px;accent-color:var(--accent)}
 #deskStop{background:#aa344a}
 #deskStop:disabled{background:var(--line);color:var(--muted);opacity:1}
 #deskResult{font-variant-numeric:tabular-nums;padding:10px;background:var(--bg);border-radius:10px}
+#direct{border-top:1px solid var(--line);margin-top:16px;padding-top:14px;font-size:14px;min-width:0}
+#direct p{margin:6px 0;overflow-wrap:anywhere}
+#directInfo{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr));gap:8px;margin:10px 0}
+#directInfo>div{padding:9px 10px;background:var(--bg);border-radius:11px;min-width:0}
+#directInfo dt{font-size:12px;color:var(--muted)}
+#directInfo dd{margin:2px 0 0;color:var(--ink);font-weight:650;overflow-wrap:anywhere}
+#directMemory,#directResult,#directConsent,#directDelivery{padding:12px 14px;background:var(--bg);border-radius:12px;margin:12px 0}
+#directMemory b{color:var(--accent)}
+#directHistoryError,#directConsent{color:var(--wait)}
+#directButtons,#directPairButtons,#directConfirmButtons{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+#directButtons button,#directPairButtons button,#directConfirmButtons button{flex:1 1 min(100%,145px);padding:10px;min-width:0;white-space:normal}
+#directStop{background:#aa344a}
+#directCancel,#directCopyCode,#directCopyMobile{background:var(--bg);color:var(--accent);box-shadow:inset 0 0 0 1px var(--line)}
+#directDelivery summary{cursor:pointer;color:var(--accent);font-weight:600;overflow-wrap:anywhere}
+#directDelivery fieldset{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:10px 16px;border:0;padding:0;margin:12px 0 0;min-width:0}
+#directDelivery label{min-width:0;font-weight:600}
+#directDelivery select{width:100%;display:block;min-width:0;margin-top:5px;padding:7px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);font:inherit}
+#directDelivery input[type=range]{display:block;width:100%;margin:5px 0;accent-color:var(--accent)}
+#directDelivery output{float:right;color:var(--accent);font-variant-numeric:tabular-nums}
+#directDelivery #directResetDelivery{background:transparent;color:var(--accent);padding:4px 0}
+#directConsent label{display:flex;align-items:flex-start;gap:8px;margin:10px 0}
+#directConsent input{margin-top:6px;flex:0 0 auto;accent-color:var(--accent)}
+#directResult{font-variant-numeric:tabular-nums}
+#directPairNotice{font-size:12px}
 .timings{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));gap:4px 22px;border-top:1px solid var(--line);padding-top:8px;margin-top:8px}
 .timings>span{display:flex;justify-content:space-between;align-items:baseline;gap:6px}
 .timings b{color:var(--ink);white-space:nowrap}
@@ -104,6 +128,51 @@ button:disabled{cursor:default}
 <p><b>本机演练</b>　根据音量播放固定台词，最长 60 秒，不上传语音。</p>
 <p><b>实时通话</b>　最多 30 秒。双方同意后，在电脑小窗输入本次密钥并确认费用。开始后才向豆包发送 A 线声音、人格名称、精简语气、通用指令和声音参数。不读聊天记录，不写记忆。</p>
 <p><b>结束通话</b>　关网页不会停止小窗。请先停止测试，再手动挂断 QQ 并恢复原设备。</p>
+</div>
+<div id="direct" hidden>
+<dl id="directInfo">
+<div><dt>绑定人格</dt><dd id="directPersonaName">—</dd></div>
+<div><dt>本机服务端口</dt><dd id="directPort">—</dd></div>
+<div><dt>单次通话上限</dt><dd id="directLimit">—</dd></div>
+<div><dt>手机 HTTPS 兼容</dt><dd id="directRemote">—</dd></div>
+<div><dt>默认判停</dt><dd id="directEot">—</dd></div>
+<div><dt>默认自然插话</dt><dd id="directBarge">—</dd></div>
+</dl>
+<div id="directMemory">
+<b>人格与直连通话记忆</b>
+<p id="directMemoryFlags"></p>
+<p id="directMemoryStats"></p>
+<p id="directHistoryError" hidden></p>
+</div>
+<details id="directDelivery" hidden>
+<summary id="directDeliveryTitle">本次声音</summary>
+<fieldset id="directDeliveryFields">
+<label>音色<select id="directToneChoice"><option value="configured">沿用配置</option><option value="vivi">Vivi · 灵动</option><option value="xiaohe">小何 · 甜美</option></select></label>
+<label>语速 <output id="directSpeedValue" for="directSpeed"></output><input type="range" min="-25" max="25" value="0" id="directSpeed"></label>
+<label>回复音量 <output id="directLoudnessValue" for="directLoudness"></output><input type="range" min="-25" max="25" value="0" id="directLoudness"></label>
+<label><input id="directNormalize" type="checkbox"> 平衡不同句子的响度</label>
+</fieldset>
+<button type="button" id="directResetDelivery">恢复配置值</button>
+</details>
+<p id="directActiveDelivery" hidden></p>
+<div id="directButtons">
+<button type="button" id="directStart" disabled>启动直连服务</button>
+<button type="button" id="directStop" hidden>停止直连服务</button>
+</div>
+<div id="directConsent" hidden>
+<p id="directConsentText"></p>
+<label><input id="directInfoConsent" type="checkbox"><span>已了解信息发送与记忆范围，同意本次授权</span></label>
+<label><input id="directPaidConsent" type="checkbox"><span>已了解可能产生 API 费用，同意本次连接</span></label>
+<div id="directConfirmButtons"><button type="button" id="directConfirm" disabled>确认启动</button><button type="button" id="directCancel">取消</button></div>
+</div>
+<div id="directPairButtons" hidden>
+<button type="button" id="directOpen">打开本机通话网页</button>
+<button type="button" id="directCopyCode">复制配对码</button>
+<button type="button" id="directCopyMobile" hidden>复制手机链接</button>
+</div>
+<p id="directPairNotice" role="status" hidden>配对码只在服务运行期间有效。剪贴板可能被其他应用读取，使用后请手动清除。</p>
+<div id="directResult" hidden><b>最近一次通话</b><p id="directResultText"></p><div id="directResultTiming"></div></div>
+<p>网页启动后仍需手动开始通话。停止服务会结束云端会话；手机连接需已配置的 HTTPS 反向代理，不会自动创建隧道。</p>
 </div>
 <div id="automatic" hidden>
 <div id="actions">
@@ -217,9 +286,10 @@ const labels = {
 };
 const byId = id => document.getElementById(id);
 const controls = [...document.querySelectorAll('[data-op]')];
-let view, confirming = false, voiceConfirming = false, sending = false, timer, sequence = 0;
+let view, confirming = false, voiceConfirming = false, directConfirming = false, pairingBusy = false, sending = false, timer, sequence = 0;
 const consent=byId('voiceConsent').textContent;
 let deliveryRevision;
+let directDeliveryRevision;
 function selectedDelivery() {
   return {tone:byId('toneChoice').value,speed:Number(byId('speed').value),loudness:Number(byId('loudness').value),
     normalize:byId('normalize').checked,interruption:byId('interruption').value};
@@ -247,6 +317,119 @@ function setDelivery(d) {
 }
 byId('deliveryFields').oninput=describeDelivery;
 byId('resetDelivery').onclick=()=>setDelivery(view.audio.delivery);
+function selectedDirectDelivery(){
+  return {tone:byId('directToneChoice').value,speed:Number(byId('directSpeed').value),
+    loudness:Number(byId('directLoudness').value),normalize:byId('directNormalize').checked,
+    interruption:view.direct.delivery.interruption};
+}
+function directDeliveryLabel(d){
+  return ({configured:'配置音色',vivi:'Vivi',xiaohe:'小何'})[d.tone]+' · '+(100+d.speed)+'% 语速 · '+(100+d.loudness)+'% 音量'+(d.normalize?' · 响度均衡':'');
+}
+function describeDirectDelivery(){
+  const d=selectedDirectDelivery();
+  byId('directSpeedValue').textContent=(100+d.speed)+'%';
+  byId('directLoudnessValue').textContent=(100+d.loudness)+'%';
+  byId('directDeliveryTitle').textContent='本次声音 · '+directDeliveryLabel(d);
+}
+function setDirectDelivery(d){
+  byId('directToneChoice').value=d.tone;
+  byId('directSpeed').value=d.speed;byId('directLoudness').value=d.loudness;
+  byId('directNormalize').checked=d.normalize;describeDirectDelivery();
+}
+byId('directDeliveryFields').oninput=describeDirectDelivery;
+byId('directResetDelivery').onclick=()=>{if(view?.direct?.delivery)setDirectDelivery(view.direct.delivery);};
+function directConsentState(){
+  byId('directConfirm').disabled=sending||!directConfirming||!byId('directInfoConsent').checked||!byId('directPaidConsent').checked;
+}
+byId('directInfoConsent').onchange=byId('directPaidConsent').onchange=directConsentState;
+const directRunning=v=>v?.phase==='direct'&&['running','connected','calling'].includes(v.direct?.phase)&&!v.unreachable;
+function renderDirect(){
+  const d=view.direct,p=d?.persona;
+  const names={idle:'等待启动',starting:'正在启动本机服务',running:'直连服务就绪',connected:'网页已配对',
+    calling:'通话进行中',ending:'正在停止服务',failed:'启动失败',mismatch:'人格不匹配'};
+  const canStart=!!d&&view.actions.includes('directStart'),canStop=!!d&&view.actions.includes('directStop');
+  const running=directRunning(view);
+  byId('contact').textContent='浏览器直连 · 无需 QQ';
+  byId('phase').textContent=names[d?.phase]||'无法读取直连状态';
+  byId('message').textContent=view.message;
+  byId('directPersonaName').textContent=p?.name||'待核对';
+  byId('directPort').textContent=!Number.isInteger(d?.port)?'—':d.port===0?'自动分配':String(d.port);
+  byId('directLimit').textContent=Number.isInteger(d?.maxSeconds)?d.maxSeconds+' 秒':'—';
+  byId('directRemote').textContent=d?(d.hasRemote?'已启用（需自备代理）':'未启用'):'—';
+  byId('directEot').textContent=d?(d.eotMode==='client'?'网页本地判停':'云端判停'):'—';
+  byId('directBarge').textContent=d?(d.bargeIn?'启用':'关闭'):'—';
+  const n=value=>Number.isSafeInteger(value)&&value>=0?value:'—';
+  const flags=p?'最多 '+n(p.recentPairs)+' 轮近期聊天 · '+(p.rememberCalls?'保存最多 4 轮通话':'不保存通话')+
+    ' · '+(p.shareWithChat?'分享为会话经历':'不写入会话经历'):'记忆授权待核对。';
+  byId('directMemoryFlags').textContent=flags;
+  byId('directMemoryStats').textContent=p?'本次参考聊天 '+n(p.chats)+' 轮、通话 '+n(p.calls)+' 轮 · 本次加载后保存 '+n(p.saved)+' 轮 · 写入经历 '+n(p.shared)+' 条 · 错误 '+n(p.errors)+' 次':'';
+  byId('directHistoryError').hidden=!p||(p.phase!=='unavailable'&&!p.errors);
+  byId('directHistoryError').textContent=p?.phase==='unavailable'?'无法核对人格或历史授权，请检查绑定及历史开关。':'部分记忆未能保存。';
+  if(!canStart)directConfirming=false;
+  byId('directDelivery').hidden=!canStart||!d?.delivery;
+  if(d?.delivery&&view.revision!==directDeliveryRevision){
+    directDeliveryRevision=view.revision;setDirectDelivery(d.delivery);byId('directDelivery').open=false;
+  }
+  byId('directDeliveryFields').disabled=byId('directResetDelivery').disabled=sending||directConfirming;
+  byId('directActiveDelivery').hidden=!d?.activeDelivery;
+  byId('directActiveDelivery').textContent=d?.activeDelivery?directDeliveryLabel(d.activeDelivery):'';
+  byId('directStart').hidden=!canStart||directConfirming;byId('directStart').disabled=sending||!canStart;
+  byId('directStop').hidden=!canStop;byId('directStop').disabled=sending||!canStop;
+  byId('directConsent').hidden=!directConfirming;
+  byId('directConsentText').textContent='启动的仅是电脑本机服务。网页上手动开始后才向火山引擎发送麦克风音频、人格名称、通话设定和声音参数。'+flags+
+    '。若启用记忆，仅在浏览器确认完整播放后保存简短转写；分享的会话经历可能被有权访问的人格读取。';
+  directConsentState();
+  byId('directPairButtons').hidden=byId('directPairNotice').hidden=!running;
+  byId('directCopyMobile').hidden=!d?.hasRemote;
+  for(const id of ['directOpen','directCopyCode','directCopyMobile'])byId(id).disabled=!running||sending||pairingBusy;
+  const r=d?.lastResult,m=r?.metrics;
+  byId('directResult').hidden=!r;
+  byId('directResultText').textContent=r?(r.closed?'云端关闭已确认':'云端关闭未确认')+
+    (m?' · 上行 '+n(m.uploadedFrames)+' 帧 · 丢弃 '+n(m.droppedFrames)+' 帧 · 提交 '+n(m.commitSentCount)+
+      ' 次（确认 '+n(m.committedCount)+' 次） · 打断 '+n(m.interruptions)+' 次':''):'';
+  const times=byId('directResultTiming');times.textContent='';
+  if(m){
+    const list=document.createElement('span');list.className='timings';
+    for(const [key,label] of [['connectMs','云端建连'],['lastCommitAckMs','提交确认'],['lastAsrToPacketMs','识别完成 → 首包'],
+      ['lastCommitToAsrMs','提交 → 识别完成'],['lastCommitToPacketMs','提交 → 首包']]){
+      const value=m[key];if(!Number.isSafeInteger(value)||value<0||value>600000)continue;
+      const row=document.createElement('span'),b=document.createElement('b');
+      b.textContent=value+' ms';row.append(label+' ',b);list.append(row);
+    }
+    if(list.childElementCount)times.append(list);
+  }
+}
+async function directPair(operation){
+  if(!directRunning(view)||pairingBusy||sending)return;
+  const revision=view.revision;pairingBusy=true;renderDirect();
+  try{
+    const response=await fetch('/plugins/whale-call/direct-pairing',{method:'POST',
+      headers:{'X-Whale-Call':'control'},signal:AbortSignal.timeout(4500),cache:'no-store'});
+    if(!response.ok)throw Error();
+    const pair=await response.json();
+    if(!directRunning(view)||view.revision!==revision||sending)return;
+    if(typeof pair.token!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(pair.token)||
+       typeof pair.localUrl!=='string'||!/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/$/.test(pair.localUrl))throw Error();
+    const local=new URL(pair.localUrl);
+    if(!local.port||Number(local.port)>65535)throw Error();
+    if(operation==='open'){
+      window.open(pair.localUrl+'#token='+pair.token,'_blank','noopener,noreferrer');
+      byId('feedback').textContent='已请求打开本机通话网页；若被拦截，请核对弹窗权限。';
+    }else{
+      let value=pair.token;
+      if(operation==='mobile'){
+        if(!view.direct.hasRemote||typeof pair.mobileUrl!=='string')throw Error();
+        const mobile=new URL(pair.mobileUrl);
+        if(mobile.protocol!=='https:'||pair.mobileUrl!==mobile.origin+'/'||mobile.username||mobile.password)throw Error();
+        value=pair.mobileUrl+'#token='+pair.token;
+      }
+      if(!navigator.clipboard?.writeText)throw Error();
+      await navigator.clipboard.writeText(value);
+      byId('feedback').textContent='已复制本次配对信息，使用后请手动清除剪贴板。';
+    }
+  }catch{byId('feedback').textContent='配对信息暂不可用，请核对服务状态或浏览器权限。';}
+  finally{pairingBusy=false;if(view?.phase==='direct'||view?.directOffline)renderDirect();}
+}
 function renderDelivery(a,available) {
   const v=a?.voice;
   byId('delivery').hidden=!available || !a?.delivery;
@@ -347,13 +530,17 @@ function showTimings(container,v,manual=false) {
   if (list.childElementCount) container.append(list);
 }
 function render(next) {
-  if (next.revision !== view?.revision) confirming = voiceConfirming = false;
+  if (next.revision !== view?.revision) confirming = voiceConfirming = directConfirming = false;
   view = next;
   const manual=view.phase==='manual' || view.deskOffline;
+  const direct=view.phase==='direct'||view.directOffline;
+  document.querySelector('h1').textContent=direct?'直连语音通话':'QQ 语音通话';
   byId('desk').hidden=!manual;
-  byId('automatic').hidden=byId('diagnostics').hidden=!!manual || view.unreachable;
-  byId('intro').textContent=manual?'请在电脑 QQ 手动接听，网页不会拨号、接听或挂断。':
+  byId('direct').hidden=!direct;
+  byId('automatic').hidden=byId('diagnostics').hidden=!!manual || !!direct || view.unreachable;
+  byId('intro').textContent=direct?'从本机浏览器或已配置的手机 HTTPS 页面直接通话，无需 QQ。':manual?'请在电脑 QQ 手动接听，网页不会拨号、接听或挂断。':
     view.unreachable || ['disabled','locked'].includes(view.phase)?'':'仅限绑定好友的私聊语音。接通后可检查线路，或为本次通话开启 AI 对话。';
+  if(direct){renderDirect();return;}
   if (manual) {
     const names={idle:'等待打开小窗',starting:'正在打开小窗',waiting:'等待本机确认',routed:'A/B 线路就绪',
       running:'本机测试进行中',ending:'正在关闭小窗',finished:'本次测试已结束',failed:'本次测试未完成',mismatch:'人格不匹配'};
@@ -410,8 +597,9 @@ async function update(action) {
   if (action) {
     options.headers = {'Content-Type':'application/json','X-Whale-Call':'control'};
     const choose=(action==='voiceStart' || action==='voiceContext') && view.audio?.delivery;
-    options.body = JSON.stringify({action, revision:view.revision,...(choose?{delivery:selectedDelivery()}:{})});
-    confirming = voiceConfirming = false;
+    const chooseDirect=action==='directStart'&&view.direct?.delivery;
+    options.body = JSON.stringify({action, revision:view.revision,...(chooseDirect?{delivery:selectedDirectDelivery()}:choose?{delivery:selectedDelivery()}:{})});
+    confirming = voiceConfirming = directConfirming = false;
     sending = true;
     byId('feedback').textContent = '正在核对，请稍候…';
     render(view);
@@ -427,8 +615,9 @@ async function update(action) {
   } catch {
     if (n !== sequence) return;
     sending = false;
-    if (action) byId('feedback').textContent = '未收到结果。请先查看 QQ，避免重复操作。';
-    render({phase:'offline',actions:[],unreachable:true,deskOffline:view?.phase==='manual' || view?.deskOffline,message:'页面暂时无法获取状态。'});
+    if (action) byId('feedback').textContent = view?.phase==='direct'?'未收到结果，请核对直连服务状态，避免重复操作。':'未收到结果。请先查看 QQ，避免重复操作。';
+    render({phase:'offline',actions:[],unreachable:true,deskOffline:view?.phase==='manual' || view?.deskOffline,
+      directOffline:view?.phase==='direct'||view?.directOffline,message:'页面暂时无法获取状态。'});
   } finally {
     if (n === sequence && !['disabled','locked','stopped'].includes(view?.phase)) timer = setTimeout(() => update(), view?.audio?.phase==='ready' ? 160 : 750);
   }
@@ -438,6 +627,18 @@ for (const el of controls) el.onclick = () => {
   else update(el.dataset.op);
 };
 for (const op of ['deskDrill','deskVoice','deskStop']) byId(op).onclick=()=>update(op);
+byId('directStart').onclick=()=>{
+  if(!view?.actions.includes('directStart'))return;
+  directConfirming=true;byId('directInfoConsent').checked=byId('directPaidConsent').checked=false;render(view);
+};
+byId('directCancel').onclick=()=>{directConfirming=false;render(view);};
+byId('directConfirm').onclick=()=>{
+  if(directConfirming&&byId('directInfoConsent').checked&&byId('directPaidConsent').checked)update('directStart');
+};
+byId('directStop').onclick=()=>update('directStop');
+byId('directOpen').onclick=()=>directPair('open');
+byId('directCopyCode').onclick=()=>directPair('code');
+byId('directCopyMobile').onclick=()=>directPair('mobile');
 byId('tone').onclick = () => update('tone');
 byId('clear').onclick = () => update('clear');
 byId('voiceStart').onclick = () => { voiceConfirming=true; render(view); };
