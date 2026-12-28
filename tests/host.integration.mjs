@@ -42,8 +42,28 @@ async function withHost(t, bridge, verify) {
   if (bridge) {
     const data = join(root, 'plugins', 'whale-call', 'data');
     await mkdir(data);
-    await writeFile(join(data,'call.json'), JSON.stringify(bridge.binding));
-    await writeFile(join(data,'control.token'), bridge.token);
+    if (bridge.binding) await writeFile(join(data,'call.json'),JSON.stringify(bridge.binding));
+    if (bridge.token) await writeFile(join(data,'control.token'),bridge.token);
+    if (bridge.manual) {
+      await writeFile(join(data,'manual.json'),JSON.stringify(bridge.manual));
+      // Replace exactly one adapter in the disposable package, never in the
+      // checkout or build output. No executable, device, service or real UI.
+      await writeFile(join(data,'..','src','manual-win.ts'),[
+        "import {appendFileSync} from 'node:fs';",
+        "const mark=(s:string)=>appendFileSync(new URL('../data/mock-panel.log',import.meta.url),s+'\\n');",
+        "export const openWindowsPanel:import('./manual.ts').OpenPanel=async(_root,preset,signal,report)=>{",
+        "  signal.throwIfAborted();mark(preset?'voice':'drill');report('panel-ready');",
+        "  report(JSON.stringify({speaker:'ready',mic:'ready',stable:true,otherCapture:false,otherPlayback:false}));",
+        "  report('mock-private-output');",
+        // A real window confirms shutdown on its next UI tick, after abort returns.
+        "  await new Promise<void>(resolve=>signal.addEventListener('abort',()=>setTimeout(()=>{mark('closed');resolve()},60),{once:true}));",
+        "};",
+      ].join('\n'));
+      bridge.panelEvents=async()=>{
+        try {return (await readFile(join(data,'mock-panel.log'),'utf8')).trim().split('\n')}
+        catch(e) {if (e.code==='ENOENT')return [];throw e}
+      };
+    }
     if (bridge.media) {
       const {token,...settings} = bridge.media.config;
       await writeFile(join(data,'media.json'), JSON.stringify(settings));
@@ -108,6 +128,7 @@ async function withHost(t, bridge, verify) {
     const base = 'http://127.0.0.1:' + server.address().port + '/plugins/whale-call/';
     await verify(base,memory);
     await runtime.stop('whale-call');
+    if (bridge?.afterStop) await bridge.afterStop();
     assert.equal(routes.pages().length, 0);
     assert.equal((await fetch(base + 'diagnose',{method:'POST'})).status, 404);
     assert.equal((await fetch(base + 'settings')).status, 404);
@@ -321,6 +342,103 @@ function speechPanel(base) {
   };
   return {act,wait};
 }
+
+const deskConfig=()=>({enabled:true,toolsRoot:'C:/stage-nine-fixture',personaId:'demo-persona',
+  preset:{name:'小潮',style:'本回归的私有语气',delivery:{tone:'vivi',speed:0,loudness:0,normalize:false,interruption:'instant'}}});
+
+test('隔离宿主手动小窗拒绝混用、注入与重放，停用即撤销尚未开始的模拟窗', {timeout:15000},async t=>{
+  const b={manual:deskConfig()};
+  await withHost(t,b,async base=>{
+    const {wait,act}=speechPanel(base);
+    const first=await wait(v=>v.phase==='manual');
+    assert.deepEqual(first.actions,['deskDrill','deskVoice']);
+    assert.deepEqual(await b.panelEvents(),[]);
+    const post=(body,headers={})=>fetch(base+'action',{method:'POST',headers,body});
+    const headers={'content-type':'application/json','x-whale-call':'control'};
+    assert.equal((await post(JSON.stringify({action:'deskDrill',revision:first.revision}))).status,400);
+    const tooLarge=JSON.stringify({action:'deskDrill',revision:first.revision}).padEnd(513);
+    assert.equal((await post(tooLarge,headers)).status,400);
+    assert.equal((await fetch(base+'state',{method:'POST',body:'unexpected'})).status,400);
+    for(const action of ['dial','accept','voiceStart','voiceContext','tone'])
+      assert.equal((await act(action,first.revision)).status,409);
+    for(const extra of [{delivery:b.manual.preset.delivery},{preset:b.manual.preset},{toolsRoot:'X:/other'}])
+      assert.equal((await act('deskVoice',first.revision,extra)).status,400);
+    assert.deepEqual(await b.panelEvents(),[]);
+    const results=await Promise.all([1,2].map(()=>act('deskDrill',first.revision)));
+    assert.deepEqual(results.map(r=>r.status).sort(),[200,409]);
+    const opened=await wait(v=>v.desk?.phase==='routed');
+    assert.equal((await act('deskStop',first.revision)).status,409);
+    assert.deepEqual(await b.panelEvents(),['drill']);
+    assert.equal((await act('deskStop',opened.revision)).status,200);
+    const idle=await wait(v=>v.desk?.phase==='idle');
+    assert.deepEqual(await b.panelEvents(),['drill','closed']);
+    assert.equal((await act('deskVoice',idle.revision)).status,200);
+    const voice=await wait(v=>v.desk?.phase==='routed' && v.desk.mode==='voice');
+    assert.deepEqual(voice.actions,['deskStop']);
+    for(const text of [b.manual.personaId,b.manual.preset.name,b.manual.preset.style,'stage-nine-fixture','mock-private-output'])
+      assert.ok(!JSON.stringify(voice).includes(text));
+    assert.deepEqual(await b.panelEvents(),['drill','closed','voice']);
+    b.afterStop=async()=>assert.deepEqual(await b.panelEvents(),['drill','closed','voice','closed']);
+  });
+});
+
+test('隔离宿主逐项比对人格 ID 和名称，错配不进入桌面适配器', {timeout:18000},async t=>{
+  for(const wrong of ['id','name']){
+    const b={manual:deskConfig()};
+    if(wrong==='id') b.manual.personaId='demo-missing';
+    else b.manual.preset.name='错配鱼';
+    await withHost(t,b,async base=>{
+      const {act,wait}=speechPanel(base);
+      const first=await wait(v=>v.phase==='manual');
+      assert.equal((await act('deskVoice',first.revision)).status,200);
+      const mismatch=await wait(v=>v.desk?.phase==='mismatch');
+      assert.deepEqual(mismatch.actions,['deskDrill','deskVoice']);
+      assert.deepEqual(await b.panelEvents(),[]);
+      assert.ok(!JSON.stringify(mismatch).includes(b.manual.preset.name));
+    });
+  }
+});
+
+test('两种模式同时启用：不轮询控制桥，不生成小窗', {timeout:10000},async t=>{
+  const b=await fakeBridge(t);
+  b.manual=deskConfig();
+  let polls=0;
+  const status=b.controller.status;
+  b.controller.status=()=>{polls++;return status()};
+  await withHost(t,b,async base=>{
+    const {act,wait}=speechPanel(base);
+    const locked=await wait(v=>v.phase==='locked');
+    assert.deepEqual(locked.actions,[]);
+    for (const cmd of ['deskDrill','deskVoice','dial']) assert.equal((await act(cmd,locked.revision)).status,409);
+    await delay(120);
+    assert.deepEqual(await b.panelEvents(),[]);assert.deepEqual(b.commands,[]);assert.equal(polls,0);
+  });
+});
+
+if (process.env.WHALECALL_PLAYWRIGHT) test('手动设置页在 320px 仅显示本机入口和真实授权范围',{timeout:16000},async t=>{
+  const b={manual:deskConfig()};
+  const {chromium}=await import(pathToFileURL(process.env.WHALECALL_PLAYWRIGHT).href);
+  await withHost(t,b,async base=>{
+    const browser=await chromium.launch({channel:'chrome',headless:true});
+    try {
+      const page=await browser.newPage({viewport:{width:320,height:568}});
+      page.setDefaultTimeout(4500);
+      await page.route('**/*',route=>route.request().url().startsWith(base)?route.continue():route.abort());
+      await page.goto(base+'settings');
+      await page.getByText('等待打开小窗',{exact:true}).waitFor();
+      for(const id of ['automatic','diagnostics','voiceStart','confirmDial']) assert.ok(await page.locator('#'+id).isHidden());
+      const text=await page.locator('body').innerText();
+      for(const phrase of ['本机演练','打开实时通话小窗','停止并关闭小窗','双方同意','A 线声音','最多 30 秒','不写记忆'])
+        assert.ok(text.includes(phrase),phrase);
+      assert.ok(!text.includes(b.manual.preset.style));
+      await page.locator('#deskDrill').click();
+      await page.getByText('A/B 线路就绪',{exact:true}).waitFor();
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+      await page.locator('#deskStop').click();
+      await page.getByText('等待打开小窗',{exact:true}).waitFor();
+    } finally {await browser.close()}
+  });
+});
 
 test('隔离宿主手动开启实时语音，打断后换轮，撤销路由与停用时断开模型', {timeout:24000},async t=>{
   const b=await fakeBridge(t);

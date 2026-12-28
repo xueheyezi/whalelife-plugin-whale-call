@@ -7,19 +7,24 @@ import subprocess
 import sys
 import tkinter as tk
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = "dummy-voice-credential-for-ui-test"
+PRESET = dict(name="虚拟测试鱼",style="只在本机核对这段语气",delivery=dict(
+    tone="configured",speed=0,loudness=0,normalize=False,interruption="instant"))
 
 
 class CallPanel(unittest.TestCase):
-    def exercise(self, mode):
+    def exercise(self, mode, hosted=False, revoke=None):
         window = tk.Tk()
         window.withdraw()
+        destroyed = []
+        window.bind("<Destroy>",lambda ev: destroyed.append(True) if ev.widget is window else None)
         def teardown():
+            if destroyed:return
             for token in window.tk.call("after", "info"):
                 window.after_cancel(token)
             window.destroy()
@@ -42,24 +47,58 @@ class CallPanel(unittest.TestCase):
                     self.stdout.write(b'{"phase":"finished","reason":"verified","connectMs":148}\n')
                 elif mode=="--sample":
                     self.stdout.write(b'{"phase":"finished","reason":"decoded","decoded":5,"uploaded":158}\n')
+                elif hosted:
+                    self.stdout.write(json.dumps(dict(phase="finished",reason="route",played=21,
+                        interruptions=1,firstPacketMs=180,playbackP95Ms=79,private="raw-child-output",
+                        lastCut=dict(source="speech",clearMs=0,resumeMs=42,text="raw-child-output"))).encode()+b'\n')
                 else:
                     self.stdout.write(b'{"phase":"finished","reason":"route","played":21,"interruptions":1,"connectMs":100,"firstPacketMs":180,"playbackP95Ms":79,"clearAckMs":4}\n')
                 self.stdout.seek(0)
 
             def poll(self):
+                if revoke=="live" and "scripts/manual-voice.mjs" in self.cmd and not getattr(self,"stopped",False):
+                    return None
                 return 0
+            def wait(self,timeout=None):
+                self.stopped=True
+                return 0
+            def terminate(self):
+                self.stopped=True
 
         path = str(ROOT / "scripts" / "call-panel.py")
-        with redirect_stdout(output), patch("tkinter.Tk", return_value=window), \
+        with ExitStack() as pipes, redirect_stdout(output), patch("tkinter.Tk", return_value=window), \
              patch("subprocess.Popen", Child), patch.object(window, "mainloop"), \
-             patch.object(sys, "argv", [path, mode]), \
+             patch.object(sys, "argv", [path, mode]+(["--hosted"] if hosted else [])), \
              patch.dict(os.environ, {"WHALECALL_MEDIA_MODULE": str(Path(__file__).resolve())}):
+            if hosted:
+                read_fd,write_fd=os.pipe()
+                reader=pipes.enter_context(os.fdopen(read_fd,"rb",buffering=0))
+                writer=pipes.enter_context(os.fdopen(write_fd,"wb",buffering=0))
+                pipes.enter_context(patch.object(sys,"stdin",reader))
+                writer.write((json.dumps({"preset":PRESET if mode=="--seeduplex" else None},
+                                         ensure_ascii=False)+"\n").encode("utf-8"))
             if mode in ("--probe","--sample"):
                 del os.environ["WHALECALL_MEDIA_MODULE"]
             panel = runpy.run_path(path)
             primary = panel["primary"]
             cloud = mode == "--seeduplex"
             self.assertEqual(primary["state"], "disabled")
+            if hosted:
+                self.assertNotIn("dialogue-started",output.getvalue())
+                if cloud:
+                    content=panel["preview"].get("1.0","end-1c")
+                    self.assertIn(PRESET["name"],content)
+                    self.assertIn(PRESET["style"],content)
+                if revoke in ("extra","eof"):
+                    if revoke=="extra":writer.write(b'!')  # No second newline required.
+                    else:writer.close()
+                    window.after(1200,window.quit)
+                    window.tk.mainloop()
+                    self.assertTrue(destroyed)
+                    self.assertNotIn("dialogue-started",output.getvalue())
+                    self.assertFalse(any("scripts/manual-voice.mjs" in c.cmd for c in children))
+                    self.assertNotIn(PRESET["style"],output.getvalue())
+                    return
             if mode in ("--probe","--sample"):
                 self.assertTrue(panel["entry"]["show"])
                 panel["secret"].set(KEY)
@@ -90,6 +129,14 @@ class CallPanel(unittest.TestCase):
             panel["check_routes"]()
             panel["check_routes"]()
             self.assertEqual(children[0].cmd[-1], "-Preview")
+            if hosted:
+                healthy['unexpected']='raw-private-route'
+                panel["check_routes"]()
+                panel["check_routes"]()
+                self.assertEqual(primary["state"], "disabled")
+                del healthy['unexpected']
+                panel["check_routes"]()
+                panel["check_routes"]()
             panel["check"].invoke()
             if cloud:
                 self.assertEqual(primary["state"], "disabled")
@@ -127,14 +174,28 @@ class CallPanel(unittest.TestCase):
             self.assertIn("接续 850 ms",panel["cut_result"](stage["lastCut"]))
             primary.invoke()
             child = children[-1]
-            self.assertEqual(child.cmd[-2:], [mode, "--confirmed-test-peer"])
+            argv=[mode,"--confirmed-test-peer"]+(["--hosted"] if hosted else [])
+            self.assertEqual(child.cmd[-len(argv):],argv)
             if cloud:
                 self.assertEqual(panel["secret"].get(), "")
-                self.assertEqual(json.loads(child.stdin.getvalue()),
-                                 dict(key=KEY, upload=True, paid=True, peer=True))
+                expected=dict(key=KEY, upload=True, paid=True, peer=True)
+                if hosted:expected.update(scope="hosted-call",preset=PRESET)
+                self.assertEqual(json.loads(child.stdin.getvalue()),expected)
             else:
                 self.assertNotIn("secret", panel)
                 self.assertEqual(child.stdin.getvalue(), b"")
+            if hosted:
+                self.assertEqual(output.getvalue().count("dialogue-started"),1)
+                self.assertNotIn(PRESET["name"],str(child.cmd))
+                self.assertNotIn(PRESET["style"],str(child.cmd))
+                if revoke=="live":
+                    writer.close()
+                    window.after(1200,window.quit)
+                    window.tk.mainloop()
+                    self.assertTrue(destroyed)
+                    self.assertTrue(child.stdin.getvalue().endswith(b'stop\n'))
+                    self.assertNotIn(KEY,output.getvalue())
+                    return
             window.after(400, window.quit)
             window.tk.mainloop()
             self.assertIn("21",panel["message"]["text"])
@@ -147,6 +208,12 @@ class CallPanel(unittest.TestCase):
             self.assertEqual(sum("scripts/manual-voice.mjs" in proc.cmd for proc in children),1)
         self.assertNotIn(KEY, output.getvalue())
         self.assertNotIn(KEY, str([proc.cmd for proc in children]))
+        if hosted:
+            for marker in (PRESET["name"],PRESET["style"],"raw-child-output","raw-private-route"):
+                self.assertNotIn(marker,output.getvalue())
+            summary=next(json.loads(s) for s in output.getvalue().splitlines() if '"finished"' in s)
+            self.assertEqual(summary,dict(phase="finished",reason="route",played=21,interruptions=1,
+                                         firstPacketMs=180,lastCut=dict(clearMs=0,resumeMs=42)))
 
     def test_probe_does_not_launch_qq_monitor_or_media(self):
         self.exercise("--probe")
@@ -159,6 +226,21 @@ class CallPanel(unittest.TestCase):
 
     def test_offline_remains_keyless(self):
         self.exercise("--rehearse")
+
+    def test_hosted_voice_only_grants_from_masked_local_controls(self):
+        self.exercise("--seeduplex",hosted=True)
+
+    def test_hosted_drill_never_sends_a_preset_or_key(self):
+        self.exercise("--rehearse",hosted=True)
+
+    def test_host_eof_closes_unstarted_window(self):
+        self.exercise("--seeduplex",hosted=True,revoke="eof")
+
+    def test_host_extra_byte_closes_unstarted_window(self):
+        self.exercise("--rehearse",hosted=True,revoke="extra")
+
+    def test_host_disable_stops_running_child(self):
+        self.exercise("--seeduplex",hosted=True,revoke="live")
 
 
 if __name__ == "__main__":

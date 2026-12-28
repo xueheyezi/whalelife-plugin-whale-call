@@ -9,6 +9,7 @@ import math
 import sys
 import queue
 import threading
+import time
 import os
 import shutil
 import subprocess
@@ -17,8 +18,73 @@ from pathlib import Path
 
 project = Path(__file__).resolve().parent.parent
 node = shutil.which("node.exe")
-sample = sys.argv[1:] == ['--sample']
-probe = sample or sys.argv[1:] == ['--probe']
+args = sys.argv[1:]
+hosted = args in (['--rehearse', '--hosted'], ['--seeduplex', '--hosted'])
+if hosted:
+    args = args[:1]
+if args not in ([], ['--speech'], ['--check-qq'], ['--rehearse'], ['--seeduplex'], ['--probe'], ['--sample']):
+    raise SystemExit("未知测试模式")
+sample = args == ['--sample']
+probe = sample or args == ['--probe']
+drill = args == ['--rehearse']
+cloud = probe or args == ['--seeduplex']
+dialogue = drill or cloud
+watch = not probe and (dialogue or args == ['--check-qq'])
+speech = watch or args == ['--speech']
+
+# A private, one-frame pipe, never a way to authorize a call. Read bytes
+# directly so a buffered reader cannot swallow later stop/revocation data.
+revoked = threading.Event()
+def host_header(fd):
+    buf = bytearray()
+    while len(buf) <= 8192:
+        part = os.read(fd, min(2048, 8193-len(buf)))
+        if not part:
+            break
+        buf.extend(part)
+        if b'\n' not in part:
+            continue
+        if len(buf)>8192 or buf.index(10)!=len(buf)-1:
+            break
+        frame = json.loads(buf.decode('utf-8'))
+        if not isinstance(frame, dict) or set(frame)!={'preset'}:
+            break
+        preset = frame['preset']
+        if drill and preset is None:
+            return None
+        if not cloud or not isinstance(preset, dict) or set(preset)!={'name','style','delivery'}:
+            break
+        if any(not isinstance(preset[k],str) or not preset[k].strip() or len(preset[k])>limit
+               for k,limit in [('name',80),('style',960)]):
+            break
+        if any(ord(c)<32 for c in preset['name']) or preset['name']!=preset['name'].strip():
+            break
+        dv = preset['delivery']
+        if (isinstance(dv,dict) and set(dv)=={'tone','speed','loudness','normalize','interruption'}
+                and dv['tone'] in ('configured','vivi','xiaohe') and dv['interruption'] in ('instant','balanced')
+                and type(dv['normalize']) is bool and all(type(dv[k]) is int and -25<=dv[k]<=25 for k in ('speed','loudness'))):
+            return preset
+        break
+    raise ValueError()
+
+def watch_host(fd):
+    try:
+        os.read(fd,1)  # Any additional byte (not just a second line) or EOF.
+    except OSError:
+        pass
+    finally:
+        revoked.set()
+
+host_preset = None
+if hosted:
+    try:
+        if sys.stdin.isatty():
+            raise ValueError()
+        fd=sys.stdin.fileno()
+        host_preset=host_header(fd)
+    except (ValueError,OSError,UnicodeError,RecursionError):
+        raise SystemExit("本机小窗请求无效。") from None
+    threading.Thread(target=watch_host,args=(fd,),daemon=True).start()
 module = os.environ.get("WHALECALL_MEDIA_MODULE")
 if os.name != "nt" or not node or (not probe and (
         not module or not Path(module).is_absolute() or not Path(module).is_file())):
@@ -36,19 +102,15 @@ root.resizable(False,False)
 root.attributes('-topmost',True)
 root.after(5500,lambda:root.attributes('-topmost',False))
 proc=None
-if sys.argv[1:] not in ([], ['--speech'], ['--check-qq'], ['--rehearse'], ['--seeduplex'], ['--probe'], ['--sample']):
-    raise SystemExit("未知测试模式")
-drill = sys.argv[1:] == ['--rehearse']
-cloud = probe or sys.argv[1:] == ['--seeduplex']
-dialogue = drill or cloud
-watch = not probe and (dialogue or sys.argv[1:] == ['--check-qq'])
-speech=watch or sys.argv[1:]==['--speech']
 monitor=None
 last_state=None
 verified=False
+preview_at=0
+closing=False
 
 def may_start():
-    if proc is not None or not checked.get() or (watch and not verified):
+    if (closing or revoked.is_set() or proc is not None or not checked.get() or (watch and not verified)
+            or (hosted and time.monotonic()-preview_at>7)):
         return False
     if not cloud:
         return True
@@ -59,8 +121,8 @@ def enable(*args):
     primary.config(state='normal' if may_start() else 'disabled')
 
 def check_routes():
-    global monitor,last_state,verified
-    if proc is not None:return
+    global monitor,last_state,verified,preview_at
+    if proc is not None or revoked.is_set():return
     if monitor is None:
         command = ['pwsh.exe','-NoProfile','-NonInteractive','-File',str(project/'scripts'/'qq-routes.ps1')]
         if dialogue:
@@ -70,6 +132,14 @@ def check_routes():
         root.after(250,check_routes)
         return
     if monitor.poll() is None:
+        if hosted and verified and time.monotonic()-preview_at>7:
+            verified=False
+            checked.set(False)
+            if cloud:billing.set(False)
+            indicator.config(text='线路检查超时，请重新核对。',fg='#905013')
+            log('{}')
+            last_state=None
+            enable()
         root.after(250,check_routes)
         return
     try:
@@ -77,6 +147,14 @@ def check_routes():
     except (ValueError,UnicodeError):
         state={}
     monitor=None
+    if not isinstance(state,dict):
+        state={}
+    if hosted:
+        names=('ready','idle','muted','other','multiple','unsafe')
+        if (set(state)!={'speaker','mic','stable','otherPlayback','otherCapture'} or
+                any(state[k] not in names for k in ('speaker','mic')) or
+                any(type(state[k]) is not bool for k in ('stable','otherPlayback','otherCapture'))):
+            state={}  # Never echo arbitrary subprocess output to WhaleLife.
     if state!=last_state:
         last_state=state
         log(json.dumps(state))
@@ -87,9 +165,11 @@ def check_routes():
     if dialogue:
         required.update(stable=True,otherPlayback=False)
     verified=state==required
-    if cloud and not verified:
+    preview_at=time.monotonic()
+    if dialogue and not verified:
         checked.set(False)
-        billing.set(False)
+        if cloud:
+            billing.set(False)
     info='QQ 扬声器    '+a+'      QQ 麦克风    '+b
     if state.get('otherCapture'):info+='\n还有其他程序正在读取 B 线'
     if state.get('otherPlayback'):info+='\n还有其他程序正在向 A 线播放声音'
@@ -142,8 +222,9 @@ elif probe:
     label('鲸语   /   豆包连接自检',15,bold=True)
     label('一次性验证  ·  不打开 QQ 或音频设备  ·  可能计费',10,'#905013')
 elif cloud:
-    root.title('鲸语 · 小雪鱼实时语音')
-    label('鲸语   /   小雪鱼实时语音',15,bold=True)
+    title='实时语音' if hosted else '小雪鱼实时语音'
+    root.title('鲸语 · '+title)
+    label('鲸语   /   '+title,15,bold=True)
     label('豆包 Seeduplex  ·  单次 30 秒  ·  可能产生费用',10,'#905013')
 else:
     label('鲸语   /   ' + ('插话演练' if drill else 'QQ 线路测试'),15,bold=True)
@@ -164,6 +245,14 @@ if drill:
 if cloud:
     message.config(text='请先用硬件静音实体麦克风，只接听约好的测试号。\n本次向豆包发送 A 线声音、小雪鱼名称和精简语气。\n不带聊天记录，不写记忆。请先停止 AI，再挂断。')
     check.config(text='已核实通话对象，双方同意将上述内容发送给豆包')
+    if hosted:
+        message.config(text='请先硬件静音实体麦克风，并手动核实对端。\n开始后向豆包发送 A 线声音、以下名称和语气、\n通用指令及声音参数。不读聊天记录，不写记忆。')
+        label('本次人格预设 · 仅在此核对',10,'#45617a')
+        preview=tk.Text(body,height=3,width=40,wrap='char',bg='#fff',fg='#17364c',
+                        font=('Microsoft YaHei UI',10),exportselection=False)
+        preview.insert('1.0',host_preset['name']+'\n'+host_preset['style'])
+        preview.configure(state='disabled')
+        preview.pack(fill='x')
     if probe:
         message.config(text='只发送通用会话指令、模型和音色参数。\n不发送语音、人格卡或聊天记录。\n服务确认会话后立即请求关闭，不会自动重试。')
         check.config(text='同意用本次密钥创建并关闭一个测试会话')
@@ -194,10 +283,25 @@ def button(text,cmd,bg,fg):
         pady=7,padx=12,cursor='hand2',font=('Microsoft YaHei UI',11,'bold'))
     b.pack(side='left',expand=True,fill='x',padx=3)
     return b
-def log(code):print(code,flush=True)
+def log(code):
+    try:
+        print(code,flush=True)
+    except OSError:
+        if not hosted:
+            raise
+        # The host may have already gone away. Complete local cleanup anyway.
+        revoked.set()
 def finish(answer):
+    global monitor,closing
+    if closing:return
+    closing=True
+    root.withdraw()
     if cloud:
         secret.set('')
+    if monitor is not None:
+        if monitor.poll() is None:
+            monitor.terminate()
+        monitor=None
     if proc is not None and proc.poll() is None:
         try:
             proc.stdin.write(b'stop\n')
@@ -207,7 +311,32 @@ def finish(answer):
         except subprocess.TimeoutExpired:proc.terminate()
     end_meter()
     log(answer)
+    for timer in root.tk.call('after','info'):
+        root.after_cancel(timer)
     root.destroy()
+
+def poll_host():
+    if revoked.is_set():
+        finish('cancelled')
+    else:
+        root.after(40,poll_host)
+
+# Keep the hosted stdout protocol independent of private local UI text.
+def safe_result(data):
+    reasons=('limit','route','monitor','consent','media','user','preset','request','auth',
+             'permission','rate','speaker','server','network','service','protocol','timeout','backlog')
+    result={'phase':'finished','reason':data['reason'] if data.get('reason') in reasons else 'failed'}
+    def metric(value):
+        return type(value) is int and 0<=value<=120000
+    for k in ('played','interruptions','firstPacketMs'):
+        if metric(data.get(k)):
+            result[k]=data[k]
+    cut=data.get('lastCut')
+    if isinstance(cut,dict) and metric(cut.get('clearMs')):
+        result['lastCut']={'clearMs':cut['clearMs']}
+        if metric(cut.get('resumeMs')) and cut['resumeMs']>=cut['clearMs']:
+            result['lastCut']['resumeMs']=cut['resumeMs']
+    return result
 def dialogue_hint(state, online):
     playing = bool(state.get('bufferedMs') or state.get('pendingMs'))
     cut = state.get('lastCut')
@@ -225,7 +354,7 @@ def dialogue_hint(state, online):
         return '现在插话', '听到声音就说'+prompt+'\n说完停一下，听她能否接上下一句。'
     if playing or state.get('phase')=='responding':
         return '正在回答', '等小窗提示「现在插话」，听到声音再说。'
-    return '正在听', ('可以先问「小雪鱼，讲个十秒钟的小故事。」' if online else
+    return '正在听', (('可以先问「讲个十秒钟的小故事吧。」' if hosted else '可以先问「小雪鱼，讲个十秒钟的小故事。」') if online else
                      '对着手机说「你好」，然后等我接话。')
 
 def cut_result(cut):
@@ -247,6 +376,9 @@ def start_dialogue():
     mode = '--seeduplex' if cloud else '--rehearse'
     command = ([node, 'scripts/manual-seed.mjs', '--sample' if sample else '--probe'] if probe else
                [node, 'scripts/manual-voice.mjs', mode, '--confirmed-test-peer'])
+    if hosted:
+        if revoked.is_set():return
+        command.append('--hosted')
     proc = subprocess.Popen(
         command,
         cwd=project, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -256,7 +388,12 @@ def start_dialogue():
             grant = ({'sample' if sample else 'probe':checked.get()} if probe else
                      dict(peer=checked.get(), upload=checked.get()))
             grant.update(paid=billing.get(), key=secret.get())
-            proc.stdin.write((json.dumps(grant)+'\n').encode('ascii'))
+            if hosted:
+                if revoked.is_set():
+                    root.after_idle(lambda: finish('cancelled'))
+                    return
+                grant.update(scope='hosted-call',preset=host_preset)
+            proc.stdin.write((json.dumps(grant,ensure_ascii=False)+'\n').encode('utf-8'))
             grant.clear()
             proc.stdin.flush()
         except OSError:
@@ -266,6 +403,8 @@ def start_dialogue():
             secret.set('')
         entry.config(state='disabled')
         accept.pack_forget()
+    if hosted:
+        log('dialogue-started')
     check.pack_forget()
     primary.pack_forget()
     def stop_dialogue():
@@ -356,7 +495,7 @@ def start_dialogue():
                     'lastCut','acknowledgments')
             if sample:
                 fields+=('shapes','last','decoded','closed')
-            log(json.dumps({name:last[name] for name in fields if name in last}))
+            log(json.dumps(safe_result(last) if hosted else {name:last[name] for name in fields if name in last}))
             cancel.config(state='normal',text='关闭',command=lambda: finish('closed'))
             return
         if cloud and last and last.get('phase')=='connecting':
@@ -443,4 +582,6 @@ root.after(900000,lambda:finish('panel-timeout') if proc is None else None)
 root.update_idletasks()
 root.geometry('+{}+{}'.format(max(0,root.winfo_screenwidth()-root.winfo_reqwidth()-65),max(0,(root.winfo_screenheight()-root.winfo_reqheight())//2)))
 log('panel-ready')
+if hosted:
+    root.after(0,poll_host)
 root.mainloop()

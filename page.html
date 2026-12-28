@@ -64,6 +64,16 @@ meter{display:block;width:100%;height:14px;accent-color:var(--accent)}
 #stats{font-variant-numeric:tabular-nums}
 #feedback{color:var(--wait);font-size:14px}
 #feedback:not(:empty){margin:10px 0}
+#desk{border-top:1px solid var(--line);margin-top:16px;padding-top:12px}
+#desk p{font-size:14px}
+#desk p+p{margin-top:10px}
+#desk b{color:var(--ink)}
+#deskButtons{display:flex;flex-wrap:wrap;gap:8px;margin:4px 0 16px}
+#deskButtons button{flex:1 1 160px;padding:11px 10px;white-space:normal}
+#deskDrill{background:var(--bg);color:var(--accent);box-shadow:inset 0 0 0 1px var(--line)}
+#deskStop{background:#aa344a}
+#deskStop:disabled{background:var(--line);color:var(--muted);opacity:1}
+#deskResult{font-variant-numeric:tabular-nums;padding:10px;background:var(--bg);border-radius:10px}
 [hidden]{display:none!important}
 button:disabled{cursor:default}
 </style>
@@ -72,7 +82,7 @@ button:disabled{cursor:default}
 <main>
 <header><svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="12" fill="#006e70"/><path d="M7 16v4m5-9v14m6-18v22m6-16v10m5-7v4" stroke="white" stroke-width="2.8" stroke-linecap="round"/></svg>鲸语 · WhaleCall</header>
 <h1>QQ 语音通话</h1>
-<p>仅限绑定好友的私聊语音。接通后可检查线路，或为本次通话开启 AI 对话。</p>
+<p id="intro"></p>
 <section id="call" aria-label="通话控制">
 <div id="contact">私聊语音</div>
 <div role="status">
@@ -80,6 +90,18 @@ button:disabled{cursor:default}
 <p id="message"></p>
 </div>
 <p id="feedback" role="alert"></p>
+<div id="desk" hidden>
+<div id="deskButtons">
+<button type="button" id="deskDrill" disabled>本机演练</button>
+<button type="button" id="deskVoice" disabled>打开实时通话小窗</button>
+<button type="button" id="deskStop" disabled>停止并关闭小窗</button>
+</div>
+<p id="deskResult" role="status" hidden></p>
+<p><b>本机演练</b>　根据音量播放固定台词，最长 60 秒，不上传语音。</p>
+<p><b>实时通话</b>　最多 30 秒。双方同意后，在电脑小窗输入本次密钥并确认费用。开始后才向豆包发送 A 线声音、人格名称、精简语气、通用指令和声音参数。不读聊天记录，不写记忆。</p>
+<p><b>结束通话</b>　关网页不会停止小窗。请先停止测试，再手动挂断 QQ 并恢复原设备。</p>
+</div>
+<div id="automatic" hidden>
 <div id="actions">
 <button type="button" data-op="accept" hidden>接听</button>
 <button type="button" data-op="reject" hidden>拒接</button>
@@ -131,7 +153,9 @@ button:disabled{cursor:default}
 <button type="button" id="voiceInterrupt" hidden>打断回复</button>
 <button type="button" id="voiceStop" hidden>结束 AI 对话</button>
 </div>
+</div>
 </section>
+<div id="diagnostics" hidden>
 <h2>检查通话环境</h2>
 <p>检查当前 QQ 组件、虚拟线路和三个默认端口。只读本机状态，不连接端口。使用自定义端口时请另行核对。</p>
 <section>
@@ -144,6 +168,7 @@ button:disabled{cursor:default}
 <button id="diagnose" type="button">开始检查</button>
 <p role="status" id="notice"></p>
 <footer>检查本身不会接听、拨号或使用麦克风。接通后 QQ 将使用控制桥配置的音频设备。</footer>
+</div>
 </main>
 <script>
 const button = document.querySelector('#diagnose');
@@ -298,6 +323,27 @@ function renderVoice(a) {
 function render(next) {
   if (next.revision !== view?.revision) confirming = voiceConfirming = false;
   view = next;
+  const manual=view.phase==='manual' || view.deskOffline;
+  byId('desk').hidden=!manual;
+  byId('automatic').hidden=byId('diagnostics').hidden=!!manual || view.unreachable;
+  byId('intro').textContent=manual?'请在电脑 QQ 手动接听，网页不会拨号、接听或挂断。':
+    view.unreachable || ['disabled','locked'].includes(view.phase)?'':'仅限绑定好友的私聊语音。接通后可检查线路，或为本次通话开启 AI 对话。';
+  if (manual) {
+    const names={idle:'等待打开小窗',starting:'正在打开小窗',waiting:'等待本机确认',routed:'A/B 线路就绪',
+      running:'本机测试进行中',ending:'正在关闭小窗',finished:'本次测试已结束',failed:'本次测试未完成',mismatch:'人格不匹配'};
+    const mode=view.desk?.mode;
+    byId('contact').textContent=!mode || view.desk.phase==='idle'?'普通 QQ · A/B 虚拟线路':
+      mode==='voice'?'豆包实时通话 · 最多 30 秒':'本机演练 · 最长 60 秒';
+    byId('phase').textContent=names[view.desk?.phase] || '无法读取小窗状态';
+    byId('message').textContent=view.message;
+    for (const op of ['deskDrill','deskVoice','deskStop']) byId(op).disabled=sending || !view.actions.includes(op);
+    const r=view.desk?.result;
+    byId('deskResult').hidden=!r;
+    byId('deskResult').textContent=r?['本机播放回执 '+r.played+' 帧','打断 '+r.interruptions+' 次',
+      ...[['firstPacketMs','识别结束到首包'],['clearMs','清空'],['resumeMs','接续']]
+        .filter(([k])=>r[k]!=null).map(([k,label])=>label+' '+r[k]+' ms')].join(' · '):'';
+    return;
+  }
   byId('contact').textContent = view.peer ? '绑定好友 ' + view.peer + ' · 自动接听' + (view.autoAnswer ? '已启用' : '已关闭') : '私聊语音';
   byId('phase').textContent = labels[view.phase] || '状态未知';
   byId('message').textContent = confirming ? '确认让好友 ' + view.peer + ' 的手机响铃？' : view.message;
@@ -357,7 +403,7 @@ async function update(action) {
     if (n !== sequence) return;
     sending = false;
     if (action) byId('feedback').textContent = '未收到结果。请先查看 QQ，避免重复操作。';
-    render({phase:'offline',actions:[],message:'页面暂时无法获取状态。'});
+    render({phase:'offline',actions:[],unreachable:true,deskOffline:view?.phase==='manual' || view?.deskOffline,message:'页面暂时无法获取状态。'});
   } finally {
     if (n === sequence && !['disabled','locked','stopped'].includes(view?.phase)) timer = setTimeout(() => update(), view?.audio?.phase==='ready' ? 160 : 750);
   }
@@ -366,6 +412,7 @@ for (const el of controls) el.onclick = () => {
   if (el.dataset.op === 'dial') { confirming = true; render(view); }
   else update(el.dataset.op);
 };
+for (const op of ['deskDrill','deskVoice','deskStop']) byId(op).onclick=()=>update(op);
 byId('tone').onclick = () => update('tone');
 byId('clear').onclick = () => update('clear');
 byId('voiceStart').onclick = () => { voiceConfirming=true; render(view); };

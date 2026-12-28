@@ -10,6 +10,7 @@ import {record} from '../src/bridge.ts';
 import {seedOptions} from '../src/seed.ts';
 import {delivery} from '../src/delivery.ts';
 import {prepareStyle} from '../src/persona.ts';
+import {deskPreset} from '../src/manual.ts';
 
 function voiceOptions(rawVoice) {
   const settings=record(rawVoice);
@@ -37,6 +38,12 @@ export function oneCall({options,prepared},key) {
   return {model:seedOptions({...options,enabled:true},key),prepared};
 }
 
+function hostedCall(raw,key) {
+  const {name,style,delivery}=deskPreset(raw);
+  return oneCall({options:{provider:'seeduplex',voice:'zh_female_vv_jupiter_bigtts',delivery},
+    prepared:prepareStyle(name,style)},key);
+}
+
 // The private stdin pipe has a single authorization frame. Any subsequent
 // data, a closed panel or a broken pipe revokes the session immediately.
 export function confirmCloud(stream,controller,timeout=5000,scope='call') {
@@ -59,7 +66,7 @@ export function confirmCloud(stream,controller,timeout=5000,scope='call') {
     stream.on('data',chunk=>{
       if(signal.aborted)return;
       if(accepted)return stop();
-      if(input.length+chunk.length>1024)return fail();
+      if(input.length+chunk.length>(scope==='hosted'?8192:1024))return fail();
       const previous=input;
       input=Buffer.concat([previous,chunk]);
       previous.fill(0);
@@ -67,16 +74,19 @@ export function confirmCloud(stream,controller,timeout=5000,scope='call') {
       if(newline===-1)return;
       if(newline!==input.length-1)return fail();
       try {
-        const value=JSON.parse(input.toString('utf8'));
+        const value=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(input));
         const permitted=scope==='probe'
           ? value?.probe===true && Object.keys(value).length===3
           : scope==='sample' ? value?.sample===true && Object.keys(value).length===3
+          : scope==='hosted' ? value?.scope==='hosted-call' && value.peer===true && value.upload===true &&
+            Object.hasOwn(value,'preset') && Object.keys(value).length===6
           : scope==='call' && value?.peer===true && value.upload===true && Object.keys(value).length===4;
         if(!permitted || value.paid!==true || typeof value.key!=='string' ||
            !/^[\x21-\x7e]{16,512}$/.test(value.key))return fail();
+        const grant=scope==='hosted'?hostedCall(value.preset,value.key):value.key;
         accepted=true;
         clearTimeout(timer);
-        resolve(value.key);
+        resolve(grant);
       } catch { fail() }
       finally { input.fill(0);input=Buffer.alloc(0); }
     });

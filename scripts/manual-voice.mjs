@@ -123,7 +123,7 @@ export function watchRoutes(stream,controller,{startup=7000,expiry=1200}={}) {
       if(signal.aborted)return;
       try {
         const state=JSON.parse(line);
-        if(state.speaker!=='ready' || state.mic!=='ready' || state.stable!==true ||
+        if(!state || Object.keys(state).length!==5 || state.speaker!=='ready' || state.mic!=='ready' || state.stable!==true ||
            state.otherCapture!==false || state.otherPlayback!==false)return fail();
         clearTimeout(timer);
         timer=setTimeout(expire,expiry);
@@ -185,7 +185,8 @@ export async function runConversation(media,parent,report,prepared,seconds=60) {
 
 async function main(){
   const cloud=process.argv[2]==='--seeduplex';
-  if(process.argv.length!==4 || (!cloud && process.argv[2]!=='--rehearse') ||
+  const hosted=process.argv.length===5 && process.argv[4]==='--hosted';
+  if((process.argv.length!==4 && !hosted) || (!cloud && process.argv[2]!=='--rehearse') ||
      process.argv[3]!=='--confirmed-test-peer' || process.stdin.isTTY)
     throw Error('请通过测试小窗核对设备和测试对象');
   const controller=new AbortController();
@@ -201,7 +202,11 @@ async function main(){
   try {
     report({phase:'preparing'});
     let call;
-    if(cloud){
+    if(cloud && hosted){
+      // Already validated by the host, independently checked here before I/O.
+      // No fallback to a local persona file, account, endpoint or saved key.
+      call=await confirmCloud(process.stdin,controller,5000,'hosted');
+    } else if(cloud){
       const preset=await readPreset();
       call=oneCall(preset,await confirmCloud(process.stdin,controller));
     }

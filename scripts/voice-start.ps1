@@ -1,11 +1,12 @@
-param([switch]$Check)
+param([switch]$Check,[switch]$Desk)
 
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $project
 try {
-    $python = (Resolve-Path -LiteralPath '.artifacts\field\venv\Scripts\python.exe').Path
-    if (!$Check) {
+    $toolsRoot = if ($Desk) { $env:WHALECALL_TOOLS_ROOT } else { $project }
+    $python = (Resolve-Path -LiteralPath (Join-Path $toolsRoot '.artifacts\field\venv\Scripts\python.exe')).Path
+    if (!$Check -and !$Desk) {
         Write-Host ''
         Write-Host '鲸语 · 通话测试'
         Write-Host '  1   本机插话演练   60 秒 · 固定台词 · 不需要密钥'
@@ -21,7 +22,7 @@ try {
             exit $LASTEXITCODE
         }
     }
-    $source = (Resolve-Path -LiteralPath '.artifacts\field\KoishiRTC-source').Path
+    $source = (Resolve-Path -LiteralPath (Join-Path $toolsRoot '.artifacts\field\KoishiRTC-source')).Path
     $revision = & git.exe -C $source rev-parse HEAD
     if ($LASTEXITCODE -or $revision -ne 'debcea3aca035b6b81ea87fc380096ad77d4dbc8') {
         throw '请核对本机媒体桥版本。'
@@ -46,10 +47,14 @@ try {
     }
     $paths = @(Get-Process -Name QQ -ErrorAction SilentlyContinue |
         Where-Object { $_.Path } | Select-Object -ExpandProperty Path -Unique)
-    if ($paths.Count -ne 1 -or $paths[0].StartsWith($project+'\',[StringComparison]::OrdinalIgnoreCase)) {
+    if ($paths.Count -ne 1 -or $paths[0].StartsWith($toolsRoot+'\',[StringComparison]::OrdinalIgnoreCase)) {
         throw '请确认普通 QQ 已打开，且只有一个客户端程序路径。'
     }
     $env:WHALECALL_QQ_EXE = $paths[0]
+    if ($Desk) {
+        [Console]::WriteLine((@{qq=$paths[0];pwsh=(Join-Path $PSHOME 'pwsh.exe')} | ConvertTo-Json -Compress))
+        exit 0
+    }
     Write-Host '本工具不会拨打、接听或挂断 QQ 电话。请在小窗核对通话对象和线路。'
     & $python -I scripts/call-panel.py $mode
     exit $LASTEXITCODE

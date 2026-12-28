@@ -4,6 +4,7 @@
  */
 import { EventEmitter } from 'node:events';
 import { randomBytes } from 'node:crypto';
+import {join} from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -11,7 +12,8 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { Media, checkRoutes } from '../src/media.ts';
 import { bytes, format, frameMs, probeFrame, rmsDb } from '../src/pcm.ts';
 
-const python=fileURLToPath(new URL('../.artifacts/field/venv/Scripts/python.exe',import.meta.url));
+const python=join(process.env.WHALECALL_TOOLS_ROOT??fileURLToPath(new URL('../',import.meta.url)),
+  '.artifacts','field','venv','Scripts','python.exe');
 const lines={receiveLine:'CABLE-A',sendLine:'CABLE-B'};
 
 export function cables(devices) {

@@ -5,6 +5,8 @@
 import type { Context } from 'whalelife';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { actions, type Action } from './src/bridge.ts';
+import { ManualDesk, manualOptions, deskActions, type DeskAction } from './src/manual.ts';
+import { openWindowsPanel } from './src/manual-win.ts';
 import { CallControl, parseBinding, restorePending, audioActions, type AudioAction, type View } from './src/control.ts';
 import { readFile } from 'node:fs/promises';
 import { Media, mediaOptions } from './src/media.ts';
@@ -33,8 +35,25 @@ async function voiceConfig(ctx:Context, tokens:string[]):Promise<SeedOptions|'in
   }
 }
 
-async function start(ctx: Context): Promise<CallControl | null> {
-  const binding = parseBinding(await ctx.config.read('call.json'));
+async function start(ctx: Context): Promise<CallControl | ManualDesk | null> {
+  const [rawCall,rawDesk]=await Promise.all([ctx.config.read('call.json'),ctx.config.read('manual.json')]);
+  const binding = parseBinding(rawCall ?? {});
+  const configDesk=manualOptions(rawDesk);
+  if (configDesk) {
+    // Resolve the conflict before inspecting bridge tokens or starting either mode.
+    if (binding) throw Error('两种通话模式不能同时启用');
+    const desk=new ManualDesk(configDesk,async(id,name)=>{
+      const matches=(await ctx.personas.list()).filter(p=>p.id===id);
+      return matches.length===1 && matches[0].name===name;
+    },openWindowsPanel);
+    ctx.effect(()=>{
+      const close=()=>desk.close();
+      ctx.signal.addEventListener('abort',close,{once:true});
+      if (ctx.signal.aborted) close();
+      return ()=>{ctx.signal.removeEventListener('abort',close);return close()};
+    });
+    return desk;
+  }
   if (!binding) return null;
   const token = (await readFile(new URL('./data/control.token', import.meta.url),
     { encoding:'utf8', signal:ctx.signal })).trim();
@@ -92,40 +111,52 @@ async function readAction(req: IncomingMessage) {
   if (req.headers['x-whale-call'] !== 'control' || req.headers['content-type'] !== 'application/json') return null;
   const chunks: Buffer[] = [];
   let size = 0;
-  for await (const chunk of req) {
+  // Returning early from the default iterator destroys the host HTTP relay
+  // before it can send the rejection. Discard the rest without buffering it.
+  for await (const chunk of req.iterator({destroyOnReturn:false})) {
     size += chunk.length;
-    if (size > 512) return null;
+    if (size > 512) {req.resume();return null}
     chunks.push(chunk);
   }
   const input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
   const custom=input && Object.hasOwn(input,'delivery');
-  if (!input || Object.keys(input).length !== (custom?3:2) || ![...actions,...audioActions].includes(input.action) ||
+  if (!input || Object.keys(input).length !== (custom?3:2) || ![...actions,...audioActions,...deskActions].includes(input.action) ||
       (custom && input.action!=='voiceStart' && input.action!=='voiceContext') ||
-      typeof input.revision !== 'string' || !/^[0-9a-f-]{36}$/.test(input.revision)) return null;
-  return {action:input.action as Action|AudioAction,revision:input.revision as string,
+      typeof input.revision !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(input.revision)) return null;
+  return {action:input.action as Action|AudioAction|DeskAction,revision:input.revision as string,
     delivery:custom?delivery(input.delivery):undefined};
 }
 
 function isAudio(action:string):action is AudioAction { return audioActions.some(a=>a===action); }
+function isDesk(action:string):action is DeskAction { return deskActions.some(a=>a===action); }
 
 export async function apply(ctx: Context) {
   const html = await readFile(new URL('./page.html', import.meta.url), { signal: ctx.signal });
   const base = '/plugins/whale-call/';
   let busy = false;
-  let control: CallControl | null = null;
-  const inactive: View = { phase:'disabled', actions:[], revision:'', message:'尚未启用。请配置本机控制桥和指定好友，重新加载后生效。' };
+  let control: CallControl | ManualDesk | null = null;
+  const inactive: View = { phase:'disabled', actions:[], revision:'', message:'尚未启用。请配置普通 QQ 手动接听或独立通话桥，再重新加载插件。' };
   try { control = await start(ctx); }
   catch {
     ctx.signal.throwIfAborted();
     inactive.phase = 'locked';
-    inactive.message = '通话配置、令牌或上次操作记录无效，请核对后重新加载。';
+    inactive.message = '请只启用一种通话模式，并核对本机配置后重新加载。';
   }
-  ctx.web.api(base + 'state', (_req, res) => send(res, 200, control?.status() ?? inactive));
+  ctx.web.api(base + 'state', (req, res) => {
+    if (req.headers['transfer-encoding'] || Number(req.headers['content-length'] ?? 0)!==0)
+      return send(res,400,{error:'查询状态无需提交数据。'});
+    send(res, 200, control?.status() ?? inactive);
+  });
   ctx.web.api(base + 'action', async (req, res, { signal }) => {
     if (!control) return send(res, 409, inactive);
     const input = await readAction(req).catch(() => null);
     if (!input) return send(res, 400, { error: '操作格式无效。' });
     if (signal.aborted || ctx.signal.aborted) return;
+    if (control instanceof ManualDesk) {
+      const accepted=isDesk(input.action) && control.act(input.action,input.revision);
+      return send(res,accepted?200:409,control.status());
+    }
+    if (isDesk(input.action)) return send(res,409,control.status());
     const result = isAudio(input.action)
       ? await control.audioAction(input.action, input.revision, signal,input.delivery)
       : await control.act(input.action, input.revision, signal);
@@ -137,6 +168,7 @@ export async function apply(ctx: Context) {
   }, { title: '鲸语 · QQ 通话', settings: true });
 
   ctx.web.api(base + 'diagnose', async (req, res, { signal }) => {
+    if (control instanceof ManualDesk) return send(res,409,{error:'本机手动模式请在小窗核对线路。'});
     if (req.headers['transfer-encoding'] || Number(req.headers['content-length'] ?? 0) !== 0) {
       return send(res, 400, { error: '检查无需提交数据。' });
     }
