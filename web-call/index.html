@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" id="whaleCall">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#137e89">
+  <meta name="theme-color" id="themeColor" content="#edf6ff">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <title>鲸语 · 实时通话</title>
   <link rel="manifest" href="/manifest.webmanifest">
@@ -14,70 +14,134 @@
   <script defer src="/app.js"></script>
 </head>
 <body>
+  <svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6"/></symbol>
+    <symbol id="chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="wave" viewBox="0 0 24 24"><path d="M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4"/></symbol>
+  </svg>
   <main class="shell">
     <header class="topbar">
-      <div class="brand"><span class="brand-mark" aria-hidden="true"><img src="/icon-192.png" alt=""></span><span>鲸语 <small>DIRECT CALL</small></span></div>
-      <div class="local-badge"><span class="dot"></span><span id="protocol">本机直连</span></div>
-    </header>
-    <section class="call-card" aria-labelledby="persona">
-      <div id="orb" class="orb" data-state="waiting"><span class="orb-core" aria-hidden="true"><img src="/icon-192.png" alt=""></span></div>
-      <p class="eyebrow">ONE-TO-ONE VOICE</p>
-      <h1 id="persona">小雪鱼</h1>
-      <p id="state" class="state" role="status" aria-live="polite">正在配对</p>
-      <p id="hint" class="hint">在电脑上确认后，点击开始通话。</p>
-      <div id="pairForm" class="pair-form" hidden>
-        <label for="pairCode">本次配对码</label>
-        <div class="pair-row">
-          <input id="pairCode" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"
-                 maxlength="2048" placeholder="粘贴配对码或完整链接">
-          <button id="pairSubmit" type="button">配对</button>
+      <div class="brand">
+        <img src="/icon-192.png" width="46" height="46" alt="">
+        鲸语 <span>WhaleCall</span>
+      </div>
+      <div class="utilities">
+        <div class="link-state">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 19v-3m5 3v-7m5 7V8m5 11V4"/></svg>
+          <span id="protocol">本机直连</span>
         </div>
-        <small>仅保留在此页面内存，不会保存。</small>
+        <button id="theme" type="button" aria-label="切换到夜间模式" title="切换到夜间模式">
+          <svg class="moon" aria-hidden="true" viewBox="0 0 24 24"><path d="M20.7 14.3A9 9 0 0 1 9.8 3.2a9 9 0 1 0 10.9 11.1Z"/><path d="M17.5 2.8v5M15 5.3h5"/></svg>
+          <svg class="sun" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M19 5l-1.5 1.5m-11 11L5 19"/></svg>
+        </button>
       </div>
-      <div class="clock"><span id="clock">--:--</span><span>剩余时间</span></div>
-      <div class="meter-row"><span>麦克风</span><meter id="level" min="0" max="1" value="0">0</meter></div>
-      <div class="main-actions">
-        <button id="start" class="primary" type="button" disabled><span aria-hidden="true">●</span> 开始通话</button>
-        <button id="hangup" class="danger" type="button" disabled><span aria-hidden="true">■</span> 挂断</button>
-      </div>
-      <div class="secondary-actions">
-        <button id="mute" type="button" aria-pressed="false" disabled>静音</button>
-        <button id="interrupt" type="button" disabled>打断回复</button>
-        <button id="commit" type="button" disabled>说完了</button>
+    </header>
+
+    <section id="orb" class="scene" data-state="pairing" aria-labelledby="persona">
+      <div class="portrait" aria-hidden="true"></div>
+      <div class="call">
+        <div class="status">
+          <span class="sound" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+          <span id="state" role="status" aria-live="polite">正在配对</span>
+        </div>
+        <h1><span id="persona">小雪鱼</span><svg class="splash" aria-hidden="true" viewBox="0 0 49 44">
+          <path fill="#3584ff" d="M4 27C-2 14 9 0 14 6s-6 14-10 21Z"/>
+          <path fill="#63c8ff" d="M13 32c4-15 24-24 25-14 1 7-15 7-25 14Z"/>
+          <path fill="#458aff" d="M20 38c12-6 29-7 25 1-2 5-14-1-25-1Z"/>
+        </svg></h1>
+        <p id="hint" class="hint">正在与电脑上的服务配对。</p>
+        <div id="pairForm" class="pair-form" hidden>
+          <label for="pairCode" class="sr-only">本次配对码</label>
+          <div class="pair-row">
+            <input id="pairCode" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"
+                   maxlength="2048" placeholder="粘贴配对码或完整链接">
+            <button id="pairSubmit" type="button">配对</button>
+          </div>
+          <small>配对码只留在当前页面内存中，关闭后不保留。</small>
+        </div>
+        <div class="call-info">
+          <div class="clock"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>剩余 <span id="clock">--:--</span></div>
+          <label class="meter-row" for="level"><svg aria-hidden="true"><use href="#mic"/></svg><span class="sr-only">麦克风</span><meter id="level" min="0" max="1" value="0">0</meter></label>
+        </div>
+        <div class="actions">
+          <button id="start" class="primary" type="button" disabled>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 2.7 9.3 7a2 2 0 0 1-.4 2.4l-1.4 1.3a15.1 15.1 0 0 0 5.8 5.8l1.3-1.4a2 2 0 0 1 2.4-.4l4.3 2.3c2.4 1.3-.4 5.9-3.7 5.2C9.4 20.5 3.5 14.6 1.8 6.4 1.1 3.1 5.7.3 7 2.7Z"/></svg>
+            开始通话
+          </button>
+          <button id="hangup" class="danger" type="button" disabled>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M1 12c5-7 17-7 22 0 1 1 0 5-2 5l-4-1c-1-1-1-2-1-4a15 15 0 0 0-8 0c0 2 0 3-1 4l-4 1c-2 0-3-4-2-5Z"/></svg>挂断
+          </button>
+          <div class="tools">
+            <button id="mute" type="button" aria-pressed="false" disabled>
+              <svg aria-hidden="true" viewBox="0 0 24 24"><use href="#mic"/><path class="slash" d="m3 3 18 18"/></svg>
+              <span id="muteLabel">静音</span>
+            </button>
+            <button id="interrupt" type="button" disabled>
+              <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3"/></svg>打断回复
+            </button>
+            <button id="commit" type="button" disabled>
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg>说完了
+            </button>
+          </div>
+        </div>
+        <small class="notice">通话需要麦克风权限，豆包服务可能计费。</small>
       </div>
     </section>
-    <section class="settings" aria-label="通话设置">
-      <div>
-        <label for="eot">判停方式</label>
-        <select id="eot">
-          <option value="server">云端判停</option>
-          <option value="280">本地快速 · 280 ms</option>
-          <option value="450">本地自然 · 450 ms</option>
-        </select>
-      </div>
-      <label class="switch-row" for="barge"><span><strong>允许自然插话</strong><small>检测到开口，立即停止旧回复</small></span><input id="barge" type="checkbox" checked><span class="switch" aria-hidden="true"></span></label>
-      <div class="buffer-setting">
-        <label for="buffer">播放缓冲</label>
-        <select id="buffer">
-          <option value="40">极速 · 40 ms</option>
-          <option value="80">稳健 4G / 5G · 80 ms</option>
-        </select>
-        <small id="bufferState">当前 40 ms</small>
-      </div>
-    </section>
-    <details id="timings" class="stats" aria-label="通话时延" open>
-      <summary><strong>时延观察</strong><span>本机估计 · 非手机回执</span></summary>
-      <dl class="metrics">
-        <div><dt>网页 RTT</dt><dd id="rtt">—</dd></div>
-        <div><dt>云端建连</dt><dd id="connect">—</dd></div>
-        <div><dt>提交确认</dt><dd id="commitAck">—</dd></div>
-        <div><dt>识别 → 首包</dt><dd id="asrPacket">—</dd></div>
-        <div><dt>说完 → 本机首音</dt><dd id="firstAudio">—</dd></div>
-        <div><dt>打断 → 清空</dt><dd id="clearMs">—</dd></div>
-      </dl>
-      <p id="summary" class="summary" aria-live="polite">通话结束后保留本次摘要。</p>
-    </details>
-    <footer>连接电脑上的已授权服务 · 音频发送给豆包 · 不录音、不保存转写</footer>
+
+    <div class="panels">
+      <section class="settings panel" aria-labelledby="settings-title">
+        <h2 id="settings-title">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>通话设置
+        </h2>
+        <div class="option">
+          <label for="eot"><svg aria-hidden="true"><use href="#wave"/></svg>判停方式</label>
+          <div class="select">
+            <select id="eot">
+              <option value="server">云端判停</option>
+              <option value="280">本地快速 · 280 ms</option>
+              <option value="450">本地自然 · 450 ms</option>
+            </select>
+            <svg aria-hidden="true"><use href="#chevron"/></svg>
+          </div>
+        </div>
+        <div class="option">
+          <label for="buffer"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg>播放缓冲</label>
+          <div class="select">
+            <select id="buffer" aria-describedby="bufferState">
+              <option value="40">极速 · 40 ms</option>
+              <option value="80">稳健 4G / 5G · 80 ms</option>
+            </select>
+            <svg aria-hidden="true"><use href="#chevron"/></svg>
+          </div>
+          <small id="bufferState" class="sr-only" aria-live="polite">当前 40 ms</small>
+        </div>
+        <label class="option switch-row" for="barge">
+          <span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20.5 11A8.5 8.5 0 0 1 12 19.5c-1.4 0-2.7-.25-3.8-.8L3 20.5l1.5-5.2A8.5 8.5 0 1 1 20.5 11Z"/><path d="M8 11h.1M12 11h.1m3.9 0h.1"/></svg>允许自然插话</span>
+          <input id="barge" type="checkbox" checked>
+          <span class="switch" aria-hidden="true"></span>
+        </label>
+      </section>
+      <details id="timings" class="stats panel" aria-label="通话时延" open>
+        <summary>
+          <strong><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>通话时延</strong>
+          <small>本机估计 · 非手机回执</small>
+          <svg class="down" aria-hidden="true"><use href="#chevron"/></svg>
+        </summary>
+        <dl class="metrics">
+          <div><dt>网页 RTT</dt><dd id="rtt">—</dd></div>
+          <div><dt>云端建连</dt><dd id="connect">—</dd></div>
+          <div><dt>提交确认</dt><dd id="commitAck">—</dd></div>
+          <div><dt>识别 → 首包</dt><dd id="asrPacket">—</dd></div>
+          <div><dt>说完 → 首音</dt><dd id="firstAudio">—</dd></div>
+          <div><dt>打断 → 清空</dt><dd id="clearMs">—</dd></div>
+        </dl>
+        <p class="summary"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.2"/></svg><span id="summary" aria-live="polite">通话结束后会在这里显示本次摘要。</span></p>
+      </details>
+    </div>
+    <footer>
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 2 8 3v6c0 5-3 8-8 11-5-3-8-6-8-11V5Z"/><path d="m8.5 11.5 2.4 2.5 4.9-5"/></svg>
+      <span>通话音频发送给豆包 · 本机不录音、不保存转写</span>
+    </footer>
   </main>
 </body>
 </html>

@@ -131,7 +131,11 @@ function isAudio(action:string):action is AudioAction { return audioActions.some
 function isDesk(action:string):action is DeskAction { return deskActions.some(a=>a===action); }
 
 export async function apply(ctx: Context) {
-  const html = await readFile(new URL('./page.html', import.meta.url), { signal: ctx.signal });
+  const [template,icon] = await Promise.all([
+    readFile(new URL('./page.html', import.meta.url), { encoding:'utf8', signal:ctx.signal }),
+    readFile(new URL('./web-call/icon-192.png', import.meta.url), { signal:ctx.signal }),
+  ]);
+  const html = template.replace('{{whaleIcon}}',icon.toString('base64'));
   const base = '/plugins/whale-call/';
   let busy = false;
   let control: CallControl | ManualDesk | null = null;

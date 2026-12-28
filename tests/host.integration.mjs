@@ -149,7 +149,10 @@ test('临时宿主通过 loadPath 加载插件，检查设置页、请求边界�
     assert.equal((await state.json()).phase,'disabled');
     const page = await fetch(base + 'settings');
     assert.equal(page.status, 200);
-    assert.match(await page.text(), /检查通话环境/);
+    const settingsHtml=await page.text();
+    assert.match(settingsHtml, /检查通话环境/);
+    assert.match(settingsHtml, /src="data:image\/png;base64,iVBOR/);
+    assert.doesNotMatch(settingsHtml, /\{\{whaleIcon\}\}/);
     const post = body => fetch(base + 'diagnose', {method:'POST', body});
     assert.equal((await post('ignored')).status, 400);
     const result = await post();
