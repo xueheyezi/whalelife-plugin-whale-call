@@ -147,3 +147,45 @@ test('微弱窄带背景在底噪之下；静音渲染下的明显近端仍可�
   assert.ok(g.target(1,120)<.25);
   assert.equal(g.status().localDuckMs,null);
 });
+
+test('连续高可信声更早进入深降音；150 ms 句中间隔不突然反弹，无收音仍按原上限恢复',t=>{
+  const f=fixture(),gains=[];
+  for(let i=0;i<6;i++) gains.push(f.step(voiced(-38,185+i*6)));
+  assert.ok(gains.slice(0,3).every(g=>g===1));
+  assert.ok(gains[3]<=.065 && gains[4]<=.02);
+  for(let i=0;i<7;i++)assert.ok(f.step(silence)<=.02);
+  assert.ok(f.step(voiced(-44,220))<=.02);  // speech resumes after 140–160 ms
+  for(let i=0;i<9;i++)f.step(silence);
+  assert.equal(f.target(),1);
+  t.diagnostic(JSON.stringify({firstFourGains:gains.slice(0,4),deepGainAt100ms:gains[4]}));
+});
+
+test('轻声连续但不足强门槛可确认；相似回声混合不足以确认时不靠放宽回声规则',()=>{
+  const g=new LocalSpeech();g.reply(1);
+  const render=voiced(-10,600),quiet=voiced(-51.4,184); // RMS ~88: between keep and enter
+  for(let i=1;i<=5;i++){g.sent(1,render,i*20,1);g.capture(quiet,i*20,true);
+    if(i<=4)assert.equal(g.target(1,i*20),1);}
+  assert.ok(g.target(1,100)<.25);
+  const other=fixture();
+  for(let i=0;i<22;i++)assert.equal(other.step((w,k)=>scale(w[Math.max(0,k-3)],.4)),1);
+});
+
+test('六组近端弱音叠加延迟远端残响，连续插话与短语停顿分别计数',t=>{
+  let picked=0,held=0;
+  for(const nearDb of [-51,-45])for(const lag of [2,4,6]) {
+    const f=fixture({renderDb:-14,backgroundDb:-68});
+    const gains=[];
+    for(let i=0;i<18;i++) gains.push(f.step((written,k)=>{
+      const far=written[k-lag],clean=voiced(nearDb+3*Math.sin(i*.65),175+7*Math.sin(i*.9),Math.cos(i*.7));
+      for(let j=0;j<clean.length;j+=2)clean.writeInt16LE(Math.round(clean.readInt16LE(j)+.012*far.readInt16LE(j)),j);
+      return clean;
+    }));
+    if(gains.some(g=>g<.25))picked++;
+    const pause=Array.from({length:7},()=>f.step((w,k)=>scale(w[k-lag],.012)));
+    if(pause.every(g=>g<.25))held++;
+    for(let i=0;i<10;i++)f.step(silence);
+    assert.equal(f.target(),1);
+  }
+  t.diagnostic(JSON.stringify({syntheticMixtures:6,detected:picked,heldThrough140ms:held}));
+  assert.equal(picked,6);assert.equal(held,6);
+});

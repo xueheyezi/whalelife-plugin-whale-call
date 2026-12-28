@@ -14,7 +14,7 @@ type Mode='drill'|'voice';
 type Preset={name:string;style:string;delivery:Delivery};
 type DeskConfig={toolsRoot:string;personaId:string;preset:Preset};
 type Phase='idle'|'starting'|'waiting'|'routed'|'running'|'ending'|'finished'|'failed'|'mismatch';
-const latencyKeys=['localDuckMs','localAsrMs','asrPacketMs','packetPlayedMs'] as const;
+const latencyKeys=['localDuckMs','localAsrMs','asrPacketMs','packetPlayedMs','packetVoicedMs','nearVoicedMs'] as const;
 type Summary={played:number;interruptions:number;firstPacketMs?:number;clearMs?:number;resumeMs?:number}
   & Partial<Record<typeof latencyKeys[number],number|null>>;
 export type OpenPanel=(root:string,preset:Preset|null,signal:AbortSignal,report:(line:string)=>void)=>Promise<void>;

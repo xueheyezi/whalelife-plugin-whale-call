@@ -45,6 +45,23 @@ export class Speaker {
   private history = new Int16Array(delay);
   private rest = Buffer.alloc(0);
 
+  // Reply startup only. The usual centered FIR needs 24 future input samples;
+  // waiting for a whole network packet for that 1 ms is unnecessary. Extend
+  // just this edge with even reflection. Unlike extrapolating from the last
+  // sample, reflection cannot introduce larger synthetic peaks at a high-
+  // frequency turning point (or clip the synthetic wing itself).
+  // The synthetic wing is used only by the FIR, never played or carried into
+  // the next frame. Use the same edge for every packetization of a reply.
+  first(frame:Buffer) {
+    if (frame.length!==bytes/2) throw Error('语音首帧长度无效');
+    const wing=Buffer.allocUnsafe(delay);
+    for(let i=0;i<delay/2;i++)
+      wing.writeInt16LE(frame.readInt16LE(frame.length-4-2*i),2*i);
+    const [pcm]=this.push(Buffer.concat([frame,wing]));
+    this.rest=Buffer.alloc(0);
+    return pcm;
+  }
+
   push(chunk: Buffer, end=false): Buffer[] {
     const stride=bytes/2;
     const data=Buffer.concat([this.rest,chunk]);

@@ -50,7 +50,7 @@ class CallPanel(unittest.TestCase):
                 elif hosted:
                     self.stdout.write(json.dumps(dict(phase="finished",reason="route",played=21,
                         interruptions=1,firstPacketMs=180,playbackP95Ms=79,private="raw-child-output",
-                        localDuckMs=64,localAsrMs=None,asrPacketMs=180,packetPlayedMs=24,
+                        localDuckMs=64,localAsrMs=None,asrPacketMs=180,packetPlayedMs=24,packetVoicedMs=26,nearVoicedMs=None,
                         lastCut=dict(source="speech",clearMs=0,resumeMs=42,text="raw-child-output"))).encode()+b'\n')
                 else:
                     self.stdout.write(b'{"phase":"finished","reason":"route","played":21,"interruptions":1,"connectMs":100,"firstPacketMs":180,"playbackP95Ms":79,"clearAckMs":4,"localDuckMs":64,"asrPacketMs":180,"packetPlayedMs":24}\n')
@@ -163,6 +163,8 @@ class CallPanel(unittest.TestCase):
             self.assertNotEqual(hint(stage,cloud)[0],"现在插话")
             stage["replyPlayedMs"]=600
             self.assertEqual(hint(stage,cloud)[0],"现在插话")
+            self.assertNotEqual(hint(dict(stage,packetVoicedMs=None),cloud)[0],"现在插话")
+            self.assertEqual(hint(dict(stage,packetVoicedMs=20),cloud)[0],"现在插话")
             self.assertEqual(hint(dict(stage,evaluating=True),cloud)[0],"听到你开口了")
             self.assertNotEqual(hint(dict(stage,remaining=2),cloud)[0],"现在插话")
             stage["lastCut"]={"source":"speech","decisionMs":70,"clearMs":None,"resumeMs":None}
@@ -217,7 +219,7 @@ class CallPanel(unittest.TestCase):
                 self.assertNotIn(marker,output.getvalue())
             summary=next(json.loads(s) for s in output.getvalue().splitlines() if '"finished"' in s)
             self.assertEqual(summary,dict(phase="finished",reason="route",played=21,interruptions=1,
-                                         firstPacketMs=180,localDuckMs=64,localAsrMs=None,asrPacketMs=180,packetPlayedMs=24,
+                                         firstPacketMs=180,localDuckMs=64,localAsrMs=None,asrPacketMs=180,packetPlayedMs=24,packetVoicedMs=26,nearVoicedMs=None,
                                          lastCut=dict(clearMs=0,resumeMs=42)))
 
     def test_probe_does_not_launch_qq_monitor_or_media(self):

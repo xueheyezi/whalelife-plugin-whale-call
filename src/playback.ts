@@ -3,24 +3,32 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import {frameMs} from './pcm.ts';
-import type {Receipt} from './played.ts';
+import type {Observation} from './local-speech.ts';
 
 // ASR item IDs and synthesis question IDs are separate namespaces. Bind only
 // one ordered, identified ASR start/completion to a fresh synthesis start.
 // Packet-to-play is independent: require that reply's own full-frame receipt.
 export class AnswerLatency {
-  private listening?:{item:string;end?:number};
+  private listening?:{item:string;end?:number;near?:number;disabled?:boolean};
+  private last=-Infinity;
+  private run=0;
+  private near?:number;
+  private quiet=0;
   private seen=new Set<string>();
   private exhausted=false;
   private generation=0;
   private asrPacket:number|null=null;
   private packetPlayed:number|null=null;
+  private packetVoiced:number|null=null;
+  private nearVoiced:number|null=null;
 
-  status() {return {asrPacketMs:this.asrPacket,packetPlayedMs:this.packetPlayed};}
+  status() {return {asrPacketMs:this.asrPacket,packetPlayedMs:this.packetPlayed,
+    packetVoicedMs:this.packetVoiced,nearVoicedMs:this.nearVoiced};}
 
   started(item:string) {
+    if (item && this.listening?.item===item && this.listening.end===undefined) return 'duplicate';
     const conflict=!!this.listening && this.listening.end===undefined;
-    this.listening=undefined;
+    this.discard();
     if (this.exhausted || !item || this.seen.has(item)) return false;
     if (this.seen.size>=8192) {this.exhausted=true;this.seen.clear();return false;}
     this.seen.add(item);
@@ -30,18 +38,37 @@ export class AnswerLatency {
   completed(item:string,now:number) {
     if (!this.listening || this.listening.item!==item || this.listening.end!==undefined)
       this.listening=undefined;
-    else this.listening.end=now;
+    else {
+      this.listening.end=now;
+      // A last observed local frame, not an inferred end of the utterance.
+      if (!this.listening.disabled && this.quiet>=3 && this.near!==undefined &&
+          now-this.near<=240 && now-this.last<=35) this.listening.near=this.near;
+    }
   }
-  discard() {this.listening=undefined;}
+  duplicateEnd(item:string) {return !!item && this.listening?.item===item && this.listening.end!==undefined;}
+  disableNear() {if (this.listening) this.listening.disabled=true;}
+  capture(now:number,kind:Observation) {
+    if (!this.listening || this.listening.disabled || this.listening.end!==undefined) return;
+    // Only contiguous frames; uncertain energy, residual playback, or a gap
+    // cannot be bridged. Requalify with three distinct strong voiced frames.
+    if (kind==='unknown' || now-this.last>35 || now-this.last<10) {
+      this.near=undefined;this.run=this.quiet=0;
+    }
+    this.last=now;
+    if (kind==='near') {
+      this.quiet=0;this.near=++this.run>=3?now:undefined;
+    } else if (kind==='quiet') {this.run=0;this.quiet++;}
+  }
+  discard() {this.listening=undefined;this.near=undefined;this.last=-Infinity;this.run=this.quiet=0;}
   reset(keepUtterance=false) {this.generation++;if (!keepUtterance) this.discard();}
 
-  failed() {this.reset();this.asrPacket=this.packetPlayed=null;}
+  failed() {this.reset();this.asrPacket=this.packetPlayed=this.packetVoiced=this.nearVoiced=null;}
 
   reply() {
-    const end=this.listening?.end;
+    const end=this.listening?.end,near=this.listening?.near;
     this.discard();
     const generation=++this.generation;
-    this.asrPacket=this.packetPlayed=null;
+    this.asrPacket=this.packetPlayed=this.packetVoiced=this.nearVoiced=null;
     let packet:number|undefined;
     return {
       paired:end!==undefined,
@@ -50,9 +77,14 @@ export class AnswerLatency {
         packet=now;
         if (end!==undefined) this.asrPacket=Math.round(now-end);
       },
-      played:(full:boolean)=>{
-        if (full && generation===this.generation && packet!==undefined && this.packetPlayed===null)
-          this.packetPlayed=Math.round(performance.now()-packet);
+      played:(full:boolean,voiced:boolean)=>{
+        if (!full || generation!==this.generation || packet===undefined) return;
+        const now=performance.now();
+        this.packetPlayed??=Math.round(now-packet);
+        if (voiced && this.packetVoiced===null) {
+          this.packetVoiced=Math.round(now-packet);
+          if (near!==undefined) this.nearVoiced=Math.round(now-near);
+        }
       },
     };
   }
@@ -80,17 +112,17 @@ export class PlaybackProgress {
     return {replyPlayedMs:this.played,...(this.cut ? {lastCut:{...this.cut}} : {})};
   }
 
-  reply():Receipt {
+  reply() {
     const generation=this.generation;
     const current=++this.sequence;
-    return played=>{
+    return (played:boolean,voiced:boolean)=>{
       if (!played || generation!==this.generation || current<this.audible) return;
       if (current!==this.audible) {
         this.audible=current;
         this.played=0;
       }
       this.played+=frameMs;
-      if (this.cut && this.cut.clearMs!==null && this.cut.resumeMs===null) {
+      if (voiced && current===this.sequence && this.cut && this.cut.clearMs!==null && this.cut.resumeMs===null) {
         this.cut.resumeMs=Math.round(performance.now()-this.decidedAt);
       }
     };

@@ -96,8 +96,9 @@ test('接续分段仅转发同名有限整数或 null，不泄露嵌套输入',a
   const {desk,panels}=fixture();desk.act('deskVoice',desk.status().revision);await tick();
   const p=panels[0];p.report('panel-ready');p.report(JSON.stringify(ready));p.report('dialogue-started');
   p.report(JSON.stringify({phase:'finished',reason:'limit',played:5,interruptions:1,localDuckMs:0,
-    localAsrMs:null,asrPacketMs:{raw:key},packetPlayedMs:120001,other:key}));
-  assert.deepEqual(desk.status().desk.result,{played:5,interruptions:1,localDuckMs:0,localAsrMs:null});
+    localAsrMs:null,asrPacketMs:{raw:key},packetPlayedMs:120001,nearVoicedMs:null,packetVoicedMs:20,other:key}));
+  assert.deepEqual(desk.status().desk.result,{played:5,interruptions:1,localDuckMs:0,localAsrMs:null,
+    nearVoicedMs:null,packetVoicedMs:20});
   redacted(desk.status());p.close();
 });
 

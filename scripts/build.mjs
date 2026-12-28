@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const files = ['index.ts', 'plugin.yaml', 'page.html', 'src/diagnostics.ts',
   'src/control.ts', 'src/bridge.ts', 'src/media.ts', 'src/pcm.ts', 'src/routes.ts',
-  'src/resample.ts', 'src/realtime.ts', 'src/seed.ts',
+  'src/resample.ts', 'src/reply-start.ts', 'src/realtime.ts', 'src/seed.ts',
   'src/persona.ts', 'src/played.ts', 'src/playback.ts', 'src/delivery.ts', 'src/local-speech.ts',
   'src/manual.ts','src/manual-win.ts','scripts/cable-check.mjs','scripts/manual-seed.mjs',
   'scripts/manual-voice.mjs','scripts/call-panel.py','scripts/qq-routes.ps1',

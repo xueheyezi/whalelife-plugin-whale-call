@@ -5,7 +5,8 @@
 import WebSocket from 'ws';
 import { record } from './bridge.ts';
 import { frameMs } from './pcm.ts';
-import { Microphone, Speaker } from './resample.ts';
+import { Microphone } from './resample.ts';
+import { ReplyStart, nonzero } from './reply-start.ts';
 import { PlayedTurns, type Receipt } from './played.ts';
 import { LocalSpeech } from './local-speech.ts';
 import { AnswerLatency, PlaybackProgress, type Cut } from './playback.ts';
@@ -22,11 +23,12 @@ export type VoiceState={
   peakBufferedMs:number; pressure?:'upload'|'queue'|'playback'|'history';
   replyPlayedMs:number; lastCut?:Cut;
   localDuckMs:number|null; localAsrMs:number|null; asrPacketMs:number|null; packetPlayedMs:number|null;
+  packetVoicedMs:number|null; nearVoicedMs:number|null;
   issue?:'timeout'|'protocol'|'backlog'|ReturnType<typeof handshakeIssue>|ReturnType<typeof serviceIssue>;
   delivery?:Delivery; evaluating?:boolean; acknowledgments?:number;
 };
 export const voiceState=(phase:Phase):VoiceState=>({
-  localDuckMs:null,localAsrMs:null,asrPacketMs:null,packetPlayedMs:null,
+  localDuckMs:null,localAsrMs:null,asrPacketMs:null,packetPlayedMs:null,packetVoicedMs:null,nearVoicedMs:null,
   phase, active:false, uploaded:0, dropped:0, bufferedMs:0, peakBufferedMs:0, replyPlayedMs:0, interruptions:0, firstPacketMs:null, connectMs:null,
 });
 
@@ -65,7 +67,8 @@ function id(value:unknown) {
 }
 
 type Reply = { question:string; response:string };
-type Turn = Reply & { speaker:Speaker; received:boolean; receipt:Receipt; owner:number; timing:ReturnType<AnswerLatency['reply']>; ambiguous?:boolean };
+type FrameAck=(full:boolean,voiced:boolean)=>void;
+type Turn = Reply & { speaker:ReplyStart; received:boolean; signal:boolean; failed?:boolean; receipt:FrameAck; owner:number; timing:ReturnType<AnswerLatency['reply']>; ambiguous?:boolean };
 function conflicts(a:Reply,b:Reply) {
   return !!((a.question && b.question && a.question!==b.question) ||
     (a.response && b.response && a.response!==b.response));
@@ -87,7 +90,7 @@ export class Realtime {
   private deadline?:NodeJS.Timeout;
   private mic=new Microphone();
   private input:{data:Buffer; at:number}[]=[];
-  private output:{pcm:Buffer;ack:Receipt;owner:number}[]=[];
+  private output:{pcm:Buffer;ack:FrameAck;owner:number}[]=[];
   private instructions?:string;
   private played?:PlayedTurns;
   private progress=new PlaybackProgress();
@@ -96,6 +99,8 @@ export class Realtime {
   private latency=new AnswerLatency();
   private owner=0;
   private flushEpoch=0;
+  private waitingClear=false;
+  private renderUntil=-Infinity;
   private sendClock=new Pacer();
   private playClock=new Pacer();
   private blockedAt?:number;
@@ -188,7 +193,12 @@ export class Realtime {
     // only if three frames are still queued ahead of the new one after pumping.
     if (this.input.length>3) { this.input.shift(); this.state.dropped++; }
     // Observe after upload scheduling; the detector has no write access to either queue.
-    if (this.state.active) this.local?.capture(data,at,!!(this.turn?.received || this.output.length || this.out.pending()));
+    if (this.state.active && this.local) {
+      const playing=!!(this.turn?.received || this.output.length || this.out.pending());
+      const observation=this.local.capture(data,at,playing);
+      if (playing || this.waitingClear) this.renderUntil=Math.max(this.renderUntil,at+160);
+      this.latency.capture(at,at<=this.renderUntil?'unknown':observation);
+    }
   }
 
   private backlog(source:NonNullable<VoiceState['pressure']>) {
@@ -200,8 +210,13 @@ export class Realtime {
     const {receipt,owner}=turn;
     if (this.output.length+frames.length>maxFrames) { this.backlog('queue'); return; }
     for (const pcm of frames) {
-      const remember=this.played?.frame();
-      this.output.push({pcm,owner,ack:remember ? played=>{receipt(played);remember(played)} : receipt});
+      const sourceSignal=nonzero(pcm),remember=this.played?.frame();
+      turn.signal ||= sourceSignal;
+      this.output.push({pcm,owner,ack:(played,voiced)=>{
+        if (turn.failed) return;
+        receipt(played,voiced);
+        remember?.(played && (!sourceSignal || voiced));
+      }});
     }
     this.state.peakBufferedMs=Math.max(this.state.peakBufferedMs,this.output.length*frameMs);
     this.pumpOutput();
@@ -212,15 +227,31 @@ export class Realtime {
     this.playClock.pump(()=>{
       if (!this.output.length || !this.state.active) return false;
       const {pcm,ack,owner}=this.output[0];
+      const write=(data:Buffer)=>{
+        // Count the signal actually submitted, after gain. A refused write
+        // owns no receipt, even if a mock or stale bridge calls back later.
+        const voiced=nonzero(data);
+        let accepted:boolean|undefined,early:boolean|undefined,done=false;
+        const confirm=(full:boolean)=>{
+          if (accepted===undefined) {early??=full;return;}
+          if (!accepted || done) return;
+          done=true;ack(full,voiced);
+        };
+        accepted=this.out.write(data,confirm);
+        if (accepted && voiced)
+          this.renderUntil=Math.max(this.renderUntil,performance.now()+this.out.pending()+160);
+        if (early!==undefined) confirm(early);
+        return accepted;
+      };
       let sent:boolean;
       if (this.overlap && this.local) {
         const local=this.local, gain=local.target(owner,performance.now());
         sent=this.overlap.write(pcm,(data,localChanged)=>{
-          if (!this.out.write(data,ack)) return false;
+          if (!write(data)) return false;
           local.sent(owner,data,performance.now(),localChanged ? gain : 1);
           return true;
         },gain);
-      } else sent=this.out.write(pcm,ack);
+      } else sent=write(pcm);
       if (sent) {
         this.blockedAt=undefined;
         this.output.shift();
@@ -258,9 +289,12 @@ export class Realtime {
     this.blockedAt=undefined;
     this.output.length=0;
     let confirmed=false;
+    this.waitingClear=true;
     this.out.clear(()=>{
       if (confirmed || epoch!==this.flushEpoch) return;
       confirmed=true;
+      this.waitingClear=false;
+      this.renderUntil=Math.max(this.renderUntil,performance.now()+160);
       cleared?.();
       // Only a first write blocked by THIS clear may bypass its retry tick.
       // Once a write succeeds, resume the ordinary absolute frame clock.
@@ -312,11 +346,13 @@ export class Realtime {
       return;
     }
     if (msg.type==='conversation.item.input_audio_transcription.started') {
-      this.endOfSpeech=undefined;
       const item=id(msg.item_id);
       const identified=this.latency.started(item);
+      if (identified==='duplicate') return;
+      this.endOfSpeech=undefined;
       this.local?.started(performance.now(),identified);
       if (this.overlap && (this.turn || this.output.length || this.out.pending())) {
+        if (this.local?.status().localAsrMs==null) this.latency.disableNear();
         this.overlap.begin(id(msg.item_id));
         return;
       }
@@ -330,8 +366,9 @@ export class Realtime {
     }
     if (msg.type==='conversation.item.input_audio_transcription.completed') {
       const item=id(msg.item_id);
+      if (this.latency.duplicateEnd(item)) return;
       if (this.overlap?.completed(item,msg.transcript ?? msg.text)) {
-        if (!this.overlap.stats().evaluating) this.local?.release(true);
+        if (!this.overlap.stats().evaluating) this.local?.finished();
         this.latency.discard();return;
       }
       this.endOfSpeech=performance.now();
@@ -342,7 +379,7 @@ export class Realtime {
     if (msg.type==='conversation.item.input_audio_transcription.failed') {
       this.latency.discard();
       if (this.overlap?.failed(id(msg.item_id))) {
-        if (!this.overlap.stats().evaluating) this.local?.release(true);
+        if (!this.overlap.stats().evaluating) this.local?.finished();
         return;
       }
       this.played?.discard();
@@ -401,8 +438,8 @@ export class Realtime {
         const owner=++this.owner,timing=this.latency.reply(),progress=this.progress.reply();
         this.local?.reply(owner,timing.paired);
         this.overlap?.clear(true);
-        this.turn={question,response,speaker:new Speaker(),received:false,owner,timing,
-          receipt:played=>{progress(played);timing.played(played)}};
+        this.turn={question,response,speaker:new ReplyStart(),received:false,signal:false,owner,timing,
+          receipt:(played,voiced)=>{progress(played,voiced);timing.played(played,voiced)}};
       }
       this.state.phase='responding';
     }
@@ -426,18 +463,18 @@ export class Realtime {
         this.state.firstPacketMs=this.endOfSpeech===undefined ? null : Math.round(performance.now()-this.endOfSpeech);
         this.endOfSpeech=undefined;
       }
-      this.play(turn.speaker.push(audio),turn);
+      turn.speaker.push(audio,false,frames=>{if(this.state.active)this.play(frames,turn);});
     } else if (msg.type==='response.output_audio.done') {
       if (eventFailed(msg)) {
-        this.played?.discard();this.latency.failed();this.local?.reply(0);
+        turn.failed=true;this.played?.discard();this.latency.failed();this.local?.reply(0);
       }
-      const frames=turn.speaker.push(Buffer.alloc(0),true);
       this.draining={question:turn.question,response:turn.response};
       this.retire();
       if (!this.state.active) return;
       this.state.phase='listening';
-      this.play(frames,turn);
-      this.played?.ended(turn.question,turn.response);
+      turn.speaker.push(Buffer.alloc(0),true,frames=>{if(this.state.active)this.play(frames,turn);});
+      if (turn.signal && !turn.failed) this.played?.ended(turn.question,turn.response);
+      else this.played?.discard();
     }
   }
 

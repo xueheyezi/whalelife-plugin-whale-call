@@ -51,3 +51,19 @@ test('下行完整帧的最后一个采样点可播放，结束后不额外插�
   assert.equal(frames.length,1);
   assert.ok(frames[0].readInt16LE(1916)>15000);
 });
+
+test('首帧不等下一包：边缘仅 1 ms 使用镜像，后续逐样本与原 FIR 一致',()=>{
+  for(const hz of [238,4300,8300,11000]) {
+    const raw=signal(24000,hz,480*6+23);
+    const ref=Buffer.concat(new Speaker().push(raw,true)),s=new Speaker();
+    const pcm=Buffer.concat([s.first(raw.subarray(0,960)),...s.push(raw.subarray(960),true)]);
+    assert.equal(pcm.length,ref.length);
+    assert.deepEqual(pcm.subarray(0,bytes-96),ref.subarray(0,bytes-96));
+    assert.deepEqual(pcm.subarray(bytes),ref.subarray(bytes));
+    assert.ok(Math.abs(rmsDb(pcm)-rmsDb(ref))<.35);
+  }
+  const end=Buffer.alloc(960);end.writeInt16LE(4000,958);
+  const s=new Speaker(),pcm=s.first(end);
+  assert.equal(pcm.length,1920);assert.ok(pcm.readInt16LE(1916)>3000);
+  assert.equal(s.push(Buffer.alloc(0),true).length,0);
+});

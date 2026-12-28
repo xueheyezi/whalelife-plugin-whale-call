@@ -193,3 +193,39 @@ test('即时模式不使用本地压低，但远端识别开始仍立即取消�
   assert.equal(f.clearCount(),1);assert.equal(f.wire.filter(e=>e.type==='response.cancel').length,1);
   assert.equal(f.status().localAsrMs,null);
 });
+
+for(const adjacent of [true,false]) test('迟到识别和 68 ms 判定：'+(adjacent?'相邻开口保持未知':'单一开口保留首次真实送出'),t=>{
+  const f=fixture(t);f.start();f.output(1,80);
+  const start=adjacent?1300:1000;
+  if(adjacent) for(let at=1020;at<=1300;at+=20){f.at(at);f.voice.capture(at<=1100?near:silence);}
+  for(let at=start+20;at<=start+600;at+=20){f.at(at);f.voice.capture(near);}
+  const first=f.writes.find(w=>w.at>start && level(w.pcm)<1500).at-start;
+  assert.equal(first,80);
+  f.input('started');
+  const check=()=>{
+    assert.equal(f.status().localDuckMs,adjacent?null:first);
+    assert.equal(f.status().localAsrMs,adjacent?null:600);
+  };
+  check();
+  f.at(start+620);f.voice.capture(near);f.input('started');check();
+  f.at(start+640);f.voice.capture(near);check();
+  f.at(start+668);f.input('delta','item-1','请换个话题');check();
+  assert.equal(f.status().lastCut.decisionMs,68);
+  assert.equal(f.wire.filter(x=>x.type==='response.cancel').length,1);
+  t.diagnostic(JSON.stringify({adjacent,actualFirstDuckMs:first,reportedDuck:f.status().localDuckMs,
+    reportedAsr:f.status().localAsrMs,decisionMs:68}));
+});
+
+test('自然切换回复不能洗掉近期未配对开口；清空及迟到旧写入不替新轮补值',()=>{
+  const g=new LocalSpeech(),render=wave(920,7000);
+  g.reply(1);let at=0;
+  function steps(owner,pcm,count){
+    for(let i=0;i<count;i++){at+=20;g.sent(owner,render,at,g.target(owner,at));g.capture(pcm,at,true);}
+  }
+  steps(1,near,5);g.reply(0);g.reply(2);
+  steps(2,silence,10);steps(2,near,8);
+  assert.ok(g.target(2,at)<.1);
+  g.started(at,true);
+  g.sent(1,render,at+20,.02);g.sent(2,render,at+20,.02);
+  assert.deepEqual(g.status(),{localDuckMs:null,localAsrMs:null});
+});

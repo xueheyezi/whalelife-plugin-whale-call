@@ -151,6 +151,7 @@ function snapshot(media) {
     replyPlayedMs:voice?.replyPlayedMs,lastCut:voice?.lastCut,
     localDuckMs:voice?.localDuckMs,localAsrMs:voice?.localAsrMs,
     asrPacketMs:voice?.asrPacketMs,packetPlayedMs:voice?.packetPlayedMs,
+    packetVoicedMs:voice?.packetVoicedMs,nearVoicedMs:voice?.nearVoicedMs,
     acknowledgments:voice?.acknowledgments,evaluating:voice?.evaluating,
     interruptions:voice?.interruptions,connectMs:voice?.connectMs,firstPacketMs:voice?.firstPacketMs,
     dropped:voice?.dropped,uploaded:voice?.uploaded,bufferedMs:voice?.bufferedMs,

@@ -323,7 +323,8 @@ def poll_host():
 
 # Keep the hosted stdout protocol independent of private local UI text.
 latency_labels=(('localDuckMs','估计开口→本机压低送出'),('localAsrMs','估计开口→识别开始'),
-                ('asrPacketMs','本轮识别完成→首包'),('packetPlayedMs','首包→本机已播'))
+                ('asrPacketMs','本轮识别完成→首包'),('packetPlayedMs','首包→本机已播'),
+                ('packetVoicedMs','首包→本机有声帧回执'),('nearVoicedMs','估计近端末个语音帧→本机有声回执（非手机延迟）'))
 def valid_ms(value):
     return type(value) is int and 0<=value<=120000
 def safe_local_cut(cut):
@@ -365,7 +366,8 @@ def dialogue_hint(state, online):
             return '旧回复已清空', '说完新问题后停一下，等下一句回答。'
         title = '新回复已播放' if playing else '正在听'
         return title, '上一句已切换。听听新旧两句有没有重叠，还可以继续对话。'
-    if playing and state.get('replyPlayedMs',0)>=600 and state.get('remaining',0)>3:
+    heard = 'packetVoicedMs' not in state or valid_ms(state.get('packetVoicedMs'))
+    if playing and heard and state.get('replyPlayedMs',0)>=600 and state.get('remaining',0)>3:
         prompt = '「等一下，换个话题，你喜欢什么颜色？」' if online else '「等一下」'
         return '现在插话', '听到声音就说'+prompt+'\n说完停一下，听她能否接上下一句。'
     if playing or state.get('phase')=='responding':

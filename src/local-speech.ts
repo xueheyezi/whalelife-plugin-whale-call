@@ -44,11 +44,36 @@ function harmonic(pcm:Buffer,mean:number,min:number) {
   return false;
 }
 
+// Speech attacks can be a noisy consonant followed by a vowel. Admit only
+// a changing, band-limited energy envelope as *support* for subsequent
+// periodic evidence. It cannot qualify a turn by itself, and is never
+// reported as a reliable near-end observation or used to extend a tail.
+function attack(pcm:Buffer,shape:Shape,enter:number,keep:number) {
+  // Near-periodic low-band attacks and distinctly high-band frication are
+  // plausible; ordinary flat broadband noise (roughness around 2) is not.
+  if (shape.rms<keep || shape.rough<=.003 || (shape.rough>=1.35 && shape.rough<2.7)) return false;
+  const levels:number[]=[];
+  for(let start=0;start<bytes;start+=bytes/4) {
+    let sum=0,energy=0;
+    for(let i=start;i<start+bytes/4;i+=stride) {
+      const x=pcm.readInt16LE(i);sum+=x;energy+=x*x;
+    }
+    const size=n/4;
+    levels.push(Math.sqrt(Math.max(0,energy/size-(sum/size)**2)));
+  }
+  return Math.max(...levels)>=enter &&
+    Math.max(...levels)>=1.7*Math.max(keep/2,Math.min(...levels)) &&
+    levels.some((v,i)=>i>0 && v>=keep && levels[i-1]>=keep);
+}
+
+type Lead={voiced:boolean;strong:boolean;rms:number;rough:number};
+
 const tailMs=150,quietMs=80,maxMs=1500;
+export type Observation='near'|'quiet'|'unknown';
 export class LocalSpeech {
   private owner=0;
   private floor=40;
-  private render:(Shape&{at:number})[]=[];
+  private render:(Shape&{at:number;owner:number})[]=[];
   private slot=0;
   private unpairedAt=-Infinity;
   private onset?:number;
@@ -56,6 +81,12 @@ export class LocalSpeech {
   private previous=-Infinity;
   private frames=0;
   private strongFrames=0;
+  private moderate=0;
+  private run=0;
+  private lead:Lead[]=[];
+  private firm=false;
+  private uncertainOnset=false;
+  private sealed=false;
   private active=false;
   private inhibited=false;
   private asrSeen=false;
@@ -70,26 +101,34 @@ export class LocalSpeech {
   release(inhibit=this.frames>0) {
     if (this.active && !this.asrSeen) this.unpairedAt=this.voicedAt;
     this.inhibited ||= inhibit;
-    this.frames=this.strongFrames=0;this.onset=undefined;this.active=false;this.asrSeen=false;
+    this.frames=this.strongFrames=this.moderate=this.run=0;this.firm=false;
+    this.uncertainOnset=false;this.lead.length=0;
+    this.onset=undefined;this.active=false;this.asrSeen=false;
   }
 
   reply(owner:number,paired=false) {
     this.release();
-    this.owner=owner;this.render.length=0;this.slot=0;this.unpairedAt=-Infinity;
+    // An owner switch does not prove a delayed ASR belongs to the new
+    // onset. Keep the short ambiguity/echo windows, never the old gain.
+    this.owner=owner;
+    this.sealed=false;
     if (owner && !paired) this.duckMs=this.asrMs=null;
   }
 
   sent(owner:number,pcm:Buffer,now:number,target:number) {
     if (!owner || owner!==this.owner) return;
-    if (target<1 && this.active && this.onset!==undefined && this.duckMs===null)
+    if (target<1 && !this.sealed && this.active && !this.uncertainOnset && this.onset!==undefined &&
+        this.duckMs===null && pcm.some(byte=>byte!==0))
       this.duckMs=Math.max(0,Math.round(now-this.onset));
-    this.render[this.slot]={...features(pcm),at:now};
+    this.render[this.slot]={...features(pcm),at:now,owner};
     this.slot=(this.slot+1)%8;
   }
 
-  capture(pcm:Buffer,now:number,playing:boolean) {
-    if (pcm.length!==bytes) return;
-    if (now-this.previous>70) this.release(false);
+  capture(pcm:Buffer,now:number,playing:boolean):Observation {
+    if (pcm.length!==bytes) return 'unknown';
+    const gap=now-this.previous;
+    if (gap>70) this.release(false);
+    if (gap>35 || gap<10) this.lead.length=0;
     this.previous=now;
     const shape=features(pcm),{rms,rough,mean}=shape;
     let ref=false,peak=0,echo=false;
@@ -97,7 +136,7 @@ export class LocalSpeech {
     // Don't use a large fixed fraction of render RMS as an onset threshold:
     // an AEC-clean quiet near-end may be many dB below the far-end.
     for (const r of this.render) if (now-r.at<=160) {
-      ref=true;peak=Math.max(peak,r.rms);
+      ref ||= r.owner===this.owner;peak=Math.max(peak,r.rms);
       if (rms<r.rms*.8 && resembles(shape,r)) echo=true;
     }
     const enter=Math.max(60,this.floor*2.8,peak*.003);
@@ -106,12 +145,15 @@ export class LocalSpeech {
     // Reject DC/very low-frequency rumble, including isolated mains hum.
     // Ordinary low-pitched voiced speech still has higher harmonics.
     const voiced=!echo && rms>=keep && rough>.0015 && rough<1.35 &&
-      harmonic(pcm,mean,strong ? .52 : .62);
+      harmonic(pcm,mean,strong ? .52 : this.firm ? .50 : .62);
+    const canLead=playing && this.owner!==0 && ref && !this.inhibited && !this.active;
+    const attackLead=canLead && !echo && !voiced && attack(pcm,shape,enter,keep);
+    const evidence=voiced && strong?'near':!echo && rms<keep?'quiet':'unknown';
     if (!voiced) {
       // Noise estimate follows a falling background quickly, rising only on
       // non-echo/non-voiced frames. Freeze during a qualified active episode;
       // don't learn a quiet syllable or transient as the new floor.
-      if (!echo && !this.active && this.onset===undefined) {
+      if (!echo && !attackLead && !this.active && this.onset===undefined) {
         const observed=Math.max(12,Math.min(1200,rms));
         this.floor+=(observed-this.floor)*(observed<this.floor?.19:.045);
       }
@@ -120,43 +162,84 @@ export class LocalSpeech {
     } else this.quietSince=undefined;
 
     if (!playing || !this.owner || !ref || this.inhibited) {
+      this.lead.length=0;
       if (!this.active || now-this.voicedAt>=tailMs) this.release(false);
-      return;
+      return evidence;
     }
     if (this.onset!==undefined && now-this.onset>=maxMs) {
-      this.release(true);return;
+      this.release(true);return evidence;
     }
+    if (canLead && (voiced || attackLead)) {
+      this.lead.push({voiced,strong,rms,rough});
+      if (this.lead.length>3) this.lead.shift();
+    } else this.lead.length=0;
     if (!voiced) {
       // Enter requires repeated evidence, permitting only one short hole.
       // Once active, keep the old reply low through quieter syllables/pauses,
       // but never let silence or broadband noise extend the hangover forever.
-      if (now-this.voicedAt>=(this.active?tailMs:60)) this.release(false);
-      return;
+      if (now-this.voicedAt>=(this.active?tailMs:60) &&
+          !(attackLead && this.onset===undefined)) this.release(false);
+      this.run=0;return evidence;
     }
     if (!this.active && this.onset!==undefined && now-this.onset>100) this.release(false);
     if (this.onset===undefined) this.onset=now-frameMs;
     this.voicedAt=now;
     this.frames++;
+    this.run++;
+    if (rms>=Math.max(40,this.floor*2.1,peak*.002)) this.moderate++;
     if (strong) this.strongFrames++;
-    if (!this.active && this.frames>=3 && this.strongFrames>=2 && now-this.onset>=48) {
-      this.active=true;this.duckMs=null;this.asrMs=null;
+    // Require three contiguous frames in either new path, never treating
+    // raw energy or a pair of transients as speech. One attack can bridge
+    // two periodic frames. Two quiet periodic frames can be confirmed by
+    // a rising strong third frame (rather than waiting for another vowel).
+    const linked=this.lead.length===3 && strong && (
+      (this.lead.filter(p=>p.voiced).length>=2 && this.lead.some(p=>!p.voiced && p.strong)) ||
+      (this.lead.every(p=>p.voiced) &&
+       this.lead.slice(0,2).every(p=>!p.strong && rms>=1.45*p.rms)) ||
+      // Two adjacent changing, high-band attacks with a similar texture
+      // followed by a clear periodic vowel. Neither attack can independently
+      // enter the gate; the sharp change in spectrum corroborates the pair.
+      (rough<1.0 && this.lead.slice(0,2).every(p=>!p.voiced && p.strong && p.rough>=2.7) &&
+       Math.abs(this.lead[0].rough-this.lead[1].rough)<=.6)
+    );
+    if (!this.active && (linked || (now-this.onset>=48 &&
+        ((this.frames>=3 && this.strongFrames>=2) || (this.run>=5 && this.moderate>=5))))) {
+      this.active=true;
+      // A fricative may be the start of the word or a coincident sound.
+      // It enables a faster local gain decision, not a precise onset metric.
+      this.uncertainOnset=linked && !this.lead[0].voiced;
+      if (!this.sealed) this.duckMs=this.asrMs=null;
     }
+    this.firm ||= this.active && ((this.run>=3 && this.strongFrames>=3) || (this.run>=5 && this.moderate>=5));
+    return evidence;
   }
 
   target(owner:number,now:number) {
     if (owner!==this.owner || !this.active || this.onset===undefined) return 1;
     const age=now-this.voicedAt;
-    if (now-this.onset>=maxMs || age>=tailMs) {this.release(age<tailMs);return 1;}
+    // The playback tick may precede capture on the same wake. Hold a firm
+    // episode for that one tick, but only with continuing capture; silence
+    // itself releases in capture(), and a stopped microphone has no grace.
+    const edge=this.firm && now-this.previous<=frameMs && age<tailMs+frameMs;
+    if (now-this.onset>=maxMs || (age>=tailMs && !edge)) {this.release(age<tailMs);return 1;}
+    if (this.firm) return this.frames>=4?.018:.060;
     if (age>=120) return .55;
     return this.frames>=5 ? .035 : .16;
   }
 
   started(now:number,identified:boolean) {
-    if (!identified || !this.active || this.onset===undefined || now-this.voicedAt>=tailMs ||
+    // A recognition event closes the write window even when the result is
+    // deliberately unknown. Null is not permission to backfill on sent().
+    this.sealed=true;
+    if (!identified || !this.active || this.uncertainOnset || this.onset===undefined || now-this.voicedAt>=tailMs ||
         now-this.onset>=maxMs || now-this.unpairedAt<=maxMs) {
       this.duckMs=this.asrMs=null;this.asrSeen=true;return;
     }
     if (!this.asrSeen) this.asrMs=Math.max(0,Math.round(now-this.onset));
     this.asrSeen=true;
   }
+
+  // A confirmed short assent/failed recognition is over. Future qualified
+  // speech on this same reply is a new episode, after the quiet-gap gate.
+  finished() {this.release(true);this.sealed=false;this.unpairedAt=-Infinity;}
 }
