@@ -325,6 +325,7 @@ export class Media {
         !Number.isSafeInteger(f.sequence) || f.sequence<0 || !Number.isFinite(f.timestamp) ||
         typeof f.data!=='string' || f.data.length!==bytes/3*4 || !/^[A-Za-z0-9+/]+$/.test(f.data)) throw Error();
     if (f.sequence<=s.lastSeq) return;
+    const seqGap=s.lastSeq>=0 && f.sequence>s.lastSeq+1;
     if (s.lastSeq>=0) this.stats.gaps+=f.sequence-s.lastSeq-1;
     s.lastSeq=f.sequence;
     s.lastReceive=performance.now();
@@ -332,7 +333,7 @@ export class Media {
     this.stats.phase='ready';
     this.stats.received++;
     this.stats.inputDb=rmsDb(clean);
-    this.voice?.capture(clean);
+    this.voice?.capture(clean,seqGap);
     this.capture(clean);
   }
 

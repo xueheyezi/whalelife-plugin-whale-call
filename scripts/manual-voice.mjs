@@ -152,7 +152,7 @@ function snapshot(media) {
     localDuckMs:voice?.localDuckMs,localAsrMs:voice?.localAsrMs,
     asrPacketMs:voice?.asrPacketMs,packetPlayedMs:voice?.packetPlayedMs,
     packetVoicedMs:voice?.packetVoicedMs,nearVoicedMs:voice?.nearVoicedMs,
-    nearAsrMs:voice?.nearAsrMs,localDiag:voice?.localDiag,
+    nearAsrMs:voice?.nearAsrMs,localDiag:voice?.localDiag,nearDiag:voice?.nearDiag,
     acknowledgments:voice?.acknowledgments,evaluating:voice?.evaluating,
     interruptions:voice?.interruptions,connectMs:voice?.connectMs,firstPacketMs:voice?.firstPacketMs,
     dropped:voice?.dropped,uploaded:voice?.uploaded,bufferedMs:voice?.bufferedMs,
@@ -187,6 +187,27 @@ export async function runConversation(media,parent,report,prepared,seconds=60) {
   }
 }
 
+function safeNearDiag(value) {
+  if (!value || typeof value!=='object' || Array.isArray(value)) return;
+  const safe={};
+  const bounded=(n,max)=>Number.isSafeInteger(n) && n>=0 && n<=max;
+  for (const k of ['frames','near','tail','quiet','unknown'])
+    if (bounded(value[k],Number.MAX_SAFE_INTEGER)) safe[k]=value[k];
+  for (const k of ['minDtMs','maxDtMs','afterNearMs'])
+    if (value[k]===null || bounded(value[k],120000)) safe[k]=value[k];
+  if (bounded(value.maxRms,32768)) safe.maxRms=value.maxRms;
+  if (['ok','none','no-near','tail-overflow','short-quiet','too-late','stale-capture','gap',
+    'unknown-reset','conflict'].includes(value.reason)) safe.reason=value.reason;
+  return Object.keys(safe).length ? safe : undefined;
+}
+
+// Never report diagnostics in progress messages or hosted output.
+export function reportData({nearDiag,localDiag,...data},hosted) {
+  if (hosted || data.phase!=='finished') return data;
+  const safe=safeNearDiag(nearDiag);
+  return {...data,...(localDiag===undefined?{}:{localDiag}),...(safe?{nearDiag:safe}:{})};
+}
+
 async function main(){
   const cloud=process.argv[2]==='--seeduplex';
   const hosted=process.argv.length===5 && process.argv[4]==='--hosted';
@@ -202,8 +223,7 @@ async function main(){
     process.stdin.once('error',stop);
   }
   process.once('SIGINT',stop);
-  const report=({localDiag,...data})=>console.log(JSON.stringify(!hosted && data.phase==='finished' ?
-    {...data,localDiag} : data));
+  const report=data=>console.log(JSON.stringify(reportData(data,hosted)));
   try {
     report({phase:'preparing'});
     let call;

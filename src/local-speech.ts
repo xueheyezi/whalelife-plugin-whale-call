@@ -99,12 +99,15 @@ export class LocalSpeech {
     weak:0,strong:0,attack:0,activations:0,duckedFrames:0};
   private maxRms=0;
   private measuredFloor=40;
+  private captureLevel=0;
   private nullReason:NullReason='never';
 
   private count(key:keyof typeof this.counts) {
     if (this.counts[key]<Number.MAX_SAFE_INTEGER) this.counts[key]++;
   }
   diag() {return {...this.counts,maxRms:this.maxRms,floor:this.measuredFloor,nullReason:this.nullReason};}
+  // Only the latest bounded energy scalar, even when no reply is playing.
+  frameRms() {return this.captureLevel;}
 
   status() { return {localDuckMs:this.duckMs,localAsrMs:this.asrMs}; }
 
@@ -138,13 +141,17 @@ export class LocalSpeech {
     this.slot=(this.slot+1)%8;
   }
 
-  capture(pcm:Buffer,now:number,playing:boolean):Observation {
-    if (pcm.length!==bytes) return 'unknown';
+  capture(pcm:Buffer,now:number,playing:boolean,seqGap?:boolean):Observation {
+    if (seqGap===true) this.release(false);
+    if (pcm.length!==bytes) {this.captureLevel=0;return 'unknown';}
     const gap=now-this.previous;
-    if (gap>70) this.release(false);
-    if (gap>35 || gap<10) this.lead.length=0;
+    // A known consecutive media sequence can arrive in Windows pipe bursts.
+    // Only a real sequence gap or a long stall breaks its onset support.
+    if ((seqGap===false && gap>120) || (seqGap===undefined && gap>70)) this.release(false);
+    if (seqGap===undefined && (gap>35 || gap<10)) this.lead.length=0;
     this.previous=now;
     const shape=features(pcm),{rms,rough,mean}=shape;
+    this.captureLevel=level(rms);
     let ref=false,peak=0,echo=false;
     // Residual echo can lag by several frames, especially just after ducking.
     // Don't use a large fixed fraction of render RMS as an onset threshold:

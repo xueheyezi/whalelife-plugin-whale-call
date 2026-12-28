@@ -9,6 +9,8 @@ import {ReplyStart,nonzero} from '../src/reply-start.ts';
 import {Speaker} from '../src/resample.ts';
 import {Realtime} from '../src/realtime.ts';
 import {AnswerLatency} from '../src/playback.ts';
+import {Media} from '../src/media.ts';
+import {format} from '../src/pcm.ts';
 import {defaults} from '../src/delivery.ts';
 import {asr,tts} from './fake-seed.mjs';
 
@@ -156,6 +158,80 @@ test('tail holds but does not advance a qualified near frame, invent one, or cou
   assert.equal(endpoint(['near','near','tail','near']),null);
   assert.equal(endpoint([...n,'tail'],2),null);
   assert.equal(endpoint([...n,'tail','unknown']),null);
+});
+
+for(const gap of [false,true,undefined]) test('Windows packet bursts preserve qualified timing only with contiguous sequence: '+gap,t=>{
+  const f=fixture(t);f.input('started');
+  for(const at of [1020,1022,1060,1062]) {
+    f.at(at);f.voice.capture(near,gap===undefined?undefined:false);
+  }
+  for(const at of [1100,1102,1140,1142]) {
+    f.at(at);f.voice.capture(zeros(2),gap===undefined?undefined:gap && at===1100);
+  }
+  f.at(1200);f.input('completed');f.at(1220);f.start();f.audio(tone());
+  f.at(1240);f.writes[0].ack(true);
+  assert.equal(f.status().nearAsrMs,gap===false?138:null);
+  assert.equal(f.status().nearVoicedMs,gap===false?178:null);
+  const diag=f.status().nearDiag;
+  assert.deepEqual({...diag,maxRms:0},{reason:gap===false?'ok':'gap',frames:8,near:4,
+    tail:0,quiet:4,unknown:0,minDtMs:2,maxDtMs:38,maxRms:0,afterNearMs:gap===false?138:null});
+  assert.ok(Number.isSafeInteger(diag.maxRms) && diag.maxRms>0 && diag.maxRms<=32768);
+  assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(f.status())),'nearDiag'),false);
+  assert.equal(Object.hasOwn({...f.status()},'nearDiag'),false);
+  diag.frames=123;
+  assert.equal(f.status().nearDiag.frames,8);
+});
+
+test('accepted media audio passes its actual sequence gap; duplicates and old frames never reach voice capture',()=>{
+  const gaps=[],sent=[],receiver={stats:{received:0,gaps:0},capture:pcm=>sent.push(pcm),
+    voice:{capture:(_pcm,gap)=>gaps.push(gap)}};
+  const session={hello:true,routes:true,callId:'fixture',lastSeq:-1,reference:[],filter:{process:pcm=>pcm}};
+  const receive=sequence=>Media.prototype.receive.call(receiver,session,{type:'audio',
+    frame:{...format,sequence,callId:'fixture',timestamp:0,data:zeros(2).toString('base64')}});
+  for(const sequence of [10,11,11,9,13,14])receive(sequence);
+  assert.deepEqual(gaps,[false,false,true,false]);
+  assert.equal(receiver.stats.gaps,1);assert.equal(receiver.stats.received,4);assert.equal(sent.length,4);
+});
+
+test('near diagnostic explains endpoint failures and preserves only the most recent bounded listening summary',()=>{
+  const a=new AnswerLatency();assert.equal(a.diag().reason,'none');
+  const start=()=>{
+    const timing=new AnswerLatency();timing.started('i');
+    for(const at of [20,40,60])timing.capture(at,'near',false,800);
+    return timing;
+  };
+  const finish=(timing,end,reason,afterNearMs)=>{
+    timing.completed('i',end);timing.reply();
+    assert.equal(timing.status().nearAsrMs,reason==='ok'?afterNearMs:null);
+    assert.equal(timing.diag().reason,reason);assert.equal(timing.diag().afterNearMs,afterNearMs);
+  };
+  a.started('i');a.capture(20,'quiet',false,0);finish(a,20,'no-near',null);
+  let d=start();d.capture(80,'quiet',false);d.capture(100,'quiet',false);
+  finish(d,100,'short-quiet',40);
+  d=start();d.capture(80,'unknown',false,1800);finish(d,100,'unknown-reset',null);
+  assert.equal(d.diag().unknown,1);assert.equal(d.diag().maxRms,1800);
+  d=start();d.capture(81,'unknown',true);finish(d,100,'gap',null);
+  d=start();d.capture(181,'quiet',false);finish(d,181,'gap',null);
+  for(const count of [4,5]) {
+    d=start();let t=60;
+    for(let i=0;i<count;i++)d.capture(t+=20,'tail',false);
+    for(let i=0;i<3;i++)d.capture(t+=20,'quiet',false,0);
+    finish(d,t,count===4?'ok':'tail-overflow',count===4?140:null);
+    assert.equal(d.diag().tail,count);
+  }
+  d=start();for(const at of [80,100,120])d.capture(at,'quiet',false);
+  finish(d,240,'ok',180);
+  d=start();for(const at of [80,100,120])d.capture(at,'quiet',false);
+  finish(d,241,'stale-capture',181);
+  d=start();for(let at=80;at<=2580;at+=20)d.capture(at,'quiet',false);
+  finish(d,2580,'too-late',2520);
+  d=start();d.capture(120061,'quiet',false,40000);
+  assert.equal(d.diag().maxDtMs,120000);assert.equal(d.diag().maxRms,32768);
+  d.capture(120081,'quiet',false,NaN);assert.equal(d.diag().maxRms,32768);
+  d.completed('different',120081);assert.equal(d.diag().reason,'conflict');
+  d.started('next');assert.deepEqual(d.diag(),{reason:'no-near',frames:0,near:0,tail:0,quiet:0,
+    unknown:0,minDtMs:null,maxDtMs:null,maxRms:0,afterNearMs:null});
+  d.started('conflicting');assert.equal(d.diag().reason,'conflict');
 });
 
 test('大包先交付第一帧；逐字节和整包、尾样本、自然停顿的结果完全一致',t=>{

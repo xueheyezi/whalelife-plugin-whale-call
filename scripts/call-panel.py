@@ -340,6 +340,20 @@ def safe_local_diag(value):
     if value.get('nullReason') in ('ok','never','unpaired','uncertain','stale','unidentified'):
         result['nullReason']=value['nullReason']
     return {'localDiag':result} if result else {}
+def safe_near_diag(value):
+    if not isinstance(value,dict):
+        return {}
+    counts=('frames','near','tail','quiet','unknown')
+    result={k:value[k] for k in counts if type(value.get(k)) is int and 0<=value[k]<=2**53-1}
+    for k in ('minDtMs','maxDtMs','afterNearMs'):
+        if k in value and (value[k] is None or valid_ms(value[k])):
+            result[k]=value[k]
+    if type(value.get('maxRms')) is int and 0<=value['maxRms']<=32768:
+        result['maxRms']=value['maxRms']
+    if value.get('reason') in ('ok','none','no-near','tail-overflow','short-quiet','too-late',
+                               'stale-capture','gap','unknown-reset','conflict'):
+        result['reason']=value['reason']
+    return {'nearDiag':result} if result else {}
 def safe_local_cut(cut):
     if not isinstance(cut,dict):
         return None
@@ -534,6 +548,7 @@ def start_dialogue():
                 **{name:last[name] for name in fields if name in last and name!='lastCut'},
                 **({'lastCut':safe_local_cut(last['lastCut'])} if 'lastCut' in last else {}),
                 **safe_local_diag(last.get('localDiag')),
+                **safe_near_diag(last.get('nearDiag')),
                 **{k:last[k] for k,_ in latency_labels if k in last and (last[k] is None or valid_ms(last[k]))}}))
             cancel.config(state='normal',text='关闭',command=lambda: finish('closed'))
             return

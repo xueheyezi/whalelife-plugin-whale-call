@@ -25,6 +25,7 @@ export type VoiceState={
   localDuckMs:number|null; localAsrMs:number|null; asrPacketMs:number|null; packetPlayedMs:number|null;
   packetVoicedMs:number|null; nearVoicedMs:number|null; nearAsrMs:number|null;
   localDiag?:ReturnType<LocalSpeech['diag']>;
+  nearDiag?:ReturnType<AnswerLatency['diag']>;
   issue?:'timeout'|'protocol'|'backlog'|ReturnType<typeof handshakeIssue>|ReturnType<typeof serviceIssue>;
   delivery?:Delivery; evaluating?:boolean; acknowledgments?:number;
 };
@@ -131,6 +132,7 @@ export class Realtime {
       delivery:{...(this.config.delivery??defaults)},...this.overlap?.stats()};
     // Opt-in local reader only: ordinary host JSON and object spreads omit it.
     if (this.local) Object.defineProperty(state,'localDiag',{value:this.local.diag()});
+    Object.defineProperty(state,'nearDiag',{value:this.latency.diag()});
     return state;
   }
 
@@ -178,7 +180,7 @@ export class Realtime {
     } catch { this.stop('network'); return false; }
   }
 
-  capture(data:Buffer) {
+  capture(data:Buffer,seqGap?:boolean) {
     if (!this.state.active || this.state.phase==='connecting') return;
     const at=performance.now();
     this.input.push({data,at});
@@ -199,9 +201,9 @@ export class Realtime {
     // Observe after upload scheduling; the detector has no write access to either queue.
     if (this.state.active && this.local) {
       const playing=!!(this.turn?.received || this.output.length || this.out.pending());
-      const observation=this.local.capture(data,at,playing);
+      const observation=this.local.capture(data,at,playing,seqGap);
       if (playing || this.waitingClear) this.renderUntil=Math.max(this.renderUntil,at+160);
-      this.latency.capture(at,at<=this.renderUntil?'unknown':observation);
+      this.latency.capture(at,at<=this.renderUntil?'unknown':observation,seqGap,this.local.frameRms());
     }
   }
 

@@ -281,3 +281,28 @@ test('an identified but stale active onset is not timed or confused with an abse
   for(let at=20;at<=100;at+=20){g.sent(1,silence,at,1);g.capture(near,at,true);}
   g.started(251,true);assert.equal(g.diag().nullReason,'stale');assert.equal(g.status().localAsrMs,null);
 });
+
+test('sequenced Windows burst timing preserves linked weak-to-strong onset; gaps and legacy jitter do not',()=>{
+  const run=(seqGap,lastDt=38)=>{
+    const g=new LocalSpeech();g.reply(1);let now=0;
+    const step=(pcm,dt,seq)=>{
+      now+=dt;g.sent(1,silence,now,1);return g.capture(pcm,now,true,seq);
+    };
+    for(let i=0;i<30;i++)step(silence,20,false);
+    assert.equal(step(wave(310,65),20,seqGap===undefined?undefined:false),'tail');
+    assert.equal(step(wave(310,65),2,seqGap===undefined?undefined:false),'tail');
+    assert.equal(step(wave(310,260),lastDt,seqGap),'near');
+    return {g,now};
+  };
+  const good=run(false);
+  assert.ok(good.g.target(1,good.now)<.25);
+  assert.equal(good.g.diag().activations,1);
+  for(const f of [run(true),run(undefined),run(false,121)]) {
+    assert.equal(f.g.target(1,f.now),1);assert.equal(f.g.diag().activations,0);
+  }
+  good.g.capture(near,good.now+20,true,true);
+  assert.equal(good.g.target(1,good.now+20),1);
+  assert.ok(Number.isSafeInteger(good.g.frameRms()) && good.g.frameRms()>0 && good.g.frameRms()<=32768);
+  good.g.capture(silence,good.now+40,false,false);assert.equal(good.g.frameRms(),0);
+  good.g.capture(Buffer.alloc(2),good.now+42,false,false);assert.equal(good.g.frameRms(),0);
+});

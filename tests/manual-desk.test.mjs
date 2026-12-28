@@ -10,6 +10,7 @@ import {ManualDesk,deskActions,deskPreset,manualOptions} from '../src/manual.ts'
 import {defaults} from '../src/delivery.ts';
 import {createSession} from '../src/seed.ts';
 import {confirmCloud} from '../scripts/manual-seed.mjs';
+import {reportData} from '../scripts/manual-voice.mjs';
 
 const preset={name:'测试鱼',style:'温和、简短，先听对方说完。',delivery:{...defaults,speed:-4}};
 const config={enabled:true,toolsRoot:'C:/fake-only/voice',personaId:'fixture-persona',preset};
@@ -97,7 +98,7 @@ test('接续分段仅转发同名有限整数或 null，不泄露嵌套输入',a
   const p=panels[0];p.report('panel-ready');p.report(JSON.stringify(ready));p.report('dialogue-started');
   p.report(JSON.stringify({phase:'finished',reason:'limit',played:5,interruptions:1,localDuckMs:0,
     localAsrMs:null,asrPacketMs:{raw:key},packetPlayedMs:120001,nearVoicedMs:null,nearAsrMs:1200,
-    localDiag:{frames:8,nullReason:'ok',raw:key},packetVoicedMs:20,other:key}));
+    localDiag:{frames:8,nullReason:'ok',raw:key},nearDiag:{frames:8,reason:'ok',raw:key},packetVoicedMs:20,other:key}));
   assert.deepEqual(desk.status().desk.result,{played:5,interruptions:1,localDuckMs:0,localAsrMs:null,
     nearVoicedMs:null,nearAsrMs:1200,packetVoicedMs:20});
   redacted(desk.status());p.close();
@@ -108,12 +109,27 @@ test('manual desk exposes only a bounded integer or null for the near-to-ASR est
     const {desk,panels}=fixture();desk.act('deskVoice',desk.status().revision);await tick();
     const p=panels[0];p.report('panel-ready');
     p.report(JSON.stringify({phase:'finished',reason:'limit',played:0,interruptions:0,nearAsrMs:value,
-      localDiag:{frames:9,raw:key}}));
+      localDiag:{frames:9,raw:key},nearDiag:{frames:9,raw:key}}));
     const result=desk.status().desk.result;
     assert.deepEqual(result,[null,0,120000].includes(value)?{played:0,interruptions:0,nearAsrMs:value}:
       {played:0,interruptions:0});
     redacted(result);p.close();await tick();
   }
+});
+
+test('manual voice output exposes strictly filtered nearDiag only on a standalone finish',()=>{
+  const nearDiag={reason:'gap',frames:9,near:4,tail:1,quiet:2,unknown:2,minDtMs:0,maxDtMs:120000,
+    maxRms:32768,afterNearMs:null,raw:key};
+  const {raw,...expected}=nearDiag;
+  const data={phase:'finished',nearAsrMs:null,nearDiag};
+  assert.deepEqual(reportData(data,false),{phase:'finished',nearAsrMs:null,nearDiag:expected});
+  assert.deepEqual(reportData(data,true),{phase:'finished',nearAsrMs:null});
+  assert.deepEqual(reportData({...data,phase:'listening'},false),{phase:'listening',nearAsrMs:null});
+  const invalid={...data,nearDiag:{reason:key,frames:2**53,near:-1,tail:1.5,quiet:'2',unknown:true,
+    minDtMs:-1,maxDtMs:120001,maxRms:32769,afterNearMs:{raw:key}}};
+  assert.deepEqual(reportData(invalid,false),{phase:'finished',nearAsrMs:null});
+  for(const reason of ['ok','none','no-near','tail-overflow','short-quiet','too-late','stale-capture','gap','unknown-reset','conflict'])
+    assert.deepEqual(reportData({phase:'finished',nearDiag:{reason}},false),{phase:'finished',nearDiag:{reason}});
 });
 
 test('核对中停用不会迟到开窗；演练不读取人格，网页停止和宿主停用都撤销未开始的小窗',async()=>{

@@ -37,6 +37,9 @@ class CallPanel(unittest.TestCase):
         diag = dict(frames=9,noRef=0,inhibited=True,echo=-1,quiet=3,rough="7",harmonic=2**53,
                     weak=0.5,strong=4,attack={},activations=1,duckedFrames=2,floor=32769,
                     maxRms=32768,nullReason="ok",private="raw-child-output")
+        near_diag = dict(reason="gap",frames=9,near=4,tail=True,quiet=2,unknown=2**53,
+                         minDtMs=0,maxDtMs=120001,maxRms=32768,afterNearMs=None,
+                         private="raw-child-output")
 
         class Child:
             def __init__(self, cmd, **kwargs):
@@ -54,12 +57,12 @@ class CallPanel(unittest.TestCase):
                     self.stdout.write(json.dumps(dict(phase="finished",reason="route",played=21,
                         interruptions=1,firstPacketMs=180,playbackP95Ms=79,private="raw-child-output",
                         localDuckMs=64,localAsrMs=None,asrPacketMs=180,packetPlayedMs=24,packetVoicedMs=26,nearVoicedMs=None,
-                        nearAsrMs=600,localDiag=diag,
+                        nearAsrMs=600,localDiag=diag,nearDiag=near_diag,
                         lastCut=dict(source="speech",clearMs=0,resumeMs=42,text="raw-child-output"))).encode()+b'\n')
                 else:
                     self.stdout.write(json.dumps(dict(phase="finished",reason="route",played=21,interruptions=1,
                         connectMs=100,firstPacketMs=180,playbackP95Ms=79,clearAckMs=4,localDuckMs=64,
-                        asrPacketMs=180,packetPlayedMs=24,nearAsrMs=600,localDiag=diag)).encode()+b'\n')
+                        asrPacketMs=180,packetPlayedMs=24,nearAsrMs=600,localDiag=diag,nearDiag=near_diag)).encode()+b'\n')
                 self.stdout.seek(0)
 
             def poll(self):
@@ -232,6 +235,8 @@ class CallPanel(unittest.TestCase):
         else:
             self.assertEqual(summary["localDiag"],dict(frames=9,noRef=0,quiet=3,strong=4,activations=1,
                                                       duckedFrames=2,maxRms=32768,nullReason="ok"))
+            self.assertEqual(summary["nearDiag"],dict(reason="gap",frames=9,near=4,quiet=2,
+                                                     minDtMs=0,maxRms=32768,afterNearMs=None))
             self.assertEqual(summary["nearAsrMs"],600)
 
     def test_probe_does_not_launch_qq_monitor_or_media(self):
