@@ -4,7 +4,7 @@
  */
 import {randomBytes} from 'node:crypto';
 import type {Context} from 'whalelife';
-import {formatRelativeTime,type DirectConfig} from './direct-persona.ts';
+import {formatRelativeTime,latestPersonaRevision,type DirectConfig} from './direct-persona.ts';
 import type {SeedTool} from './seed.ts';
 import type {ToolCallItem,ToolCallResult} from './direct-session.ts';
 
@@ -12,7 +12,7 @@ const runName='whalelife_run_task',statusName='whalelife_task_status',quickName=
 const permittedName=(s:unknown):s is string=>typeof s==='string'&&/^[a-zA-Z0-9_-]{1,64}$/u.test(s)&&
   !/^whale_call_/iu.test(s)&&!secret.test(s)&&!/[a-zA-Z0-9]{24,}/u.test(s)&&s!==runName&&s!==statusName&&s!==quickName&&s!==recallName;
 const quickBlocked=new Set(['remember_fact','edit_facts','recall_memory','inspect_execution']);
-const quickReadVerb=/(?:^|_)(?:weather|now|forecast|pending|browse|search|tags|today|info|notifications|friends|letters|daily|sessions|table)(?:$|_)/i;
+const quickReadVerb=/(?:^|_)(?:weather|now|forecast|browse|search|tags|today|friends|letters|daily|table)(?:$|_)/i;
 const quickWriteVerb=/(?:^|_)(?:send|draw|start|stop|exec|click|keys|launch|publish|delete|remove|manage|edit|write|save|create|update|set|lock|block|cancel|sing|reply|comment|like|repost|interact|collect|upscale|make|paint|wear|pack|draft|decide|finish|request|acknowledge|say|hold|tag|watch|open|install|build|deploy|focus|screenshot|preview|prepare|mark|share|binge|login|sms|feel|remember|recall|inspect|call|code|run|artifact|autonomy|generate|combine|alternatives|feedback|exception|todo|range|see|image|recipients|file)(?:$|_)/i;
 const quickSkipPrefix=/^(?:autonomy|magpie|gallery|prompt|self_wake|loop|vision|comfy|studio|video|voice|gsv|qq|pc|computer|peek|screen|see)_/i;
 const sampleNoise=/^(?:autonomy|self_wake|loop|selfcare)_|(?:^|_)status$/i;
@@ -101,8 +101,39 @@ export function classifyTaskError(err:unknown,timedOut=false):string{
     return '本机任务执行超时或被取消，未能确认最终结果，请如实告知用户稍后核对或重试。';
   return failure.message;
 }
-export function availableToolNames(ctx:Context):string[]{
+function isSafeReadOnlyRow(row:unknown,safeOnly:boolean):boolean{
+  if(!isObject(row)||row.type!=='function'||!isObject(row.function))return false;
+  const n=row.function.name;
+  if(!permittedName(n)||quickBlocked.has(n)||quickSkipPrefix.test(n)||!quickReadVerb.test(n)||quickWriteVerb.test(n))return false;
+  if(safeOnly&&Object.hasOwn(row,'danger')&&row.danger!==undefined&&row.danger!=='safe')return false;
+  return true;
+}
+export function discoverSafeToolNames(ctx:Context):string[]{
   try{
+    const seen=new Set<string>(),names:string[]=[],rows=ctx.tools?.list?.();
+    if(!Array.isArray(rows))return [];
+    for(const row of rows.slice(0,512)){
+      if(!isSafeReadOnlyRow(row,true))continue;
+      const n=row.function.name as string;
+      if(seen.has(n))continue;
+      seen.add(n);names.push(n);
+      if(names.length>=128)break;
+    }
+    return names;
+  }catch{return [];}
+}
+export function availableToolNames(ctx:Context,safeOnly=false):string[]{
+  try{
+    if(safeOnly){
+      const safeNames=discoverSafeToolNames(ctx);
+      const safeSet=new Set(safeNames),picked:string[]=[],pickedSet=new Set<string>();
+      for(const p of priorityQuickTools){
+        if(safeSet.has(p)&&!pickedSet.has(p)){picked.push(p);pickedSet.add(p);if(picked.length>=24)return picked;}
+      }
+      const remaining=safeNames.filter(n=>!pickedSet.has(n));
+      picked.push(...roundRobinByPrefix(remaining,n=>n,24-picked.length));
+      return picked;
+    }
     const seen=new Set<string>(),normal:string[]=[],fallback:string[]=[],rows=ctx.tools?.list?.();
     if(!Array.isArray(rows))return [];
     for(const row of rows.slice(0,512)){const n=row?.function?.name;
@@ -127,9 +158,9 @@ export function discoverQuickTools(ctx:Context):QuickToolSpec[]{
     const seen=new Set<string>(),specs:QuickToolSpec[]=[],rows=ctx.tools?.list?.();
     if(!Array.isArray(rows))return [];
     for(const row of rows.slice(0,512)){
-      const n=row?.function?.name;
-      if(row?.type!=='function'||!permittedName(n)||seen.has(n)||quickBlocked.has(n)||
-         quickSkipPrefix.test(n)||!quickReadVerb.test(n)||quickWriteVerb.test(n))continue;
+      if(!isSafeReadOnlyRow(row,true))continue;
+      const n=row.function.name as string;
+      if(seen.has(n))continue;
       const params=row.function?.parameters;
       if(!isObject(params)||params.type!=='object')continue;
       const props=isObject(params.properties)?params.properties:{};
@@ -243,10 +274,11 @@ export class DirectToolBridge{
   prepareCall(){
     const {ctx,config}=this.opts;
     if(config.toolBridge==='off'||!this.available)return;
-    const names=availableToolNames(ctx);
+    const isSafe=config.toolBridge==='safe';
+    const names=availableToolNames(ctx,isSafe);
     const quickList=discoverQuickTools(ctx);
     const quickMap=new Map(quickList.map(q=>[q.name,q]));
-    const canRecall=(config.recentPairs>0||config.rememberCalls)&&typeof ctx.memory?.search==='function';
+    const canRecall=(config.recentPairs>0||config.rememberCalls)&&typeof ctx.memory?.search==='function'&&typeof ctx.sessions?.context==='function';
     const owner=Symbol();let used=0,quickUsed=0,checking=0;
     const call=async(item:ToolCallItem,callSignal:AbortSignal)=>{
       const sessions=ctx.sessions;
@@ -286,7 +318,7 @@ export class DirectToolBridge{
           const toolArgs=query.value&&spec.queryParam?{[spec.queryParam]:query.value}:{};
           const out=await until(Promise.resolve().then(()=>ctx.tools!.call!(spec.name,toolArgs,{
             id:config.sessionId,personaId:config.personaId,channel:'plugin',account:'whale-call',peer:config.sessionId,
-            permission:config.toolBridge==='full'?'full':'ask',signal:op},'wc_q_'+randomBytes(6).toString('hex'))),8000,op);
+            permission:config.toolBridge==='full'?'full':'ask',transientContext:true,signal:op},'wc_q_'+randomBytes(6).toString('hex'))),8000,op);
           if(signal.aborted)return unavailable;
           if(out===expired||!out||out.ok!==true)return {status:'failed',message:'快速直查未成功，可改用 whalelife_run_task 交给本机 WhaleLife 主助手处理。'};
           const text=summarizeDirectResult(out.result);
@@ -296,7 +328,8 @@ export class DirectToolBridge{
       }
       if(item.name===recallName){
         const search=ctx.memory?.search;
-        if(!canRecall||typeof search!=='function')return unavailable;
+        const readCtx=ctx.sessions?.context;
+        if(!canRecall||typeof search!=='function'||typeof readCtx!=='function')return unavailable;
         if(Object.keys(args).some(k=>k!=='query')||typeof args.query!=='string')return failure;
         const query=parseOptionalQuery(args.query);
         if(!query.ok||!query.value)return failure;
@@ -304,23 +337,64 @@ export class DirectToolBridge{
         if(this.quickInFlight>=2)return busy;
         quickUsed++;this.quickInFlight++;
         try{
-          if(!await verifyBound(signal)||!this.available||signal.aborted)return unavailable;
-          if(typeof ctx.sessions?.context==='function'){
-            let info;
+          const readPolicy=async(s:AbortSignal)=>{
             try{
-              info=await until(Promise.resolve().then(()=>ctx.sessions.context(config.sessionId,config.personaId)),6000,signal);
-            }catch{return unavailable;}
-            if(info===expired||!info||info.id!==config.sessionId||info.persona!==config.matchName||
-               info.policy?.history_enabled!==true||signal.aborted)return unavailable;
-          }
+              const info=await until(Promise.resolve().then(()=>readCtx(config.sessionId,config.personaId)),6000,s);
+              if(info===expired||!info||info.id!==config.sessionId||info.persona!==config.matchName||
+                 info.policy?.history_enabled!==true||s.aborted)return undefined;
+              return info;
+            }catch{return undefined;}
+          };
+          const resolveRevision=async(s:AbortSignal)=>{
+            if(typeof ctx.memory?.readSession!=='function')return undefined;
+            const seenSigs=new Set<string>();
+            let collected:Record<string,unknown>[]=[],beforeId:string|undefined;
+            for(let pageIdx=0;pageIdx<5;pageIdx++){
+              const page=await until(Promise.resolve().then(()=>
+                beforeId===undefined
+                  ?ctx.memory.readSession(config.sessionId,100)
+                  :ctx.memory.readSession(config.sessionId,100,beforeId)),6000,s);
+              if(page===expired||!Array.isArray(page)||!page.length||s.aborted)break;
+              const firstId=typeof page[0]?.id==='string'?page[0].id:'';
+              const lastId=typeof page[page.length-1]?.id==='string'?page[page.length-1].id:'';
+              const sig=`${page.length}|${firstId}|${lastId}`;
+              if(seenSigs.has(sig))break;
+              seenSigs.add(sig);
+              collected=page.concat(collected);
+              if(page.some(r=>isObject(r)&&r.type==='message'))break;
+              if(page.length<100||!firstId)break;
+              beforeId=firstId;
+            }
+            return latestPersonaRevision(collected,config.sessionId,config.personaId);
+          };
+          if(!await verifyBound(signal)||!this.available||signal.aborted)return unavailable;
+          const beforeInfo=await readPolicy(signal);
+          if(!beforeInfo)return unavailable;
+          const currentRevision=beforeInfo.policy?.history_scope==='session'?undefined:await resolveRevision(signal);
+          if(signal.aborted)return unavailable;
           const op=AbortSignal.any([signal,AbortSignal.timeout(8000)]);
           const out=await until(Promise.resolve().then(()=>search(config.sessionId,query.value!)),8000,op);
           if(signal.aborted)return unavailable;
+          if(!await verifyBound(signal)||!this.available||signal.aborted)return unavailable;
+          const afterInfo=await readPolicy(signal);
+          if(!afterInfo)return unavailable;
+          const scopeSession=beforeInfo.policy?.history_scope==='session'&&afterInfo.policy?.history_scope==='session';
+          const allowFacts=beforeInfo.policy?.include_facts!==false&&afterInfo.policy?.include_facts!==false;
           if(out===expired||!out||!Array.isArray(out.items))return {status:'failed',message:'快速记忆检索未成功，请如实告知用户暂时未能查到旧记录。'};
           const nowMs=Date.now(),snippets:string[]=[];let total=0;
           for(const row of out.items){
             if(snippets.length>=5)break;
             if(!isObject(row)||typeof row.text!=='string'||!row.text.trim())continue;
+            if(row.context_excluded===true||row.reverted_at)continue;
+            const rowPersona=typeof row.persona_id==='string'?row.persona_id.trim():'';
+            if(rowPersona&&rowPersona!==config.personaId)continue;
+            const isShared=typeof row.shared_space==='string'&&!!row.shared_space.trim();
+            if(!allowFacts&&(row.kind==='cognition'||row.kind==='fact'||row.kind==='facts'||isShared))continue;
+            if(!scopeSession&&!isShared){
+              const rowRev=typeof row.persona_revision==='string'?row.persona_revision.trim():'';
+              const hasDelivery=typeof row.delivery_id==='string'&&!!row.delivery_id.trim();
+              if((rowRev||hasDelivery)&&(!currentRevision||rowRev!==currentRevision))continue;
+            }
             const raw=row.text.replace(/[\p{Cc}\p{Cf}]/gu,' ');
             if(secret.test(raw)||secret.test(raw.replace(/\s+/gu,'')))continue;
             const cleaned=sanitizeToolOutput(row.text);
@@ -351,6 +425,14 @@ export class DirectToolBridge{
         if(!await verifyBound(signal)||!this.available||signal.aborted)return unavailable;
         const run=sessions.enqueueTransient??sessions.runTransient;
         if(!run)return unavailable;
+        let isolatedTools:string[]|undefined;
+        if(config.toolBridge==='safe'){
+          if(sessions.isolatedContext!==true)
+            return {status:'unavailable',message:'当前宿主不支持安全只读隔离上下文，为保证权限上限未执行该任务。'};
+          isolatedTools=discoverSafeToolNames(ctx);
+          if(!isolatedTools.length)
+            return {status:'failed',message:'当前仅安全只读模式下没有可用的只读插件工具，未执行操作。'};
+        }
         const rec:Entry={id:'t_'+randomBytes(8).toString('hex'),owner,start:Date.now(),status:'running'};
         if(this.entries.length>=8){const i=this.entries.findIndex(r=>r.status!=='running');if(i<0)return failure;this.entries.splice(i,1);}
         this.entries.push(rec);
@@ -358,9 +440,11 @@ export class DirectToolBridge{
         const fail=(err?:unknown)=>{if(rec.status!=='running')return;rec.status='failed';rec.summary=classifyTaskError(err,deadline.aborted);};
         const onAbort=()=>fail(operation.reason);
         operation.addEventListener('abort',onAbort,{once:true});
-        // Plain enqueueTransient omits fake user messages while preserving session memory
-        // and gallery/QQ/ComfyUI compatibility; whale_call_invite already rejects channel==='plugin'.
+        // In safe mode, enforce an isolated read-only plugin tool allowlist so host per-tool
+        // overrides (including default remember_fact: 'full') cannot widen permissions.
+        // In full mode, plain enqueueTransient preserves session memory and QQ/ComfyUI compatibility.
         const input={sessionId:config.sessionId,persona:config.personaId,permission:config.toolBridge==='full'?'full' as const:'ask' as const,
+          ...(isolatedTools?{context:{mode:'isolated' as const,tools:isolatedTools}}:{}),
           signal:operation,
           ...(typeof sessions.enqueueTransient==='function'?{beforeRun:()=>verifyBound(operation)}:{}),
           origin:{platform:'鲸语直连',action:'通话工具委派'},

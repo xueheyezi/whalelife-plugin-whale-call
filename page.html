@@ -278,8 +278,8 @@ button:disabled{cursor:default}
     <small id="setupWebSearchKeyState"></small>
     <div class="setupLinks"><a href="https://console.volcengine.com/search-infinity/web-search?projectName=default" target="_blank" rel="noopener noreferrer">开通融合信息搜索</a><a href="https://docs.volcengine.com/docs/networked-search/networked-search?lang=zh" target="_blank" rel="noopener noreferrer">联网搜索文档</a></div>
     <label class="setupCheck" id="setupClearSearchWrap" hidden><input id="setupClearWebSearchKey" type="checkbox"><span>清除已存搜索密钥</span></label>
-    <label>通话中调用其他插件<select id="setupToolBridge"><option value="off">关闭（默认，仅语音聊天）</option><option value="safe">仅只读与安全工具（ask 权限）</option><option value="full">允许完整调用已装插件（full 权限：如 QQ 发消息、画图等）</option></select>
-      <small>通过豆包 Function Calling 将需要插件的任务转交本机 WhaleLife 主模型执行，可能产生主模型费用并触发真实外部操作；画图等耗时任务可在挂断后继续完成。仍受各插件白名单与权限约束，请勿向他人转发一次性通话邀请。</small></label>
+    <label>通话中调用其他插件<select id="setupToolBridge"><option value="off">关闭（默认，仅语音聊天）</option><option value="safe">仅只读插件白名单（隔离上下文 + ask 权限）</option><option value="full">允许完整调用已装插件（full 权限：如 QQ 发消息、画图等）</option></select>
+      <small>通过豆包 Function Calling 将需要插件的任务转交本机 WhaleLife 主模型执行，可能产生主模型费用并触发真实外部操作；画图等耗时任务可在挂断后继续完成。safe 模式强制通过隔离上下文拦截记忆写入与写入/控制类插件，单工具覆盖仅影响白名单内只读插件；请勿向他人转发一次性通话邀请。</small></label>
     <label class="setupCheck"><input id="setupMusic" type="checkbox"><span>启用唱歌能力（enable_music）</span></label>
     <p id="setupMusicNote"></p>
   </div>

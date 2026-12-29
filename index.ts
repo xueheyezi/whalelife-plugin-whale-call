@@ -89,8 +89,8 @@ async function start(ctx: Context,rawCall:unknown,rawDesk:unknown,rawDirect:unkn
                 busy:'通话服务正在使用，请稍后再试。',mismatch:'绑定人格无法核对。',failed:'未能生成通话邀请，请检查直连配置。'
               })[res.reason]);
               if(session.signal?.aborted||ctx.signal.aborted)return denied('closed','本次请求已结束。');
-              return {content:{ok:true,url:res.url,kind:res.kind,expiresInSec:res.expiresInSec,
-                note:'请把 url 原样发给用户（一次性链接，5 分钟内有效）。用户点击跳转后需手动点击开始通话才会接通并计费。'},
+              return {content:{ok:true,url:res.url,token:res.token,kind:res.kind,expiresInSec:res.expiresInSec,
+                note:'请只把 url 原样发给用户（一次性链接，5 分钟内有效；不要单独输出或保存 token 字段）。用户点击跳转后需手动点击开始通话才会接通并计费。'},
                 receipt:{invited:true,kind:res.kind,expiresInSec:res.expiresInSec}};
             }catch{return denied('failed','未能生成通话邀请，请稍后再试。');}
           },

@@ -7,8 +7,9 @@ import assert from 'node:assert/strict';
 import { createServer, request } from 'node:http';
 import { randomInt,randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { cp, mkdir, writeFile, readFile, mkdtemp, realpath, lstat, rm } from 'node:fs/promises';
+import { cp, mkdir, writeFile, readFile, readdir, mkdtemp, realpath, lstat, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve, dirname, basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Script } from 'node:vm';
@@ -152,13 +153,15 @@ async function withHost(t, bridge, verify) {
   try {
     const {Memory}=await fromHost('memory');
     const {MemoryEngine}=await fromHost('memory-engine');
-    const {Tools}=await fromHost('tools'),tools=new Tools(logger);
+    const {Tools}=await fromHost('tools'),tools=new Tools(logger,bridge?.toolOverrides??{});
+    if(bridge?.diagnostics)tools.diagnostics=bridge.diagnostics;
     if(bridge?.mockDelegation){
       tools.register({name:'fixture_clock',owner:'fixture-owner',description:'private fixture description',schema:{},
         danger:'safe',run:()=>{throw Error('Only the mock session may answer');}});
       if(bridge.quickTool)tools.register({name:'fixture_weather',owner:'fixture-owner',description:'private weather description',schema:{},
         danger:'safe',run:async(_args,session)=>({ok:true,result:'模拟晴天 22 度·'+session.permission})});
     }
+    if(bridge?.extraTools)for(const spec of bridge.extraTools)tools.register(spec);
     await runtime.builtin('tools',tools);
     const {prepareSessionBackground}=await fromHost('session-background');
     const memory=new Memory(join(root,'memory'),logger);
@@ -170,10 +173,14 @@ async function withHost(t, bridge, verify) {
       assert.ok(id==='demo-session'&&persona==='demo-persona'||
         bridge?.multiPersona&&id==='demo-session-b'&&persona==='demo-persona-b');
       if (bridge?.onContext) await bridge.onContext();
-      return {id,persona:persona==='demo-persona-b'?'小汐':'小潮',policy:{history_enabled:bridge?.history!==false},available_messages:bridge?.availableMessages??8};
+      const extraPolicy=typeof bridge?.policy==='function'?await bridge.policy(id,persona):(bridge?.policy??{});
+      return {id,persona:persona==='demo-persona-b'?'小汐':'小潮',policy:{history_enabled:bridge?.history!==false,...extraPolicy},available_messages:bridge?.availableMessages??8};
     };
     await runtime.builtin('memory',memory);
-    await runtime.builtin('sessions', { plugin: (owner,signal) => ({ ...(bridge?.mockDelegation?{enqueueTransient:bridge.mockDelegation}:{}),list: async () => [{ id: 'demo-session' },
+    await runtime.builtin('sessions', { plugin: (owner,signal) => ({
+      ...(bridge?.isolatedContext?{isolatedContext:true}:{}),
+      ...(bridge?.mockDelegation?{enqueueTransient:input=>bridge.mockDelegation(input,tools)}:{}),
+      list: async () => [{ id: 'demo-session' },
       ...(bridge?.multiPersona?[{id:'demo-session-b',name:'合成会话乙'}]:[])], context,
       appendContext:async input=>{
         const batch=prepareSessionBackground(owner,input),info=await context(batch.sessionId,batch.persona);
@@ -1716,6 +1723,95 @@ test('隔离宿主直连增强记忆与快速检索：跨真实 PluginRPC 注入
       const out=seed.events('conversation.item.create')[0].items[0];
       assert.equal(out.role,'tool');assert.equal(out.call_id,'mem-1');
       assert.match(JSON.parse(out.content[0].text).result,/贝壳纪念品/);
+      client.send({type:'stop'});assert.equal((await client.wait(e=>e.type==='ended')).closed,true);
+    });
+});
+
+test('隔离宿主 safe 模式隔离上限：即使宿主对 remember_fact 与写入工具配置 full 覆盖仍被拦截',async t=>{
+  const seed=await fakeSeed(t),checks=[];
+  await withHost(t,{seed,quickTool:true,isolatedContext:true,
+    toolOverrides:{remember_fact:'full',fixture_write:'full'},
+    extraTools:[
+      {name:'remember_fact',owner:'core',hostBuiltin:true,description:'builtin fact write',schema:{},danger:'ask',run:async()=>'written'},
+      {name:'fixture_write',owner:'fixture-owner',description:'write tool',schema:{},danger:'ask',run:async()=>'mutated'},
+    ],
+    direct:directConfig({toolBridge:'safe',rememberCalls:false,shareWithChat:false,recentPairs:0}),
+    mockDelegation:async(input,tools)=>{
+      assert.equal(input.permission,'ask');
+      assert.deepEqual(input.context,{mode:'isolated',tools:['fixture_weather']});
+      const scope=tools.openIsolatedContext('demo-session',input.context.tools);
+      try{
+        const sess={id:'demo-session',personaId:'demo-persona',permission:'ask',contextScope:'isolated',contextScopeId:scope.id};
+        const rMem=await tools.call('remember_fact',{},sess);
+        const rWrite=await tools.call('fixture_write',{},sess);
+        const rRead=await tools.call('fixture_weather',{},sess);
+        checks.push({memOk:rMem.ok,writeOk:rWrite.ok,readOk:rRead.ok});
+        return rRead.ok?'安全只读查询完成':'被拒绝';
+      }finally{tools.closeIsolatedContext(scope.id);}
+    }},async base=>{
+      const api=directApi(base);assert.equal((await api.act('directStart',(await api.state()).revision)).status,200);
+      await api.wait(v=>v.direct?.phase==='running');
+      const pair=await(await api.pairing()).json(),client=await directClient(pair);
+      client.send({type:'start'});await client.wait(e=>e.kind==='ready');
+      seed.send('response.function_call_arguments.done',{items:[{call_id:'safe-1',name:'whalelife_run_task',arguments:'{"task":"查天气","background":"false"}'}]});
+      await client.wait(e=>e.kind==='tool'&&e.toolState==='completed');
+      await until(()=>seed.events('conversation.item.create').length===1);
+      assert.deepEqual(checks,[{memOk:false,writeOk:false,readOk:true}]);
+      client.send({type:'stop'});assert.equal((await client.wait(e=>e.type==='ended')).closed,true);
+    });
+});
+
+test('隔离宿主 Diagnostics 脱敏：whale_call_invite 输出的 token 在诊断日志与后续事件中均为 [REDACTED]',async t=>{
+  const {Diagnostics}=await fromHost('diagnostics');
+  const diagDir=await mkdtemp(join(tmpdir(),'whale-call-diag-'));
+  t.after(()=>rm(diagDir,{recursive:true,force:true}));
+  const diagnostics=new Diagnostics(join(diagDir,'unrelated-root'),{enabled:true,directory:join(diagDir,'out')},{warn(){}});
+  await diagnostics.initialize();
+  assert.equal(diagnostics.enabled,true);
+  const seed=await fakeSeed(t);let token='';
+  await withHost(t,{direct:{...directConfig(),publicOrigin:setupOrigin,allowChatInvite:true},seed,diagnostics},
+    async(_base,_memory,{tools})=>{
+      const result=await tools.call(inviteToolName,{},privateSession);
+      assert.equal(result.ok,true);
+      token=result.result.token;
+      assert.match(token,/^[A-Za-z0-9_-]{43}$/);
+      assert.ok(result.result.url.endsWith('#token='+token));
+      safe(tools.stored(result).result,token,result.result.url,'#token=');
+      diagnostics.event('llm.response',{text:'请点击 '+result.result.url});
+      await diagnostics.close();
+      const outDir=join(diagDir,'out');
+      const files=(await readdir(outDir)).filter(f=>f.endsWith('.jsonl'));
+      assert.equal(files.length,1);
+      const jsonl=await readFile(join(outDir,files[0]),'utf8');
+      assert.ok(jsonl.includes('[REDACTED]'));
+      assert.ok(jsonl.includes('#token=[REDACTED]'));
+      assert.ok(!jsonl.includes(token),'诊断日志不得包含明文邀请令牌');
+    });
+});
+
+test('隔离宿主直连回忆版本隔离：whalelife_recall_memory 在真实 MemoryEngine 下过滤旧人格版本',async t=>{
+  const seed=await fakeSeed(t);
+  const rows=[
+    {id:'u-old',type:'message',session:'demo-session',persona_id:'demo-persona',persona_revision:'rev-old',channel:'qq',role:'user',text:'旧版本秘密暗号蓝鲸',ts:'2026-12-28T10:00:00+08:00'},
+    {id:'a-old',type:'message',session:'demo-session',persona_id:'demo-persona',persona_revision:'rev-old',channel:'qq',role:'assistant',text:'记住了蓝鲸暗号',ts:'2026-12-28T10:00:05+08:00'},
+    {id:'u-new',type:'message',session:'demo-session',persona_id:'demo-persona',persona_revision:'rev-new',channel:'qq',role:'user',text:'新版本约好一起看蓝鲸纪录片',ts:'2026-12-29T10:00:00+08:00'},
+    {id:'a-new',type:'message',session:'demo-session',persona_id:'demo-persona',persona_revision:'rev-new',channel:'qq',role:'assistant',text:'好呀今晚就看蓝鲸',ts:'2026-12-29T10:00:05+08:00'},
+  ];
+  await withHost(t,{seed,fixtures:rows,availableMessages:rows.length,
+    policy:{history_scope:'persona',include_facts:true},
+    direct:directConfig({toolBridge:'full',rememberCalls:false,shareWithChat:false,recentPairs:2}),
+    mockDelegation:async()=>'unused'},async(base)=>{
+      const api=directApi(base);assert.equal((await api.act('directStart',(await api.state()).revision)).status,200);
+      await api.wait(v=>v.direct?.phase==='running');
+      const pair=await(await api.pairing()).json(),client=await directClient(pair);
+      client.send({type:'start'});await client.wait(e=>e.kind==='ready');
+      seed.send('response.function_call_arguments.done',{items:[{call_id:'rev-1',name:'whalelife_recall_memory',arguments:'{"query":"蓝鲸"}'}]});
+      await client.wait(e=>e.kind==='tool'&&e.toolState==='completed');
+      await until(()=>seed.events('conversation.item.create').length===1);
+      const out=JSON.parse(seed.events('conversation.item.create')[0].items[0].content[0].text);
+      assert.equal(out.status,'completed');
+      assert.match(out.result,/新版本约好一起看蓝鲸/);
+      assert.ok(!out.result.includes('旧版本秘密暗号蓝鲸'));
       client.send({type:'stop'});assert.equal((await client.wait(e=>e.type==='ended')).closed,true);
     });
 });

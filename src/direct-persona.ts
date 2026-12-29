@@ -130,6 +130,15 @@ export function parseDirectConfig(raw:unknown):DirectConfig|null{
     ...(raw.profiles!==undefined?{profiles:parsePersonaProfiles(raw.profiles)}:{})};
 }
 
+export function latestPersonaRevision(rows:readonly Row[],sessionId:string,personaId:string):string|undefined{
+  if(!Array.isArray(rows))return undefined;
+  for(const row of rows.slice(-500).reverse()){
+    if(!object(row)||row.type!=='message')continue;
+    if(row.session!==sessionId||row.persona_id!==personaId)return undefined;
+    return clean(row.persona_revision,128)||undefined;
+  }
+  return undefined;
+}
 // Select adjacent stored user/assistant messages only from the current
 // contiguous revision of the explicitly bound session/persona. A discarded
 // message breaks adjacency; never stitch a web question to a QQ answer.
@@ -319,7 +328,8 @@ export class DirectPersonaPlan{
         if(info.policy.include_facts!==false){
           const facts=await this.readFactsSafe(active);
           sharedFacts=facts.sharedFacts;localFact=facts.localFact;
-          await this.context(active);
+          const afterFacts=await this.context(active);
+          if(afterFacts.policy.include_facts===false){sharedFacts=[];localFact='';}
         }
         if(cfg.recentPairs&&Number.isSafeInteger(info.available_messages)&&info.available_messages>=2){
           const rows=await this.readRecentRows(active,cfg.recentPairs,info.available_messages);
@@ -328,10 +338,12 @@ export class DirectPersonaPlan{
         }
         if(cfg.rememberCalls){
           await this.queue;active.throwIfAborted();
-          await this.context(active);
+          const afterQueue=await this.context(active);
+          if(afterQueue.policy.include_facts===false){sharedFacts=[];localFact='';}
           calls=notes((await this.ctx.memory.readDocument(cfg.sessionId,this.key)).data);
         }
-        await this.context(active);
+        const finalInfo=await this.context(active);
+        if(finalInfo.policy.include_facts===false){sharedFacts=[];localFact='';}
       }
       active.throwIfAborted();
       if(this.epoch!==epoch)return;

@@ -12,6 +12,10 @@
   - 收紧 `discoverQuickTools()` 过滤规则，剔除 `*_status`、`gallery_*`、`comfy_*`、`vision_*`、`voice_*`、`qq_*`、`pc_*`、`computer_*`、`screen_*`、`see_*` 等易诱导跳过主任务或脑补结果的陷阱工具，并优先采样高频只读内容工具。
   - `availableToolNames()`、`discoverQuickTools()` 与 `buildSeedTools()` 扫描上限由 256 提至 512，优先展示看屏、电脑控制、画图、QQ 等高频动作工具，并强化系统提示词对真实 `completed` 回执与如实转告失败原因的要求。
 - **验证与打包**：通过 `npm run check`、`npm test`、`npm run build`、`WHALELIFE_ROOT` 真实 WhaleLife `0.1.40` `npm run test:host` 及官方预览打包 `scripts/verify-package.mjs` 全量校验。
+- **独立复核安全加固（针对 `WC20V8K4` 报告）**：
+  - `safe` 模式权限上限：`whalelife_run_task` 在 `safe` 模式下要求 `sessions.isolatedContext === true`（缺失则 fail-closed）并强制传递 `context: { mode: 'isolated', tools: safeTools }`，阻断宿主单工具 `full` 覆盖（含默认 `remember_fact: 'full'`）与非只读插件工具；`whalelife_quick_tool` 透传 `transientContext: true` 并进一步收紧只读动词白名单。
+  - 邀请令牌诊断脱敏：`whale_call_invite` 返回 `token` 字段配合 `#token=` 链接（`receipt` 仍不含 `url` 与 `token`），触发 WhaleLife `0.1.40` `Diagnostics` 自动学习并全局脱敏为 `[REDACTED]`。
+  - 记忆召回版本与授权重核：`whalelife_recall_memory` 强制要求 `sessions.context` 可用，按 `history_scope` 限定最新 `persona_revision` 与 `persona_id`，并在 `search()` 返回前重新核对 `history_enabled` 与 `include_facts`（过滤 `cognition`/共享事实）；`DirectPersonaPlan.prepare()` 在读取事实后及最终返回前均重核 `include_facts`。
 
 ## 第二十四阶段 v0.19.2 · 精简项目说明与安装指引（聚焦浏览器/手机 PWA 直连当前实现）
 

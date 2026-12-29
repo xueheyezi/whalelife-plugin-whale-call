@@ -572,8 +572,8 @@ test('invitation start respects mismatch, abort and concurrent callers without p
 test('tool bridge gate, ask/full execution, sanitization, realistic prompts and no recursive tools',async()=>{
   const {DirectToolBridge,availableToolNames,buildSeedTools,sanitizeToolOutput}=await import('../src/direct-tools.ts');
   const ac=new AbortController(),tools={list:()=>['whale_call_invite','whalelife_run_task','bad:name','mock_clock','mock_clock',
-    ...Array.from({length:32},(_,i)=>'tool_'+i)].map(name=>({type:'function',function:{name,description:sentinel,parameters:{junk:sentinel}}}))};
-  const received=[];const sessions={enqueueTransient:async input=>{received.push(input);return '合成任务完成';}};
+    ...Array.from({length:32},(_,i)=>'tool_'+i),'mock_weather'].map(name=>({type:'function',function:{name,description:sentinel,parameters:{junk:sentinel}}}))};
+  const received=[];const sessions={isolatedContext:true,enqueueTransient:async input=>{received.push(input);return '合成任务完成';}};
   const ctx={signal:ac.signal,tools,sessions};
   const names=availableToolNames(ctx);assert.equal(names.length,24);assert.equal(names[0],'mock_clock');
   noLeak(buildSeedTools(names),sentinel,'whale_call_invite','bad:name');assert.deepEqual(availableToolNames({...ctx,tools:{list(){throw Error();}}}),[]);
@@ -603,7 +603,8 @@ test('tool bridge gate, ask/full execution, sanitization, realistic prompts and 
     const statusBad=JSON.parse((await call.onToolCalls([{callId:'s4',name:'whalelife_task_status',arguments:'{"taskId":"bad"}'}],ac.signal))[0].output);
     assert.equal(statusBad.status,'failed');
     const input=received.at(-1);assert.equal(input.permission,mode==='full'?'full':'ask');assert.equal(input.sessionId,sessionId);assert.equal(input.persona,personaId);
-    assert.equal(Object.hasOwn(input,'context'),false);assert.equal(Object.hasOwn(input,'task'),false);
+    if(mode==='safe'){assert.deepEqual(input.context,{mode:'isolated',tools:['mock_weather']});assert.equal(Object.hasOwn(input,'task'),false);}
+    else{assert.equal(Object.hasOwn(input,'context'),false);assert.equal(Object.hasOwn(input,'task'),false);}
     assert.equal(await input.beforeRun(),true);b.close();
   }
   assert.equal(received.length,10);
@@ -647,9 +648,9 @@ test('tool bridge scopes task status per call; background survives hangup, reloa
 test('tool bridge deadlines, revocation and ignored cancellation never open a spare slot',async()=>{
   const {DirectToolBridge}=await import('../src/direct-tools.ts');
   const ac=new AbortController();let allow=false,resolve;const signals=[];
-  const sessions={enqueueTransient:input=>{
+  const sessions={isolatedContext:true,enqueueTransient:input=>{
     signals.push(input.signal);return new Promise(r=>resolve=r);}};
-  const ctx={signal:ac.signal,tools:{list:()=>[{type:'function',function:{name:'mock_clock'}}]},sessions};
+  const ctx={signal:ac.signal,tools:{list:()=>[{type:'function',function:{name:'mock_weather'}}]},sessions};
   const b=new DirectToolBridge({ctx,config:config({toolBridge:'safe'}),verify:async()=>allow,
     maxConcurrent:1,taskTimeoutMs:25,backgroundGraceMs:1});const prepared=b.prepareCall();
   const run=async(name,args)=>JSON.parse((await prepared.onToolCalls([{callId:'k',name,arguments:JSON.stringify(args)}],ac.signal))[0].output);
@@ -662,17 +663,29 @@ test('tool bridge deadlines, revocation and ignored cancellation never open a sp
 
 test('bounded ring evicts old receipts across calls; permission ceiling rejects unsafe mock actions under ask',async()=>{
   const {DirectToolBridge}=await import('../src/direct-tools.ts');
-  const ctrl=new AbortController();let applied=0;const sessions={
+  const ctrl=new AbortController();let applied=0;const seenInputs=[];const sessions={
+    isolatedContext:true,
     enqueueTransient:async input=>{
+      seenInputs.push(input);
       assert.equal(await input.beforeRun(),true);
-      if(input.text.includes('切换模拟标记')){if(input.permission!=='full')throw Error('fixture permission required');applied++;}
+      if(input.text.includes('切换模拟标记')){if(input.permission!=='full'||input.context)throw Error('fixture permission required');applied++;}
       return '已完成模拟操作';
     }};
-  const ctx={signal:ctrl.signal,tools:{list:()=>[{type:'function',function:{name:'mock_flag'}}]},sessions};
+  const ctx={signal:ctrl.signal,tools:{list:()=>[{type:'function',function:{name:'mock_flag'}},{type:'function',function:{name:'mock_weather'}}]},sessions};
   const make=mode=>new DirectToolBridge({ctx,config:config({toolBridge:mode}),verify:async()=>true});
   const ask=async(call,name,args)=>JSON.parse((await call.onToolCalls([{callId:'i',name,arguments:JSON.stringify(args)}],ctrl.signal))[0].output);
-  const safe=make('safe');assert.equal((await ask(safe.prepareCall(),'whalelife_run_task',{task:'切换模拟标记'})).status,'failed');
+  const safe=make('safe');
+  const safeCall=safe.prepareCall();
+  assert.ok(!safeCall.tools[0].description.includes('mock_flag'));
+  assert.ok(safeCall.tools[0].description.includes('mock_weather'));
+  assert.equal((await ask(safeCall,'whalelife_run_task',{task:'切换模拟标记'})).status,'failed');
+  assert.deepEqual(seenInputs[0].context,{mode:'isolated',tools:['mock_weather']});
+  assert.equal(seenInputs[0].permission,'ask');
   assert.equal(applied,0);safe.close();
+  // Without host isolatedContext support, safe mode must fail closed.
+  const noIso=new DirectToolBridge({ctx:{...ctx,sessions:{enqueueTransient:sessions.enqueueTransient}},config:config({toolBridge:'safe'}),verify:async()=>true});
+  assert.equal((await ask(noIso.prepareCall(),'whalelife_run_task',{task:'查天气'})).status,'unavailable');
+  noIso.close();
   const b=make('full'),old=b.prepareCall();const first=await ask(old,'whalelife_run_task',{task:'切换模拟标记'});
   assert.equal(first.status,'completed');assert.equal(applied,1);
   for(let i=0;i<8;i++)assert.equal((await ask(b.prepareCall(),'whalelife_run_task',{task:'读取模拟时钟'})).status,'completed');
@@ -693,20 +706,23 @@ test('quick read-only tool bridge discovers safe 0/1-param tools, bypasses sessi
     {type:'function',function:{name:'autonomy_status',description:'内部',parameters:{type:'object',properties:{},required:[]}}},
     {type:'function',function:{name:'see_now',description:'识图',parameters:{type:'object',properties:{},required:[]}}},
     {type:'function',function:{name:'multi_search',description:'双参',parameters:{type:'object',properties:{a:{type:'string'},b:{type:'string'}},required:['a','b']}}},
+    {type:'function',function:{name:'admin_info',description:'过宽info',parameters:{type:'object',properties:{},required:[]}}},
+    {type:'function',function:{name:'account_sessions',description:'过宽sessions',parameters:{type:'object',properties:{},required:[]}}},
+    {type:'function',function:{name:'pond_pending',description:'过宽pending',parameters:{type:'object',properties:{},required:[]}}},
   ];
   const ctx={
     signal:ctrl.signal,
     tools:{
       list:()=>toolDefs,
       call:async(name,args,session)=>{
-        directCalls.push({name,args,permission:session.permission,channel:session.channel});
+        directCalls.push({name,args,permission:session.permission,channel:session.channel,transientContext:session.transientContext});
         if(name==='mood_weather')return {ok:true,result:{ok:true,result:'上海阴天 10 度，微风。'}};
         if(name==='search_web')return {ok:true,result:'x'.repeat(17000)+'Bearer secret-after-16k'};
         if(name==='bilibili_browse')return {ok:true,result:{items:[{title:'模拟视频'}]}};
         return {ok:false,result:'denied'};
       },
     },
-    sessions:{enqueueTransient:()=>new Promise(r=>{releaseSlow=r;})},
+    sessions:{isolatedContext:true,enqueueTransient:()=>new Promise(r=>{releaseSlow=r;})},
   };
   const discovered=discoverQuickTools(ctx);
   assert.deepEqual(discovered.map(d=>[d.name,d.queryParam??'',d.required]),[
@@ -720,7 +736,7 @@ test('quick read-only tool bridge discovers safe 0/1-param tools, bypasses sessi
   assert.equal((await ask('whalelife_run_task',{task:'后台耗时画图',background:'true'})).status,'running');
   const weather=await ask('whalelife_quick_tool',{tool:'mood_weather',query:null});
   assert.equal(weather.status,'completed');assert.equal(weather.result,'上海阴天 10 度，微风。');
-  assert.equal(directCalls[0].permission,'ask');assert.equal(directCalls[0].channel,'plugin');assert.deepEqual(directCalls[0].args,{});
+  assert.equal(directCalls[0].permission,'ask');assert.equal(directCalls[0].channel,'plugin');assert.equal(directCalls[0].transientContext,true);assert.deepEqual(directCalls[0].args,{});
   // Required query check & full-string secret scan past 16KB prefix.
   assert.equal((await ask('whalelife_quick_tool',{tool:'search_web'})).status,'failed');
   const leaked=await ask('whalelife_quick_tool',{tool:'search_web',query:'新闻'});
@@ -806,6 +822,18 @@ test('enhanced chat memory paginates past 100 rows, merges consecutive assistant
   assert.equal(factReads,0);assert.equal(localReads,0);assert.equal(f.plan.status().facts,0);
   assert.ok(!Object.hasOwn(JSON.parse(noFacts.instructions.split('\n').at(-1)),'长期事实'));
 
+  // Mid-prepare revocation of include_facts must strip already-read facts before returning.
+  let ctxCount=0;
+  f.ctx.sessions.context=async id=>{
+    ctxCount++;
+    return {id,persona:matchName,policy:{history_enabled:true,include_facts:ctxCount<=1},available_messages:allRows.length};
+  };
+  const revokedFacts=await f.prepare();
+  assert.equal(f.plan.status().facts,0);
+  const revokedPayload=JSON.parse(revokedFacts.instructions.split('\n').at(-1));
+  assert.ok(!Object.hasOwn(revokedPayload,'长期事实'));
+  assert.ok(!Object.hasOwn(revokedPayload,'会话印象'));
+
   // Zero-memory opt-out must not touch any memory API.
   let anyMemory=0;
   const zero=personaFixture({recentPairs:0,rememberCalls:false});
@@ -852,6 +880,63 @@ test('whalelife_recall_memory requires memory opt-in, filters secrets, and check
   assert.equal((await ask({query:'拉面'})).status,'unavailable');
   assert.equal(searchCalls,1);
   on.close();
+
+  // Revision scoping, cross-persona filtering, and post-search history/facts revocation.
+  let postFlipHistory=false,postFlipFacts=false,ctxCalls=0,dynHistory=true,dynIncludeFacts=true;
+  const revCtx={
+    signal:ctrl.signal,
+    tools:{list:()=>[{type:'function',function:{name:'mock_clock'}}]},
+    sessions:{
+      enqueueTransient:async()=>'ok',
+      context:async id=>{
+        ctxCalls++;
+        if(ctxCalls===2&&postFlipHistory)dynHistory=false;
+        if(ctxCalls===2&&postFlipFacts)dynIncludeFacts=false;
+        return {id,persona:matchName,policy:{history_enabled:dynHistory,include_facts:dynIncludeFacts,history_scope:'persona'},available_messages:10};
+      },
+    },
+    memory:{
+      readSession:async()=>[row('user','最新消息',{id:'m-new',persona_revision:'rev-2'})],
+      search:async()=>({items:[
+        {text:'当前版本拉面回忆',persona_revision:'rev-2',kind:'episode'},
+        {text:'旧版本隐藏回忆',persona_revision:'rev-1',kind:'episode'},
+        {text:'别人格回忆',persona_id:'other-persona',persona_revision:'rev-2',kind:'episode'},
+        {text:'无版本经历回忆',kind:'episode'},
+        {text:'已排除回忆',context_excluded:true,kind:'episode'},
+        {text:'已撤回回忆',reverted_at:'2026-12-29T00:00:00Z',kind:'episode'},
+        {text:'认知事实回忆',kind:'cognition'},
+        {text:'共享空间回忆',kind:'episode',shared_space:'shared'},
+      ],trace:{}}),
+    },
+  };
+  const revBridge=new DirectToolBridge({ctx:revCtx,config:config({toolBridge:'full',recentPairs:5,rememberCalls:false}),verify:async()=>true});
+  const revCall=revBridge.prepareCall();
+  const askRev=async q=>JSON.parse((await revCall.onToolCalls([{callId:'r2',name:'whalelife_recall_memory',arguments:JSON.stringify({query:q})}],ctrl.signal))[0].output);
+  const scoped=await askRev('回忆');
+  assert.equal(scoped.status,'completed');
+  assert.match(scoped.result,/当前版本拉面回忆/);
+  assert.match(scoped.result,/无版本经历回忆/);
+  assert.match(scoped.result,/认知事实回忆/);
+  assert.match(scoped.result,/共享空间回忆/);
+  for(const hidden of ['旧版本隐藏回忆','别人格回忆','已排除回忆','已撤回回忆'])assert.ok(!scoped.result.includes(hidden),hidden);
+
+  // Flip include_facts to false after search(): cognitions and shared_space must be dropped.
+  ctxCalls=0;postFlipFacts=true;dynIncludeFacts=true;dynHistory=true;
+  const noFactRes=await askRev('回忆');
+  assert.equal(noFactRes.status,'completed');
+  assert.match(noFactRes.result,/当前版本拉面回忆/);
+  assert.ok(!noFactRes.result.includes('认知事实回忆'));
+  assert.ok(!noFactRes.result.includes('共享空间回忆'));
+
+  // Flip history_enabled to false after search(): must fail closed with unavailable.
+  ctxCalls=0;postFlipFacts=false;postFlipHistory=true;dynIncludeFacts=true;dynHistory=true;
+  assert.equal((await askRev('回忆')).status,'unavailable');
+  revBridge.close();
+
+  // Without sessions.context, whalelife_recall_memory must not be exposed.
+  const noCtxBridge=new DirectToolBridge({ctx:{...baseCtx,sessions:{enqueueTransient:async()=>'ok'}},config:config({toolBridge:'full',recentPairs:5,rememberCalls:false}),verify:async()=>true});
+  assert.ok(!noCtxBridge.prepareCall().tools.some(t=>t.name==='whalelife_recall_memory'));
+  noCtxBridge.close();
 });
 
 test('tool bridge classifies safe failure categories without leaking raw errors and warns when queued behind another task',async()=>{

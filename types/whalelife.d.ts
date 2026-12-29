@@ -38,6 +38,7 @@ export interface VoiceTransientInput {
   sessionId?:string; persona?:string; text:string; permission?:'off'|'ask'|'full';
   origin?:{platform?:string;action?:string}; signal?:AbortSignal;
   beforeRun?:()=>boolean|Promise<boolean>;
+  context?:{mode:'isolated';tools?:readonly string[]};
 }
 export interface Context {
   readonly signal: AbortSignal;
@@ -48,11 +49,12 @@ export interface Context {
   effect<T extends () => void>(setup: () => T): T;
   personas: { list(): { id: string; name: string }[] };
   sessions: {
+    readonly isolatedContext?:true;
     enqueueTransient?(input:VoiceTransientInput & {priority?:number;key?:string}):Promise<string>;
     runTransient?(input:VoiceTransientInput):Promise<string>;
     appendContext?(input: SessionBackgroundInput): Promise<SessionBackgroundReceipt>;
     list(): Promise<{ id: string; name?: string }[]>;
-    context(id:string, persona:string):Promise<{id:string;persona:string;policy:{history_enabled:boolean;include_facts?:boolean};available_messages:number}>;
+    context(id:string, persona:string):Promise<{id:string;persona:string;policy:{history_enabled:boolean;include_facts?:boolean;history_scope?:'persona'|'session'};available_messages:number}>;
   };
   memory: {
     readSession(id:string,limit?:number,beforeId?:string):Promise<Record<string,unknown>[]>;

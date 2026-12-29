@@ -16,7 +16,7 @@ export const directActions=['directStart','directStop'] as const;
 export type DirectAction=typeof directActions[number];
 type Phase='idle'|'starting'|'running'|'connected'|'calling'|'ending'|'failed'|'mismatch';
 type Server=Pick<DirectServer,'start'|'close'|'issueInvite'>;
-export type InviteResult={ok:true;url:string;kind:'mobile'|'local';expiresInSec:number;autoStarted:boolean}|
+export type InviteResult={ok:true;url:string;token:string;kind:'mobile'|'local';expiresInSec:number;autoStarted:boolean}|
   {ok:false;reason:'disabled'|'closed'|'ending'|'busy'|'mismatch'|'failed'};
 type Pairing={localUrl:string;mobileUrl?:string;token:string};
 type Result={reason:string;closed:boolean;metrics?:Partial<DirectMetrics>};
@@ -196,7 +196,7 @@ export class DirectHost{
       const pair=checkedPairing({url:info.localUrl,publicUrl:info.mobileUrl,port:this.port,token:info.token},this.config);
       this.inviteExpiresAt=info.expiresAt;this.called=false;
       this.armAutoTimer(info.expiresAt-Date.now());
-      return {ok:true,url:(pair.mobileUrl??pair.localUrl)+'#token='+pair.token,kind:pair.mobileUrl?'mobile':'local',
+      return {ok:true,url:(pair.mobileUrl??pair.localUrl)+'#token='+pair.token,token:pair.token,kind:pair.mobileUrl?'mobile':'local',
         expiresInSec:Math.ceil((info.expiresAt-Date.now())/1000),autoStarted:this.autoStarted};
     }catch{return this.inviteFailure(signal)??{ok:false,reason:'failed'};}
     finally{this.inviting=false;}
