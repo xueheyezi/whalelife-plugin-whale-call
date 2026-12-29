@@ -345,7 +345,7 @@ async function finishTrial(child, ready) {
 }
 
 const opts = parseArgs(process.argv.slice(2));
-const workBase = await mkdtemp(join(tmpdir(), 'whale-call-selftest-'));
+const workBase = await realpath(await mkdtemp(join(await realpath(tmpdir()), 'whale-call-selftest-')));
 const trialsDir = join(opts.whalelife, '.artifacts', 'community-trials');
 const trialScript = join(opts.whalelife, 'tools', 'trial-community-package.mjs');
 const report = {
