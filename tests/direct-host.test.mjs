@@ -786,17 +786,18 @@ test('quick read-only tool bridge discovers safe 0/1-param tools, bypasses sessi
 
 test('enhanced chat memory paginates past 100 rows, merges consecutive assistant bubbles, clips safely, and injects facts/clock',async()=>{
   const {formatLocalClock,formatRelativeTime}=await import('../src/direct-persona.ts');
-  const now=new Date('2026-12-29T18:30:00+08:00').getTime();
+  const localIso=(y,m,d,hh,mm,ss=0)=>new Date(y,m-1,d,hh,mm,ss).toISOString();
+  const now=new Date(2026,11,29,18,30,0).getTime();
   assert.match(formatLocalClock(now),/^2026-12-29 18:30 星期二$/);
-  assert.equal(formatRelativeTime('2026-12-29T10:15:00+08:00',now),'今天 10:15');
-  assert.equal(formatRelativeTime('2026-12-28T23:05:00+08:00',now),'昨天 23:05');
-  assert.equal(formatRelativeTime('2026-12-20T09:00:00+08:00',now),'12-20 09:00');
+  assert.equal(formatRelativeTime(localIso(2026,12,29,10,15),now),'今天 10:15');
+  assert.equal(formatRelativeTime(localIso(2026,12,28,23,5),now),'昨天 23:05');
+  assert.equal(formatRelativeTime(localIso(2026,12,20,9,0),now),'12-20 09:00');
   assert.equal(formatRelativeTime('bad-date',now),'');
 
   const merged=recentDirectChats([
-    row('user','下午聊什么呀',{id:'u1',channel:'qq',ts:'2026-12-29T14:00:00+08:00'}),
-    row('assistant','先去喝奶茶，',{id:'a1',channel:'qq',ts:'2026-12-29T14:00:05+08:00'}),
-    row('assistant','再去看晚霞吧！',{id:'a2',channel:'qq',ts:'2026-12-29T14:00:08+08:00'}),
+    row('user','下午聊什么呀',{id:'u1',channel:'qq',ts:localIso(2026,12,29,14,0,0)}),
+    row('assistant','先去喝奶茶，',{id:'a1',channel:'qq',ts:localIso(2026,12,29,14,0,5)}),
+    row('assistant','再去看晚霞吧！',{id:'a2',channel:'qq',ts:localIso(2026,12,29,14,0,8)}),
   ],sessionId,personaId,5,10,now);
   assert.equal(merged.length,1);
   assert.equal(merged[0].assistant,'先去喝奶茶， 再去看晚霞吧！');
