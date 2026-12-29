@@ -367,3 +367,16 @@ test('optional private chat invite: settings migration, validation and scoped to
   await f.close();assert.equal(f.tools.size,0);assert.equal(f.calls.registered,f.calls.unregistered);
   assert.equal(f.seed.sessions.length,0);
 });
+
+test('tool settings default off, require exact mode, persist and expose configured versus available distinctly',async t=>{
+  const f=await fixture(t);let view=await f.view();assert.equal(view.direct.toolBridge,'off');
+  for(const invalid of ['SAFE',true,null,{},'enabled']){
+    await rejected(await f.save(settings(view.revision,{toolBridge:invalid,voiceKey:f.seed.key,webSearch:{enabled:false,type:'web_custom_api'}})),400);
+  }
+  for(const mode of ['safe','full','off']){
+    const result=await accepted(await f.save(settings(view.revision,{toolBridge:mode,voiceKey:f.seed.key,webSearch:{enabled:false,type:'web_custom_api'}})));
+    assert.equal(result.state.direct.toolBridge,mode);assert.equal(result.state.direct.toolBridgeAvailable,false);
+    assert.equal((await f.readConfig('direct.json')).toolBridge,mode);
+    view=await f.view();assert.equal(view.direct.toolBridge,mode);
+  }
+});

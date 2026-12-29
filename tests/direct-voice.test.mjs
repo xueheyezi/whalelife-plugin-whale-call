@@ -490,3 +490,45 @@ test('explicit publicOrigin consent advertises only the approved HTTPS URL and s
   secretFree([server.status(),reports],[marker,seed.key]);assert.equal(seed.sessions.length,0);
   pipe.write('stop');await running;assert.equal(reports.at(-1).closed,true);pipe.destroy();
 });
+
+test('function calling: flat tools, 1 aggregated frame per batch, streaming audio and bounded generic events',async t=>{
+  const {buildSeedTools}=await import('../src/direct-tools.ts');
+  const tools=buildSeedTools(['mock_paint']);let release,seen;const promise=new Promise(r=>release=r);
+  const f=await sessionFixture(t,{tools,onToolCalls:async(items,sig)=>{seen=items;assert.equal(sig.aborted,false);await promise;
+    return items.map((i,n)=>({callId:i.callId,output:n?'token: synthetic-secret-marker':'{"status":"completed","result":"合成完成"}'}));}});
+  assert.deepEqual(f.input[0].session.tools,tools);
+  const item=(call_id,extra={})=>({call_id,name:'whalelife_run_task',...extra});
+  f.send('response.function_call_arguments.done',{items:[null,item(''),item('a'),item('a'),item('bad',{arguments:42}),
+    item('bad2',{arguments:'s'.repeat(8193)}),item('b',{id:'id',arguments:'{'})]});
+  await until(()=>!!seen);assert.deepEqual(seen.map(i=>[i.id,i.callId,i.arguments]),[['','a','{}'],['id','b','{']]);
+  f.output('started',1);f.output('delta',1,audio(pcm(7)));await until(()=>f.frames.length===1);assert.equal(f.voice.sendAudio(pcm(3)),true);
+  release();await until(()=>f.input.some(m=>m.type==='conversation.item.create'));
+  const frames=f.input.filter(m=>m.type==='conversation.item.create');assert.equal(frames.length,1);
+  assert.deepEqual(frames[0].items,[{call_id:'a',role:'tool',content:[{type:'input_text',text:'{"status":"completed","result":"合成完成"}'}]},
+    {call_id:'b',role:'tool',content:[{type:'input_text',text:'[敏感信息已隐藏]'}]}]);
+  assert.ok(!f.input.some(m=>m.type==='response.create'));assert.deepEqual(f.events.filter(e=>e.kind==='tool').map(e=>e.toolState),['running','completed']);
+  for(const e of f.events.filter(e=>e.kind==='tool'))assert.deepEqual(Object.keys(e).sort(),['kind','toolState','turnId']);
+  f.send('response.function_call_arguments.done',{items:[item('a'),item('b')]});f.send('input_audio_buffer.committed');
+  await until(()=>f.events.some(e=>e.kind==='committed'));assert.equal(f.input.filter(m=>m.type==='conversation.item.create').length,1);await f.stop();
+});
+test('function calling: disabled, thrown, missing and invalid results never echo private errors or auto-resume frames',async t=>{
+  for(const onToolCalls of [undefined,async()=>{throw Error(marker);},async()=>[],async()=>[{callId:'other',output:marker}]]){
+    const f=await sessionFixture(t,{onToolCalls});
+    assert.ok(!Object.hasOwn(f.input[0].session,'tools'));
+    f.send('response.function_call_arguments.done',{items:[{call_id:'one',name:'example'}]});
+    await until(()=>f.input.some(e=>e.type==='conversation.item.create'));
+    const out=f.input.find(e=>e.type==='conversation.item.create');assert.equal(JSON.parse(out.items[0].content[0].text).status,'failed');
+    assert.equal(out.items[0].call_id,'one');assert.equal(f.events.at(-1).toolState,'failed');
+    secretFree([out,f.events],[marker]);assert.equal(await f.stop(),true);
+  }
+  const f=await sessionFixture(t,{tools:[]});assert.equal(Object.hasOwn(f.input[0].session,'tools'),false);
+  f.send('response.function_call_arguments.done',{error:{message:marker}});await until(()=>!f.voice.status().active);
+  assert.equal(f.voice.status().issue,'service');await f.voice.whenClosed();
+});
+test('function calling: hangup aborts waiter and drops a late tool result',async t=>{
+  let release,signal;
+  const f=await sessionFixture(t,{onToolCalls:async(items,s)=>{signal=s;await new Promise(r=>release=r);return [{callId:items[0].callId,output:marker}];}});
+  f.send('response.function_call_arguments.done',{items:[{call_id:'one',name:'example'}]});
+  await until(()=>!!release);assert.equal(await f.stop(),true);assert.equal(signal.aborted,true);release();await delay(5);
+  assert.equal(f.input.some(e=>e.type==='conversation.item.create'),false);
+});

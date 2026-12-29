@@ -8,8 +8,8 @@ import {join,relative,isAbsolute} from 'node:path';
 import {randomBytes,timingSafeEqual} from 'node:crypto';
 import WebSocket,{WebSocketServer,type RawData} from 'ws';
 import {defaults,delivery,type Delivery} from './delivery.ts';
-import type {SeedOptions} from './seed.ts';
-import {DirectSession,type DirectEvent,type DirectMetrics} from './direct-session.ts';
+import type {SeedOptions,SeedTool} from './seed.ts';
+import {DirectSession,type DirectEvent,type DirectMetrics,type DirectSessionOptions} from './direct-session.ts';
 import type {Pair} from './persona.ts';
 
 export type EotMode='server'|'client';
@@ -17,7 +17,7 @@ export type DirectStatus={
   phase:'connected'|'calling'|'idle'|'ended';
   reason?:string; closed?:boolean; metrics?:DirectMetrics;
 };
-export type PreparedDirect={instructions?:string;remember?:(pair:Pair)=>void;finish?:()=>Promise<void>|void;delivery?:Delivery};
+export type PreparedDirect={tools?:readonly SeedTool[];onToolCalls?:DirectSessionOptions['onToolCalls'];instructions?:string;remember?:(pair:Pair)=>void;finish?:()=>Promise<void>|void;delivery?:Delivery};
 type Packet=Record<string,unknown>;
 type Asset='index.html'|'app.js'|'worklet.js'|'styles.css'|'manifest.webmanifest'|'icon.svg'|'icon-192.png'|'icon-512.png'|'apple-touch-icon.png'|'day.webp'|'night.webp'|'face.js'|'viseme.js';
 export type DirectServerOptions={
@@ -317,11 +317,14 @@ export class DirectServer {
       if(job.signal.aborted||client.finishing||this.closing||this.active!==client)return;
       if(!prepared || (prepared.instructions!==undefined&&typeof prepared.instructions!=='string')||
          (prepared.remember!==undefined&&typeof prepared.remember!=='function')||
-         (prepared.finish!==undefined&&typeof prepared.finish!=='function')){
+         (prepared.finish!==undefined&&typeof prepared.finish!=='function')||
+         (prepared.tools!==undefined&&(!Array.isArray(prepared.tools)||typeof prepared.onToolCalls!=='function'))||
+         (prepared.onToolCalls!==undefined&&(!Array.isArray(prepared.tools)||typeof prepared.onToolCalls!=='function'))){
         this.deny(client,'persona');return;
       }
       const model=prepared.delivery===undefined?this.opts.model:{...this.opts.model,delivery:delivery(prepared.delivery)};
-      client.session=new DirectSession({model,instructions:prepared.instructions,remember:prepared.remember,
+      client.session=new DirectSession({tools:prepared.tools,onToolCalls:prepared.onToolCalls,model,
+        instructions:prepared.instructions,remember:prepared.remember,
         onEvent:event=>this.event(client,event),onAudio:(id,pcm)=>this.audio(client,id,pcm)});
       client.onFinish=prepared.finish;
       client.session.start();

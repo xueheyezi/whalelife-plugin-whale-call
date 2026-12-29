@@ -1,5 +1,12 @@
 # 鲸语开发记录
 
+## 第十九阶段 v0.18.0 · 设置页官方入口与通话调用 WhaleLife 其他插件
+
+- **设置页官方链接与代理命令指引**：在 `page.html` 的 02/03/05 分组补齐 13 个已核验 `200 OK` 的官网入口（`target="_blank" rel="noopener noreferrer"`，涵盖豆包密钥、Seeduplex 3.0 文档、计费、2.0/3.0 音色与复刻、融合信息搜索、Tailscale / Cloudflare Tunnel 下载与文档），新增可折叠手机代理命令参考，随 `#setupPort` 动态更新且 320px/360px 零横向溢出。
+- **通话中调用 WhaleLife 其他插件**：在 `src/seed.ts`、`src/direct-session.ts`、`src/direct-tools.ts` 落地 Seeduplex 3.0 原生 Function Calling（`session.tools`、`response.function_call_arguments.done`、`conversation.item.create` `role=tool` 聚合回传，不阻塞音频流、不发送多余 `response.create`）；默认关闭（`toolBridge: 'off'`），支持 `safe`（`ask` 权限）与 `full`（`full` 权限）两档。
+- **主控审查与 0.1.40 实宿主契约修正**：审查 Dot 交付（`task-88a7f6a1ec88f5914b17239ff4a720bb` / `WC18L7T2`）并结合对 WhaleLife `0.1.40` `core/session.ts`、`core/tools.ts`、`core/permission.ts`、`plugins/qq/main.js`、`plugins/comfyui/index.ts` 的源码核对，完成四项关键修正：将 `DirectToolBridge` 正式接入 `ctx.sessions.enqueueTransient`（旧宿主自动降级不可用）；移除会导致 built-in 工具抛错并丢失会话记忆/阻断 `qq_send_gallery` 的 `isolated` / `task` 包装；修复任务入参校验误伤正常数字、空格与比例文本的问题；允许绑定私聊一次性邀请通话在用户显式启用 `toolBridge` 时正常委派插件。
+- **双版本全量验收与商店打包**：在 Node `v26.13.0` 与 `v24.24.0` 上针对真实 WhaleLife `0.1.40` 通过全部自动化回归（含真实宿主类型检查、端到端直连工具委派、320/360px Chrome 面板、Python 面板与上游 Windows 媒体桥测试），通过官方打包脚本生成 `whale-call-0.18.0.wlpkg.gz` 并无损升级本地插件目录。真实云端 Function Calling 与 QQ/ComfyUI 联动待真人通话实测。
+
 ## 第十八阶段 v0.17.0 · 手机入口与一次性聊天邀请
 
 - 手机 HTTPS 通话页可通过设置页按需配对打开；回环站点开新标签，远程站点直接跳转当前标签。

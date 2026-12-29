@@ -358,6 +358,11 @@ if(typeof window!=='undefined')(()=>{
     }
     if(!callActive||ending||turn<minTurn)return;
     switch(message.kind){
+      case 'tool':
+        if(message.toolState==='running')ui.hint.textContent='正在协调 WhaleLife 后台任务。';
+        else if(!playing&&!serverSpeaking&&message.toolState==='completed')ui.hint.textContent='后台状态已返回，等待语音回复。';
+        else if(!playing&&!serverSpeaking&&message.toolState==='failed')ui.hint.textContent='后台任务未能完成。';
+        break;
       case 'committed':
         if(!safeMs(message.metrics?.lastCommitAckMs)&&commitAt!==null)showTiming('commitAck',Math.round(performance.now()-commitAt));
         break;

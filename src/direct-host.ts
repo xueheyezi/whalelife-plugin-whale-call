@@ -9,6 +9,7 @@ import {defaults,delivery,type Delivery} from './delivery.ts';
 import {supportsMusic,type SeedOptions} from './seed.ts';
 import {createDirectServer,type DirectServerOptions,type DirectStatus,type DirectServer} from './direct-server.ts';
 import {DirectPersonaPlan,type DirectConfig} from './direct-persona.ts';
+import {DirectToolBridge} from './direct-tools.ts';
 import type {DirectMetrics} from './direct-session.ts';
 
 export const directActions=['directStart','directStop'] as const;
@@ -71,6 +72,7 @@ export class DirectHost{
   private opts:DirectHostOptions;
   private config:DirectConfig;
   private persona:DirectPersonaPlan;
+  private toolBridge:DirectToolBridge;
   private baseDelivery:Delivery;
   private activeDelivery?:Delivery;
   private revision=randomUUID();
@@ -100,6 +102,17 @@ export class DirectHost{
     this.config={...options.config};this.port=this.config.port;
     this.baseDelivery=delivery(options.model.delivery??defaults);
     this.persona=new DirectPersonaPlan(options.ctx,this.config);
+    this.toolBridge=new DirectToolBridge({ctx:options.ctx,config:this.config,
+      verify:async signal=>{
+        const c=this.config;if(!await this.persona.resolveName(signal)||signal.aborted)return false;
+        const ids=await options.ctx.sessions.list();if(signal.aborted||ids.filter(s=>s.id===c.sessionId).length!==1)return false;
+        const bound=await options.ctx.sessions.context(c.sessionId,c.personaId);
+        const list=await options.ctx.personas.list();
+        return !signal.aborted&&bound.id===c.sessionId&&bound.persona===c.matchName&&
+          list.filter(p=>p.name===c.matchName||p.id===c.personaId).length===1&&
+          list.some(p=>p.id===c.personaId&&p.name===c.matchName);
+      }});
+
   }
   status(){
     const actions:DirectAction[]=this.closed||this.opts.ctx.signal.aborted||this.phase==='ending'?[]:
@@ -107,7 +120,7 @@ export class DirectHost{
     const message=messages[this.phase]+(!this.lastClosed&&this.phase!=='starting'?' 上次云端关闭未确认，请核对服务用量。':'');
     return {phase:'direct' as const,revision:this.revision,actions,message,direct:{phase:this.phase,
       port:this.port,maxSeconds:this.config.maxSeconds,hasRemote:!!this.config.publicOrigin,
-      allowChatInvite:this.config.allowChatInvite,expressiveness:this.config.expressiveness,eotMode:this.config.eotMode,bargeIn:this.config.bargeIn,persona:this.persona.status(),
+      toolBridge:this.config.toolBridge,toolBridgeAvailable:this.toolBridge.available,allowChatInvite:this.config.allowChatInvite,expressiveness:this.config.expressiveness,eotMode:this.config.eotMode,bargeIn:this.config.bargeIn,persona:this.persona.status(),
       features:{strictAudit:this.opts.model.strictAudit!==false,enableMusic:Boolean(this.opts.model.enableMusic),
         musicEffective:Boolean(this.opts.model.enableMusic&&supportsMusic(this.opts.model.voice,
           (this.activeDelivery??this.baseDelivery).tone,this.opts.model.ttsModel)),
@@ -220,7 +233,7 @@ export class DirectHost{
               const call=AbortSignal.any([signal,active]);
               const prepared=await this.persona.prepare(call);
               if(!prepared||call.aborted)return;
-              return {...prepared,delivery:{...selected}};
+              return {...prepared,...this.toolBridge.prepareCall(),delivery:{...selected}};
             },
             onStatus:status=>this.report(job,status),
           });
@@ -253,7 +266,7 @@ export class DirectHost{
     return closed;
   }
   async close():Promise<boolean>{
-    this.closed=true;this.clearAutoTimer();this.pair=undefined;
+    this.closed=true;this.toolBridge.close();this.clearAutoTimer();this.pair=undefined;
     if(this.job){this.phase='ending';this.job.abort();}
     return await (this.done??Promise.resolve(this.lastClosed));
   }

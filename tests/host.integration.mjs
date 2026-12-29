@@ -147,6 +147,8 @@ async function withHost(t, bridge, verify) {
     const {Memory}=await fromHost('memory');
     const {MemoryEngine}=await fromHost('memory-engine');
     const {Tools}=await fromHost('tools'),tools=new Tools(logger);
+    if(bridge?.mockDelegation)tools.register({name:'fixture_clock',owner:'fixture-owner',description:'private fixture description',schema:{},
+      danger:'safe',run:()=>{throw Error('Only the mock session may answer');}});
     await runtime.builtin('tools',tools);
     const {prepareSessionBackground}=await fromHost('session-background');
     const memory=new Memory(join(root,'memory'),logger);
@@ -161,7 +163,7 @@ async function withHost(t, bridge, verify) {
       return {id,persona:persona==='demo-persona-b'?'小汐':'小潮',policy:{history_enabled:bridge?.history!==false},available_messages:8};
     };
     await runtime.builtin('memory',memory);
-    await runtime.builtin('sessions', { plugin: (owner,signal) => ({ list: async () => [{ id: 'demo-session' },
+    await runtime.builtin('sessions', { plugin: (owner,signal) => ({ ...(bridge?.mockDelegation?{enqueueTransient:bridge.mockDelegation}:{}),list: async () => [{ id: 'demo-session' },
       ...(bridge?.multiPersona?[{id:'demo-session-b',name:'合成会话乙'}]:[])], context,
       appendContext:async input=>{
         const batch=prepareSessionBackground(owner,input),info=await context(batch.sessionId,batch.persona);
@@ -726,7 +728,7 @@ test('真实隔离宿主：新装设置保存、可选能力和复刻守卫闭�
   await withHost(t,{seed,freshSetup:true},(base,_memory,fixture)=>setupRoundtrip(base,seed,fixture));
 });
 
-async function setupBrowserRoundtrip(base,seed,fixture,chromium){
+async function setupBrowserRoundtrip(base,seed,fixture,chromium,toolBridgeAvailable=true){
   const browser=await safeChrome(chromium),search=randomUUID();
   let step='fresh setup';
   try{
@@ -752,6 +754,22 @@ async function setupBrowserRoundtrip(base,seed,fixture,chromium){
     assert.equal(await page.locator('#setupStrictAudit').inputValue(),'true');
     assert.equal(await page.locator('#setupExpressiveness').inputValue(),'natural');
     assert.equal(await page.locator('#setupAllowChatInvite').isChecked(),false);
+    assert.equal(await page.locator('#setupToolBridge').inputValue(),'off');
+    const links=await page.locator('.setupLinks a').evaluateAll(a=>a.map(e=>[e.href,e.target,e.rel]));
+    assert.equal(links.length,13);assert.equal(new Set(links.map(e=>e[0])).size,13);
+    for(const [href,target,rel] of links){assert.equal(target,'_blank');assert.equal(rel,'noopener noreferrer');
+      assert.ok(['console.volcengine.com','docs.volcengine.com','tailscale.com','login.tailscale.com','developers.cloudflare.com'].includes(new URL(href).hostname));}
+    await page.locator('#setupRemoteGuide summary').click();
+    for(const width of [360,320]){await page.setViewportSize({width,height:720});
+      for(const [port,expected] of [['65535',65535],['1023',6130],['0',6130],['65536',6130]]){
+        await page.fill('#setupPort',port);
+        assert.equal(await page.locator('#setupCmdServe').textContent(),'tailscale serve --bg http://127.0.0.1:'+expected);
+        assert.equal(await page.locator('#setupCmdFunnel').textContent(),'tailscale funnel --bg '+expected);
+        assert.equal(await page.locator('#setupCmdCf').textContent(),'cloudflared tunnel --url http://127.0.0.1:'+expected);
+        assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+      }
+    }
+    await page.selectOption('#setupToolBridge','full');
     step='save official voice';
     await page.check('#setupAllowChatInvite');
     await page.selectOption('#setupStrictAudit','false');await page.selectOption('#setupExpressiveness','vivid');
@@ -767,6 +785,9 @@ async function setupBrowserRoundtrip(base,seed,fixture,chromium){
     assert.equal(await page.locator('#directExpressiveness').innerText(),'丰富起伏');
     assert.equal(await page.locator('#directAudit').innerText(),'普通审核');
     assert.equal(await page.locator('#directChatInvite').innerText(),'已启用');
+    assert.match(await page.locator('#directToolBridge').innerText(),toolBridgeAvailable?/全部插件.*已开启/:/全部插件.*不支持/);
+    assert.equal(await page.locator('#setupToolBridge').inputValue(),'off');
+    assert.equal(await page.locator('#setupRemoteGuide').evaluate(e=>e.open),false);
     assert.equal(await page.locator('#setupAllowChatInvite').isChecked(),false);
     assert.equal(await page.locator('#setupExpressiveness').inputValue(),'natural');
     assert.equal(await page.locator('#setupStrictAudit').inputValue(),'true');
@@ -780,6 +801,7 @@ async function setupBrowserRoundtrip(base,seed,fixture,chromium){
     step='start and busy';
     await page.click('#directStart');await page.check('#directInfoConsent');await page.check('#directPaidConsent');
     assert.match(await page.locator('#directConsentText').innerText(),/额外的搜索 API 费用/);
+    assert.match(await page.locator('#directConsentText').innerText(),toolBridgeAvailable?/本次已开启通话插件调用（全部插件权限）/: /不支持临时任务接口/);
     await page.click('#directConfirm');await page.getByText('直连服务就绪',{exact:true}).waitFor();
     step='open mobile from loopback';
     assert.ok(await page.locator('#directOpenMobile').isVisible());
@@ -814,6 +836,7 @@ async function setupBrowserRoundtrip(base,seed,fixture,chromium){
     assert.equal(await page.locator('#setupExpressiveness').inputValue(),'vivid');
     assert.equal(await page.locator('#setupStrictAudit').inputValue(),'false');
     assert.equal(await page.locator('#setupAllowChatInvite').isChecked(),true);
+    assert.equal(await page.locator('#setupToolBridge').inputValue(),'full');
     step='running settings scrub';
     await page.click('#setupSummary');
     await page.waitForFunction(()=>document.getElementById('setupPersona').options.length===0);
@@ -866,12 +889,12 @@ async function setupBrowserRoundtrip(base,seed,fixture,chromium){
 test('可选 Chrome 320px 商店全流程配置、延迟读取、能力徽章、忙碌锁与停用',
   {timeout:45000,skip:!process.env.WHALECALL_PLAYWRIGHT?'preinstalled Playwright unavailable':false},async t=>{
     const seed=await fakeSeed(t),{chromium}=await import(pathToFileURL(process.env.WHALECALL_PLAYWRIGHT).href);
-    await withHost(t,{seed,freshSetup:true},(base,_memory,fixture)=>setupBrowserRoundtrip(base,seed,fixture,chromium));
+    await withHost(t,{seed,freshSetup:true},(base,_memory,fixture)=>setupBrowserRoundtrip(base,seed,fixture,chromium,true));
   });
 nodeTest('可选 Chrome 320px 商店全流程（独立 mock Context）',
   {timeout:45000,skip:!process.env.WHALECALL_PLAYWRIGHT?'preinstalled Playwright unavailable':false},async t=>{
     const seed=await fakeSeed(t),{chromium}=await import(pathToFileURL(process.env.WHALECALL_PLAYWRIGHT).href);
-    await withMockDirectHost(t,{seed,freshSetup:true},(base,_memory,fixture)=>setupBrowserRoundtrip(base,seed,fixture,chromium));
+    await withMockDirectHost(t,{seed,freshSetup:true},(base,_memory,fixture)=>setupBrowserRoundtrip(base,seed,fixture,chromium,false));
   });
 
 async function multiVoiceBrowserFlow(base,seed,fixture,chromium){
@@ -1603,4 +1626,26 @@ test('独立真实 Tools：注册、拒绝非私聊与隔离作用域、正常�
       port=await verifyInviteCall(base,seed,result.result,receipt.result);
     });
   await assertReleased(seed,port,1);
+});
+
+test('隔离宿主直连工具委派：full 通过真实插件入口触发 enqueueTransient，假模型与假工具端到端且不泄漏私有字段',async t=>{
+  const seed=await fakeSeed(t),inputs=[];
+  await withHost(t,{seed,direct:directConfig({toolBridge:'full',rememberCalls:false,shareWithChat:false,recentPairs:0}),
+    mockDelegation:async input=>{inputs.push(input);return '模拟时钟完成';}},async base=>{
+      const api=directApi(base);assert.equal((await api.act('directStart',(await api.state()).revision)).status,200);
+      const running=await api.wait(v=>v.direct?.phase==='running');assert.equal(running.direct.toolBridgeAvailable,true);
+      const pair=await(await api.pairing()).json(),client=await directClient(pair);
+      client.send({type:'start'});await client.wait(e=>e.kind==='ready');
+      const tools=seed.events('session.create')[0].session.tools;assert.deepEqual(tools.map(t=>t.name),['whalelife_run_task','whalelife_task_status']);
+      safe(tools,'private fixture description','whale_call_invite');
+      seed.send('response.function_call_arguments.done',{items:[{call_id:'mock-1',name:'whalelife_run_task',arguments:'{"task":"查询模拟时钟"}'}]});
+      await client.wait(e=>e.kind==='tool'&&e.toolState==='completed');
+      await until(()=>seed.events('conversation.item.create').length===1);
+      assert.equal(inputs.length,1);assert.equal(inputs[0].permission,'full');assert.equal(inputs[0].sessionId,'demo-session');
+      assert.equal(inputs[0].persona,'demo-persona');assert.equal(Object.hasOwn(inputs[0],'context'),false);assert.equal(Object.hasOwn(inputs[0],'task'),false);
+      const out=seed.events('conversation.item.create')[0].items[0];assert.equal(out.role,'tool');assert.equal(out.call_id,'mock-1');
+      assert.equal(JSON.parse(out.content[0].text).result,'模拟时钟完成');assert.equal(seed.events('response.create').length,0);
+      safe(client.events,'fixture_clock','查询模拟时钟','模拟时钟完成','mock-1',seed.key);
+      client.send({type:'stop'});assert.equal((await client.wait(e=>e.type==='ended')).closed,true);
+    });
 });

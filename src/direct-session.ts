@@ -3,16 +3,20 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import WebSocket from 'ws';
-import {createSession,decodeAudio,disconnect,eventFailed,handshakeIssue,serviceIssue,type SeedOptions} from './seed.ts';
+import {createSession,decodeAudio,disconnect,eventFailed,handshakeIssue,serviceIssue,type SeedOptions,type SeedTool} from './seed.ts';
 import {excerpt,type Pair} from './persona.ts';
 
+import {wireToolOutput} from './direct-tools.ts';
+export type ToolCallItem={id:string;callId:string;name:string;arguments:string};
+export type ToolCallResult={callId:string;output:string};
 type Packet=Record<string,unknown>;
 type Phase='idle'|'connecting'|'listening'|'responding'|'interrupting'|'stopped'|'failed';
 export type DirectIssue=ReturnType<typeof handshakeIssue>|ReturnType<typeof serviceIssue>|
   'timeout'|'protocol'|'backlog';
 export type InterruptSource='barge_in'|'manual'|'server';
 export type DirectEvent={
-  kind:'ready'|'committed'|'asr_started'|'asr_done'|'speaking'|'listening'|'clear'|'stopped';
+  kind:'ready'|'committed'|'asr_started'|'asr_done'|'speaking'|'listening'|'clear'|'stopped'|'tool';
+  toolState?:'running'|'completed'|'failed';
   turnId:number;
   source?:InterruptSource;
   issue?:DirectIssue;
@@ -27,6 +31,8 @@ const emptyMetrics=():DirectMetrics=>({connectMs:null,uploadedFrames:0,droppedFr
   lastCommitToAsrMs:null,lastCommitToPacketMs:null});
 export type DirectSessionOptions={
   model:SeedOptions;
+  tools?:readonly SeedTool[];
+  onToolCalls?:(calls:readonly ToolCallItem[],signal:AbortSignal)=>Promise<ToolCallResult[]>;
   instructions?:string;
   onEvent?:(event:DirectEvent)=>void;
   onAudio?:(turnId:number,pcm24k:Buffer)=>void|boolean;
@@ -52,6 +58,10 @@ const gap=(from:number|undefined,now:number)=>from===undefined?null:ms(from,now)
 // keeps only one bounded draft until browser playback is positively confirmed.
 export class DirectSession {
   private model:SeedOptions;
+  private callAbort=new AbortController();
+  private tools?:readonly SeedTool[];
+  private onToolCalls?:DirectSessionOptions['onToolCalls'];
+  private batches=0;
   private instructions?:string;
   private onEvent:NonNullable<DirectSessionOptions['onEvent']>;
   private onAudio:NonNullable<DirectSessionOptions['onAudio']>;
@@ -78,7 +88,7 @@ export class DirectSession {
   private numbers=emptyMetrics();
 
   constructor(options:DirectSessionOptions){
-    this.model=options.model;
+    this.model=options.model;this.tools=options.tools;this.onToolCalls=options.onToolCalls;
     this.instructions=options.instructions;
     this.onEvent=options.onEvent??(()=>{});
     this.onAudio=options.onAudio??(()=>{});
@@ -88,7 +98,7 @@ export class DirectSession {
   metrics():DirectMetrics{return {...this.numbers};}
   status(){return {phase:this.phase,active:this.active,turnId:this.turnId,issue:this.issue,...this.metrics()};}
 
-  private emit(kind:DirectEvent['kind'],extra:Pick<DirectEvent,'source'|'issue'>={}){
+  private emit(kind:DirectEvent['kind'],extra:Pick<DirectEvent,'source'|'issue'|'toolState'>={}){
     this.onEvent({kind,turnId:this.turnId,...extra});
   }
   private arm(delay:number){
@@ -110,7 +120,7 @@ export class DirectSession {
         if(!this.active)return;
         const instructions=this.instructions;this.instructions=undefined;
         this.send(createSession(this.model.voice,instructions,this.model.delivery,this.model.ttsModel,
-          {strictAudit:this.model.strictAudit,enableMusic:this.model.enableMusic,webSearch:this.model.webSearch}));
+          {strictAudit:this.model.strictAudit,enableMusic:this.model.enableMusic,webSearch:this.model.webSearch,tools:this.tools}));
       });
       ws.on('message',(raw,binary)=>{
         if(!this.active)return;
@@ -245,6 +255,42 @@ export class DirectSession {
     }else{this.phase='listening';this.emit('listening');}
     return true;
   }
+  private toolItems(msg:Packet){
+    if(eventFailed(msg)){this.stop(serviceIssue(msg));return;}
+    if(!Array.isArray(msg.items))return;
+    const items:ToolCallItem[]=[];
+    const bounded=(s:unknown,n:number):s is string=>typeof s==='string'&&!!s.trim()&&s.length<=n&&!/[\p{Cc}\p{Cf}]/u.test(s);
+    for(const row of msg.items){
+      if(!row||typeof row!=='object'||!bounded(row.call_id,256)||!bounded(row.name,128)||
+         (row.arguments!==undefined&&(typeof row.arguments!=='string'||row.arguments.length>8192))||
+         (row.id!==undefined&&(typeof row.id!=='string'||row.id.length>256)))continue;
+      const key='fc:'+row.call_id;if(this.retired.has(key))continue;
+      if(this.retired.size>=8192){this.stop('backlog');return;}
+      this.retired.add(key);items.push({id:row.id??'',callId:row.call_id,name:row.name,arguments:row.arguments??'{}'});
+      if(items.length===4)break;
+    }
+    if(!items.length)return;
+    const handler=this.onToolCalls;
+    const run=handler&&this.batches<4;
+    if(run){this.batches++;this.emit('tool',{toolState:'running'});}
+    void (async()=>{
+      let results:ToolCallResult[]=[];
+      try{
+        if(run&&this.active)results=await handler(items,this.callAbort.signal);
+        if(!Array.isArray(results))results=[];
+      }catch{/* Never echo thrown provider/host data. */}
+      finally{if(run)this.batches--;}
+      if(!this.active||this.callAbort.signal.aborted)return;
+      let ok=true;
+      const output=items.map(item=>{
+        const matches=results.slice(0,4).filter(v=>v?.callId===item.callId);
+        const status=wireToolOutput(matches.length===1?matches[0].output:undefined);
+        if(!status.ok)ok=false;
+        return {call_id:item.callId,role:'tool',content:[{type:'input_text',text:status.output}]};
+      });
+      if(this.send({type:'conversation.item.create',items:output}))this.emit('tool',{toolState:ok?'completed':'failed'});
+    })().catch(()=>{if(this.active)this.stop('protocol');});
+  }
   private receive(msg:Packet){
     if(eventFailed(msg))this.draft=undefined;
     if(msg.type==='error' || msg.type==='session.closed'){this.stop(serviceIssue(msg));return;}
@@ -254,6 +300,7 @@ export class DirectSession {
       clearTimeout(this.timer);this.numbers.connectMs=ms(this.startedAt,performance.now());
       this.phase='listening';this.emit('ready');return;
     }
+    if(msg.type==='response.function_call_arguments.done'){this.toolItems(msg);return;}
     if(msg.type==='input_audio_buffer.committed'){
       if(eventFailed(msg)){this.stop(serviceIssue(msg));return;}
       this.numbers.committedCount++;
@@ -364,7 +411,7 @@ export class DirectSession {
   }
   stop(issue?:DirectIssue):boolean{
     if(!this.active)return false;
-    this.active=false;this.issue=issue;this.phase=issue?'failed':'stopped';
+    this.active=false;this.callAbort.abort();this.onToolCalls=undefined;this.tools=undefined;this.issue=issue;this.phase=issue?'failed':'stopped';
     this.draft=undefined;this.rememberPair=undefined;
     clearTimeout(this.timer);this.instructions=undefined;this.turn=undefined;this.canceling=undefined;
     this.retired.clear();this.awaitingCommit.length=0;this.asrItem='';this.asrAt=undefined;

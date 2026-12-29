@@ -56,7 +56,7 @@ test('persona profiles are bounded plain maps, retain exact voice bindings and r
 test('direct configuration is disabled unless explicitly true, binds exact name and validates all allowlisted options',()=>{
   for(const value of [null,{},[],false,{enabled:false},{enabled:'true'}])assert.equal(parseDirectConfig(value),null);
   assert.deepEqual(config(),{sessionId,personaId,matchName,port:6130,maxSeconds:120,expressiveness:'natural',style:'',background:'',
-    recentPairs:0,rememberCalls:false,shareWithChat:false,eotMode:'client',bargeIn:true,allowChatInvite:false});
+    recentPairs:0,rememberCalls:false,shareWithChat:false,eotMode:'client',bargeIn:true,allowChatInvite:false,toolBridge:'off'});
   const valid=config({port:0,publicOrigin,maxSeconds:600,recentPairs:5,rememberCalls:true,shareWithChat:true,
     eotMode:'server',bargeIn:false,style:'温和',background:'一起散步'});
   assert.equal(valid.port,0);assert.equal(valid.publicOrigin,publicOrigin);assert.equal(valid.recentPairs,5);
@@ -506,7 +506,13 @@ test('invite ticket replacement, expiry after auth, reconnect before start, atom
   const call=await client(current);call.send({type:'start'});
   await delay(30); // the provider preparation remains deliberately blocked
   const replay=await client(current,false);assert.equal((await replay.wait(m=>m.type==='error')).reason,'auth');
-  gate.resolve({instructions:'fixture'});await call.wait(m=>m.kind==='ready');
+  let delegated=0;gate.resolve({instructions:'fixture',tools:[{type:'function',name:'fixture',description:'',parameters:{}}],
+    onToolCalls:async items=>{delegated++;return [{callId:items[0].callId,output:JSON.stringify({status:'completed',result:'已处理'})}];}});
+  await call.wait(m=>m.kind==='ready');
+  assert.equal(seed.events('session.create')[0].session.tools.length,1);
+  seed.send('response.function_call_arguments.done',{items:[{call_id:'invite',name:'fixture'}]});
+  await until(()=>seed.events('conversation.item.create').length===1);
+  assert.equal(JSON.parse(seed.events('conversation.item.create')[0].items[0].content[0].text).status,'completed');assert.equal(delegated,1);
   assert.equal(seed.sessions.length,1);
   call.send({type:'stop'});await call.wait(m=>m.type==='ended');await until(()=>!server.status().connected);
   const consumed=await client(current,false);assert.equal((await consumed.wait(m=>m.type==='error')).reason,'auth');
@@ -560,4 +566,92 @@ test('invitation start respects mismatch, abort and concurrent callers without p
   const controller=new AbortController();controller.abort();
   assert.deepEqual(await host.invite(controller.signal),{ok:false,reason:'closed'});
   assert.equal(host.status().direct.phase,'idle');assert.equal(seed.sessions.length,0);
+});
+
+test('tool bridge gate, ask/full execution, sanitization, realistic prompts and no recursive tools',async()=>{
+  const {DirectToolBridge,availableToolNames,buildSeedTools,sanitizeToolOutput}=await import('../src/direct-tools.ts');
+  const ac=new AbortController(),tools={list:()=>['whale_call_invite','whalelife_run_task','bad:name','mock_clock','mock_clock',
+    ...Array.from({length:32},(_,i)=>'tool_'+i)].map(name=>({type:'function',function:{name,description:sentinel,parameters:{junk:sentinel}}}))};
+  const received=[];const sessions={enqueueTransient:async input=>{received.push(input);return '合成任务完成';}};
+  const ctx={signal:ac.signal,tools,sessions};
+  const names=availableToolNames(ctx);assert.equal(names.length,24);assert.equal(names[0],'mock_clock');
+  noLeak(buildSeedTools(names),sentinel,'whale_call_invite','bad:name');assert.deepEqual(availableToolNames({...ctx,tools:{list(){throw Error();}}}),[]);
+  for(const raw of ['Bearer synthetic-value','API Key: synthetic-value','https://fixture.invalid/#value','data:image/png;base64,SGVsbG8=',
+    'C:\\mock\\private.txt','/home/demo/private.txt','\\\\demo\\share\\path','A'.repeat(70)]){
+    assert.ok(!sanitizeToolOutput(raw).includes(raw));}
+  assert.equal(sanitizeToolOutput('已画好 2:3 竖图并发送成功'),'已画好 2:3 竖图并发送成功');
+  assert.equal([...sanitizeToolOutput('🐳'.repeat(401))].length,360);
+  const legacy=new DirectToolBridge({ctx:{signal:ac.signal,tools,sessions:{}},config:config({toolBridge:'full'}),verify:async()=>true});
+  assert.equal(legacy.available,false);assert.equal(legacy.prepareCall(),undefined);legacy.close();
+  for(const mode of ['off','safe','full']){
+    const b=new DirectToolBridge({ctx,config:config({toolBridge:mode}),verify:async()=>true});const call=b.prepareCall();
+    if(mode==='off'){assert.equal(call,undefined);b.close();continue;}
+    assert.equal(b.available,true);
+    const run=async args=>JSON.parse((await call.onToolCalls([{callId:'i',name:'whalelife_run_task',arguments:args}],ac.signal))[0].output);
+    for(const args of ['{','null','{}','{"task":"密码：合成值"}','{"task":"a\\nb"}','{"task":"whale_call_invite"}',
+      '{"task":"hello","permission":"full"}','{"task":"hello","background":0}'])assert.equal((await run(args)).status,'failed');
+    const result=await run('{"task":"画一张 2:3  猫娘图，编号 1234567"}');assert.equal(result.status,'completed');
+    const input=received.at(-1);assert.equal(input.permission,mode==='full'?'full':'ask');assert.equal(input.sessionId,sessionId);assert.equal(input.persona,personaId);
+    assert.equal(Object.hasOwn(input,'context'),false);assert.equal(Object.hasOwn(input,'task'),false);
+    assert.equal(await input.beforeRun(),true);b.close();
+  }
+  assert.equal(received.length,2);
+});
+test('tool bridge scopes task status per call; background survives hangup, reload cancels; budgets are atomic',async()=>{
+  const {DirectToolBridge}=await import('../src/direct-tools.ts');
+  const owner=new AbortController(),callStop=new AbortController(),queries=[],waiters=[];
+  const sessions={runTransient:async input=>{queries.push(input);
+    return new Promise(resolve=>waiters.push(resolve));}};
+  const ctx={signal:owner.signal,tools:{list:()=>[{type:'function',function:{name:'mock_clock'}}]},sessions};
+  let allow=true;const b=new DirectToolBridge({ctx,config:config({toolBridge:'full'}),
+    verify:async()=>allow,maxConcurrent:1,maxPerCall:2,backgroundGraceMs:5,taskTimeoutMs:2000});
+  const old=b.prepareCall(),other=b.prepareCall();
+  const ask=async (call,name,args,signal=callStop.signal)=>JSON.parse((await call.onToolCalls([{callId:'id',name,arguments:JSON.stringify(args)}],signal))[0].output);
+  const run=(call=old)=>ask(call,'whalelife_run_task',{task:'模拟绘图',background:true});
+  const stat=(call,id,signal)=>ask(call,'whalelife_task_status',id===undefined?{}:{taskId:id},signal);
+  const results=await Promise.all([run(),run()]);assert.deepEqual(results.map(r=>r.status).sort(),['failed','running']);
+  const id=results.find(r=>r.taskId).taskId;
+  assert.equal((await stat(old,id)).status,'running');assert.equal((await stat(other,id)).status,'not_found');
+  allow=false;assert.equal((await stat(old,id)).status,'unavailable');allow=true;
+  waiters.shift()('第一项完成');await delay(5);assert.equal((await stat(old,id)).result,'第一项完成');
+  const second=await run();assert.equal(second.status,'running');assert.equal((await run()).status,'failed');
+  callStop.abort();assert.equal(queries[1].signal.aborted,false);waiters.shift()('第二项完成');await delay(5);
+  const newSignal=new AbortController().signal;assert.equal((await stat(other,second.taskId,newSignal)).status,'not_found');
+  assert.equal((await ask(other,'whalelife_run_task',{task:'另一个模拟任务',background:true},newSignal)).status,'running');
+  owner.abort();assert.equal(queries.at(-1).signal.aborted,true);assert.equal(b.prepareCall(),undefined);
+  waiters.shift()('过迟的结果');assert.equal((await stat(other,undefined,newSignal)).status,'unavailable');
+});
+test('tool bridge deadlines, revocation and ignored cancellation never open a spare slot',async()=>{
+  const {DirectToolBridge}=await import('../src/direct-tools.ts');
+  const ac=new AbortController();let allow=false,resolve;const signals=[];
+  const sessions={enqueueTransient:input=>{
+    signals.push(input.signal);return new Promise(r=>resolve=r);}};
+  const ctx={signal:ac.signal,tools:{list:()=>[{type:'function',function:{name:'mock_clock'}}]},sessions};
+  const b=new DirectToolBridge({ctx,config:config({toolBridge:'safe'}),verify:async()=>allow,
+    maxConcurrent:1,taskTimeoutMs:25,backgroundGraceMs:1});const prepared=b.prepareCall();
+  const run=async(name,args)=>JSON.parse((await prepared.onToolCalls([{callId:'k',name,arguments:JSON.stringify(args)}],ac.signal))[0].output);
+  assert.equal((await run('whalelife_run_task',{task:'模拟任务'})).status,'unavailable');assert.deepEqual(signals,[]);
+  allow=true;const {taskId}=await run('whalelife_run_task',{task:'模拟任务',background:true});await delay(35);
+  assert.equal(signals[0].aborted,true);assert.equal((await run('whalelife_task_status',{taskId})).status,'failed');
+  assert.equal((await run('whalelife_run_task',{task:'模拟任务'})).status,'failed');
+  resolve('ignored');await delay(1);b.close();
+});
+
+test('bounded ring evicts old receipts across calls; permission ceiling rejects unsafe mock actions under ask',async()=>{
+  const {DirectToolBridge}=await import('../src/direct-tools.ts');
+  const ctrl=new AbortController();let applied=0;const sessions={
+    enqueueTransient:async input=>{
+      assert.equal(await input.beforeRun(),true);
+      if(input.text.includes('切换模拟标记')){if(input.permission!=='full')throw Error('fixture permission required');applied++;}
+      return '已完成模拟操作';
+    }};
+  const ctx={signal:ctrl.signal,tools:{list:()=>[{type:'function',function:{name:'mock_flag'}}]},sessions};
+  const make=mode=>new DirectToolBridge({ctx,config:config({toolBridge:mode}),verify:async()=>true});
+  const ask=async(call,name,args)=>JSON.parse((await call.onToolCalls([{callId:'i',name,arguments:JSON.stringify(args)}],ctrl.signal))[0].output);
+  const safe=make('safe');assert.equal((await ask(safe.prepareCall(),'whalelife_run_task',{task:'切换模拟标记'})).status,'failed');
+  assert.equal(applied,0);safe.close();
+  const b=make('full'),old=b.prepareCall();const first=await ask(old,'whalelife_run_task',{task:'切换模拟标记'});
+  assert.equal(first.status,'completed');assert.equal(applied,1);
+  for(let i=0;i<8;i++)assert.equal((await ask(b.prepareCall(),'whalelife_run_task',{task:'读取模拟时钟'})).status,'completed');
+  assert.equal((await ask(old,'whalelife_task_status',{taskId:first.taskId})).status,'not_found');b.close();
 });

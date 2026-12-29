@@ -242,6 +242,10 @@ test('browser application emits played only for the drained current generation a
   element('start').handlers.get('click')();
   await until(()=>wire.some(m=>m.type==='start'));
   ws.msg({type:'event',kind:'ready',turnId:0});
+  for(const [toolState,hint] of [['running','正在协调 WhaleLife 后台任务。'],['completed','后台状态已返回，等待语音回复。'],['failed','后台任务未能完成。']]){
+    ws.msg({type:'event',kind:'tool',turnId:0,toolState,private:'should-not-appear'});
+    assert.equal(element('hint').textContent,hint);
+  }
   const playout=nodes.find(n=>n.name==='whale-playback');
   const drain=turnId=>playout.port.onmessage({data:{type:'drained',turnId}});
   const receipts=()=>wire.filter(m=>m.type==='played');

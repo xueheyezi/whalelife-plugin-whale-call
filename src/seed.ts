@@ -11,7 +11,8 @@ export type TtsModel='doubao-seed-tts-3.0';
 export type CustomVoice={id:string;label:string;ttsModel?:TtsModel};
 export type WebSearchType='web_custom_api'|'web_global_api';
 export type WebSearchConfig={enabled:boolean;type:WebSearchType};
-export type SeedFeatures={strictAudit?:boolean;enableMusic?:boolean;webSearch?:{type:WebSearchType;apiKey:string}};
+export type SeedTool={type:'function';name:string;description:string;parameters:Record<string,unknown>};
+export type SeedFeatures={tools?:readonly SeedTool[];strictAudit?:boolean;enableMusic?:boolean;webSearch?:{type:WebSearchType;apiKey:string}};
 export type SeedOptions = { voice:string; open:()=>WebSocket; delivery?:Delivery; ttsModel?:TtsModel } & SeedFeatures;
 
 export function validKey(value:unknown):value is string {
@@ -82,6 +83,7 @@ export function createSession(voice:string,instructions?:string,settings:Deliver
     type:'session.create',
     session:{
       model:'1.2.6.1',
+      ...(features?.tools?.length?{tools:features.tools}:{}),
       instructions:cadence+'\n'+base,
       audio:{
         input:{format:{type:'pcm',rate:16000}},

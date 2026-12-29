@@ -33,6 +33,11 @@ export interface TransientToolOutput<Content = unknown, Receipt = unknown> {
   content: Content;
   receipt: Receipt | null;
 }
+export interface VoiceTransientInput {
+  sessionId?:string; persona?:string; text:string; permission?:'off'|'ask'|'full';
+  origin?:{platform?:string;action?:string}; signal?:AbortSignal;
+  beforeRun?:()=>boolean|Promise<boolean>;
+}
 export interface Context {
   readonly signal: AbortSignal;
   config: {
@@ -42,6 +47,8 @@ export interface Context {
   effect<T extends () => void>(setup: () => T): T;
   personas: { list(): { id: string; name: string }[] };
   sessions: {
+    enqueueTransient?(input:VoiceTransientInput & {priority?:number;key?:string}):Promise<string>;
+    runTransient?(input:VoiceTransientInput):Promise<string>;
     appendContext?(input: SessionBackgroundInput): Promise<SessionBackgroundReceipt>;
     list(): Promise<{ id: string; name?: string }[]>;
     context(id:string, persona:string):Promise<{id:string;persona:string;policy:{history_enabled:boolean};available_messages:number}>;
@@ -54,6 +61,7 @@ export interface Context {
       origin:{platform:string;action:string}}):Promise<unknown>;
   };
   tools?: {
+    list?():{type:'function';function:{name:string;description:string;parameters:Record<string,unknown>}}[];
     registerTransient<Arguments = Record<string, unknown>, Content = unknown, Receipt = unknown>(tool: {
       name: string; description: string; schema: Record<string, unknown>; danger?: 'safe' | 'ask' | 'full';
       origin?: { platform?: string; action?: string };
