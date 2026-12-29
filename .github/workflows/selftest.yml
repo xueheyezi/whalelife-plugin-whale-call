@@ -1,0 +1,104 @@
+# Copyright (c) 2026 xueheyezi and WhaleCall contributors.
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+
+name: 候选包三平台试装自测
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 待试装插件版本（例如 0.19.0）
+        required: true
+        type: string
+      expected_size_bytes:
+        description: 正式 Release 附件字节数
+        required: true
+        type: string
+      expected_sha256:
+        description: 正式 Release 附件 SHA-256（64 位小写十六进制）
+        required: true
+        type: string
+      whalelife_ref:
+        description: WhaleLife 主仓引用
+        required: false
+        default: v0.1.40
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: selftest-${{ inputs.version }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  selftest:
+    name: 试装（${{ matrix.name }}）
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-latest
+            platform: linux
+            arch: x64
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+          - name: win32-x64
+            os: windows-latest
+            platform: win32
+            arch: x64
+    steps:
+      - name: 检出插件仓
+        uses: actions/checkout@v4
+
+      - name: 检出 WhaleLife 主仓
+        uses: actions/checkout@v4
+        with:
+          repository: iinukami/whalelife
+          ref: ${{ inputs.whalelife_ref }}
+          path: whalelife
+          fetch-depth: 1
+
+      - name: 准备 Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: whalelife/package-lock.json
+
+      - name: 安装宿主依赖
+        working-directory: whalelife
+        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+
+      - name: 下载、校验并试装候选包
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SIZE: ${{ inputs.expected_size_bytes }}
+          INPUT_SHA256: ${{ inputs.expected_sha256 }}
+          REPO: ${{ github.repository }}
+          REPORT_PATH: reports/selftest-${{ matrix.name }}.json
+        run: |
+          set -euo pipefail
+          node scripts/trial-selftest.mjs \
+            --whalelife whalelife \
+            --asset-url "https://github.com/${REPO}/releases/download/v${INPUT_VERSION}/whale-call-${INPUT_VERSION}.wlpkg.gz" \
+            --version "$INPUT_VERSION" \
+            --size-bytes "$INPUT_SIZE" \
+            --sha256 "$INPUT_SHA256" \
+            --report "$REPORT_PATH"
+
+      - name: 上传试装报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selftest-report-${{ matrix.name }}-${{ github.run_id }}
+          path: reports/selftest-${{ matrix.name }}.json
+          if-no-files-found: warn
+          retention-days: 14
