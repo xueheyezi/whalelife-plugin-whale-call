@@ -1638,7 +1638,7 @@ test('隔离宿主直连工具委派：full 通过真实插件入口触发 enque
       client.send({type:'start'});await client.wait(e=>e.kind==='ready');
       const tools=seed.events('session.create')[0].session.tools;assert.deepEqual(tools.map(t=>t.name),['whalelife_run_task','whalelife_task_status']);
       safe(tools,'private fixture description','whale_call_invite');
-      seed.send('response.function_call_arguments.done',{items:[{call_id:'mock-1',name:'whalelife_run_task',arguments:'{"task":"查询模拟时钟"}'}]});
+      seed.send('response.function_call_arguments.done',{items:[{call_id:'mock-1',name:'whalelife_run_task',arguments:'{"task":"查询模拟时钟","background":"false"}'}]});
       await client.wait(e=>e.kind==='tool'&&e.toolState==='completed');
       await until(()=>seed.events('conversation.item.create').length===1);
       assert.equal(inputs.length,1);assert.equal(inputs[0].permission,'full');assert.equal(inputs[0].sessionId,'demo-session');

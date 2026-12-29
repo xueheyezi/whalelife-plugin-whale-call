@@ -589,13 +589,28 @@ test('tool bridge gate, ask/full execution, sanitization, realistic prompts and 
     assert.equal(b.available,true);
     const run=async args=>JSON.parse((await call.onToolCalls([{callId:'i',name:'whalelife_run_task',arguments:args}],ac.signal))[0].output);
     for(const args of ['{','null','{}','{"task":"密码：合成值"}','{"task":"a\\nb"}','{"task":"whale_call_invite"}',
-      '{"task":"hello","permission":"full"}','{"task":"hello","background":0}'])assert.equal((await run(args)).status,'failed');
-    const result=await run('{"task":"画一张 2:3  猫娘图，编号 1234567"}');assert.equal(result.status,'completed');
+      '{"task":"hello","permission":"full"}','{"task":"hello","background":0}','{"task":"hello","background":"yes"}'])assert.equal((await run(args)).status,'failed');
+    // Real Seeduplex 3.0 serializes boolean parameters as JSON strings ("false"/"true").
+    for(const args of ['{"task":"画一张 2:3  猫娘图，编号 1234567"}','{"task":"发一条QQ测试消息","background":"false"}',
+      '{"task":"画一张今天的穿搭","background":"TRUE"}','{"task":"查询状态","background":null}','{"task":"查询状态","background":""}']){
+      const result=await run(args);assert.equal(result.status,'completed');
+    }
+    const statusBlank=JSON.parse((await call.onToolCalls([{callId:'s1',name:'whalelife_task_status',arguments:'{"taskId":""}'}],ac.signal))[0].output);
+    const statusNull=JSON.parse((await call.onToolCalls([{callId:'s2',name:'whalelife_task_status',arguments:'{"taskId":null}'}],ac.signal))[0].output);
+    const statusEmpty=JSON.parse((await call.onToolCalls([{callId:'s3',name:'whalelife_task_status',arguments:''}],ac.signal))[0].output);
+    assert.equal(statusBlank.status,'completed');assert.equal(statusNull.status,'completed');assert.equal(statusEmpty.status,'completed');
+    const statusBad=JSON.parse((await call.onToolCalls([{callId:'s4',name:'whalelife_task_status',arguments:'{"taskId":"bad"}'}],ac.signal))[0].output);
+    assert.equal(statusBad.status,'failed');
     const input=received.at(-1);assert.equal(input.permission,mode==='full'?'full':'ask');assert.equal(input.sessionId,sessionId);assert.equal(input.persona,personaId);
     assert.equal(Object.hasOwn(input,'context'),false);assert.equal(Object.hasOwn(input,'task'),false);
     assert.equal(await input.beforeRun(),true);b.close();
   }
-  assert.equal(received.length,2);
+  assert.equal(received.length,10);
+  // Multi-plugin tool lists (>24 tools) must represent later plugin prefixes such as qq_* instead of starving them.
+  const many=[...Array.from({length:12},(_,i)=>'comfy_tool_'+i),...Array.from({length:14},(_,i)=>'gallery_tool_'+i),'qq_send_message','qq_send_gallery','search_web']
+    .map(name=>({type:'function',function:{name,description:sentinel,parameters:{}}}));
+  const spread=availableToolNames({signal:ac.signal,tools:{list:()=>many},sessions});
+  assert.equal(spread.length,24);assert.ok(spread.includes('qq_send_message'));assert.ok(spread.includes('search_web'));assert.ok(spread.includes('comfy_tool_0'));
 });
 test('tool bridge scopes task status per call; background survives hangup, reload cancels; budgets are atomic',async()=>{
   const {DirectToolBridge}=await import('../src/direct-tools.ts');
@@ -608,15 +623,20 @@ test('tool bridge scopes task status per call; background survives hangup, reloa
   const old=b.prepareCall(),other=b.prepareCall();
   const ask=async (call,name,args,signal=callStop.signal)=>JSON.parse((await call.onToolCalls([{callId:'id',name,arguments:JSON.stringify(args)}],signal))[0].output);
   const run=(call=old)=>ask(call,'whalelife_run_task',{task:'模拟绘图',background:true});
+  const runStr=call=>ask(call,'whalelife_run_task',{task:'字符串后台模拟绘图',background:'true'});
+  const runSyncStr=(call,signal)=>ask(call,'whalelife_run_task',{task:'字符串同步任务',background:'false'},signal);
   const stat=(call,id,signal)=>ask(call,'whalelife_task_status',id===undefined?{}:{taskId:id},signal);
   const results=await Promise.all([run(),run()]);assert.deepEqual(results.map(r=>r.status).sort(),['failed','running']);
   const id=results.find(r=>r.taskId).taskId;
   assert.equal((await stat(old,id)).status,'running');assert.equal((await stat(other,id)).status,'not_found');
   allow=false;assert.equal((await stat(old,id)).status,'unavailable');allow=true;
   waiters.shift()('第一项完成');await delay(5);assert.equal((await stat(old,id)).result,'第一项完成');
-  const second=await run();assert.equal(second.status,'running');assert.equal((await run()).status,'failed');
+  const second=await runStr(old);assert.equal(second.status,'running');assert.equal((await run()).status,'failed');
   callStop.abort();assert.equal(queries[1].signal.aborted,false);waiters.shift()('第二项完成');await delay(5);
   const newSignal=new AbortController().signal;assert.equal((await stat(other,second.taskId,newSignal)).status,'not_found');
+  // "false" string must wait synchronously rather than treating a non-empty string as truthy background=true.
+  const syncPromise=runSyncStr(other,newSignal);await delay(25);waiters.shift()('同步字符串完成');
+  const syncDone=await syncPromise;assert.equal(syncDone.status,'completed');assert.equal(syncDone.result,'同步字符串完成');
   assert.equal((await ask(other,'whalelife_run_task',{task:'另一个模拟任务',background:true},newSignal)).status,'running');
   owner.abort();assert.equal(queries.at(-1).signal.aborted,true);assert.equal(b.prepareCall(),undefined);
   waiters.shift()('过迟的结果');assert.equal((await stat(other,undefined,newSignal)).status,'unavailable');

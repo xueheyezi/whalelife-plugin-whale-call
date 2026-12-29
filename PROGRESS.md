@@ -1,5 +1,14 @@
 # 鲸语开发记录
 
+## 第二十阶段 v0.18.1 · 修复豆包实时语音 Function Calling 布尔字符串入参及多插件工具列表截断
+
+- **实机诊断定位根因**：真人实测通话中豆包 Seeduplex 3.0 正常触发了 `response.function_call_arguments.done`（`whalelife_run_task`），但云端模型将 JSON Schema 的布尔字段 `background` 序列化为字符串（`"false"` / `"true"`），被 `DirectToolBridge` 严格 `typeof === 'boolean'` 校验拦下并返回失败。
+- **兼容性与稳定性修复（`src/direct-tools.ts`、`src/direct-session.ts`）**：
+  - `whalelife_run_task` 安全兼容 `background` 为布尔值、大小写无关的 `"true"` / `"false"` 字符串、空串或 `null`（仍拒绝数字、其他字符串及未知字段），且同步/后台等待分支严格按解析后的布尔值判断，避免 `"false"` 被当成真值走后台。
+  - `whalelife_task_status` 兼容空字符串或 `null` 的 `taskId` 与空参数串作为「查询最新任务」，仍严格校验非空 `taskId` 格式；`DirectSession.toolItems` 兼容 `row.id === null`。
+  - `availableToolNames` 在插件工具数超过 24 个时改为按工具前缀（如 `comfy_*`、`qq_*`、`gallery_*`、`search_*`）轮询采样，避免前序插件占满 24 个槽位导致 `qq_*` 等插件名被截断。
+  - 将 `verifyBound` 绑定复核超时由 3 秒放宽至 6 秒，降低大体积会话或在线拉取模型上下文窗口时的误超时风险。
+
 ## 第十九阶段 v0.18.0 · 设置页官方入口与通话调用 WhaleLife 其他插件
 
 - **设置页官方链接与代理命令指引**：在 `page.html` 的 02/03/05 分组补齐 13 个已核验 `200 OK` 的官网入口（`target="_blank" rel="noopener noreferrer"`，涵盖豆包密钥、Seeduplex 3.0 文档、计费、2.0/3.0 音色与复刻、融合信息搜索、Tailscale / Cloudflare Tunnel 下载与文档），新增可折叠手机代理命令参考，随 `#setupPort` 动态更新且 320px/360px 零横向溢出。

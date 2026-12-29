@@ -44,12 +44,24 @@ export function wireToolOutput(raw:unknown):{output:string;ok:boolean}{
 }
 export function availableToolNames(ctx:Context):string[]{
   try{
-    const names=new Set<string>(),rows=ctx.tools?.list?.();
+    const seen=new Set<string>(),groups=new Map<string,string[]>(),rows=ctx.tools?.list?.();
     if(!Array.isArray(rows))return [];
     for(const row of rows.slice(0,256)){const n=row?.function?.name;
-      if(row?.type==='function'&&permittedName(n))names.add(n);
-      if(names.size>=24)break;
-    }return [...names];
+      if(row?.type!=='function'||!permittedName(n)||seen.has(n))continue;
+      seen.add(n);
+      const sep=n.indexOf('_'),prefix=sep>0?n.slice(0,sep):n;
+      let bucket=groups.get(prefix);if(!bucket){bucket=[];groups.set(prefix,bucket);}
+      bucket.push(n);
+    }
+    const picked:string[]=[];
+    for(let i=0;picked.length<24;i++){
+      let added=false;
+      for(const bucket of groups.values()){
+        if(i<bucket.length){picked.push(bucket[i]);added=true;if(picked.length>=24)break;}
+      }
+      if(!added)break;
+    }
+    return picked;
   }catch{return [];}
 }
 export function buildSeedTools(toolNames:readonly string[]):SeedTool[]{
@@ -65,6 +77,23 @@ export function buildSeedTools(toolNames:readonly string[]):SeedTool[]{
 type Options={ctx:Context;config:DirectConfig;verify:(signal:AbortSignal)=>Promise<boolean>;
   syncWaitMs?:number;backgroundGraceMs?:number;taskTimeoutMs?:number;maxConcurrent?:number;maxPerCall?:number};
 type Entry={id:string;owner:symbol;start:number;status:'running'|'completed'|'failed';summary?:string};
+function parseBackground(raw:unknown):boolean|undefined{
+  if(raw===undefined||raw===null)return false;
+  if(typeof raw==='boolean')return raw;
+  if(typeof raw==='string'){
+    const value=raw.trim().toLowerCase();
+    if(value===''||value==='false')return false;
+    if(value==='true')return true;
+  }
+  return undefined;
+}
+function parseOptionalTaskId(raw:unknown):{ok:true;value?:string}|{ok:false}{
+  if(raw===undefined||raw===null)return {ok:true};
+  if(typeof raw!=='string')return {ok:false};
+  const value=raw.trim();
+  if(!value)return {ok:true};
+  return taskIdPattern.test(value)?{ok:true,value}:{ok:false};
+}
 const expired=Symbol();
 function until<T>(work:Promise<T>,ms:number,signal:AbortSignal):Promise<T|typeof expired>{
   return new Promise((resolve,reject)=>{
@@ -99,23 +128,25 @@ export class DirectToolBridge{
     const call=async(item:ToolCallItem,callSignal:AbortSignal)=>{
       const sessions=ctx.sessions;
       if(!sessions||!this.available||callSignal.aborted||item.arguments.length>8192)return unavailable;
-      let args:unknown;try{args=JSON.parse(item.arguments);}catch{return failure;}
+      let args:unknown;
+      try{args=item.arguments.trim()?JSON.parse(item.arguments):{};}catch{return failure;}
       if(!isObject(args))return failure;
       const life=this.lifecycle.signal,signal=AbortSignal.any([life,callSignal]),verify=this.opts.verify;
       if(checking>=4)return failure;
       const verifyBound=async (s:AbortSignal)=>{
-        s.throwIfAborted();return (await until(Promise.resolve().then(()=>verify(s)),3000,s))===true&&!s.aborted;
+        s.throwIfAborted();return (await until(Promise.resolve().then(()=>verify(s)),6000,s))===true&&!s.aborted;
       };
       if(item.name===statusName){
-        if(Object.keys(args).some(k=>k!=='taskId')||
-           (args.taskId!==undefined&&(typeof args.taskId!=='string'||!taskIdPattern.test(args.taskId))))return failure;
+        const taskId=parseOptionalTaskId(args.taskId);
+        if(Object.keys(args).some(k=>k!=='taskId')||!taskId.ok)return failure;
         checking++;try{if(!await verifyBound(signal))return unavailable;}finally{checking--;}
-        const record=this.entries.findLast(r=>r.owner===owner&&(args.taskId===undefined||r.id===args.taskId));
+        const record=this.entries.findLast(r=>r.owner===owner&&(taskId.value===undefined||r.id===taskId.value));
         return record?{status:record.status,taskId:record.id,elapsedSec:Math.floor((Date.now()-record.start)/1000),
           ...(record.summary?{result:record.summary}:{})}:{status:'not_found',message:'目前没有查询到本通话的后台任务记录。'};
       }
+      const background=parseBackground(args.background);
       if(item.name!==runName||Object.keys(args).some(k=>k!=='task'&&k!=='background')||typeof args.task!=='string'||
-         (args.background!==undefined&&typeof args.background!=='boolean'))return failure;
+         background===undefined)return failure;
       if(noControl.test(args.task))return failure;
       const task=args.task.replace(/\s+/gu,' ').trim();
       if(!task||[...task].length>400||secret.test(task)||secret.test(task.replace(/\s+/gu,''))||
@@ -148,7 +179,7 @@ export class DirectToolBridge{
           rec.summary=sanitizeToolOutput(raw);rec.status='completed';
         },fail).finally(()=>{operation.removeEventListener('abort',fail);this.inFlight--;});
         launched=true;
-        await until(work,args.background?(this.opts.backgroundGraceMs??400):(this.opts.syncWaitMs??12000),
+        await until(work,background?(this.opts.backgroundGraceMs??400):(this.opts.syncWaitMs??12000),
           AbortSignal.any([signal,operation]));
         if(signal.aborted)return unavailable;
         return rec.status==='running'?{status:rec.status,taskId:rec.id,message:'已在后台交给 WhaleLife 继续执行，请先用自然口语告诉用户正在处理，继续聊天即可，稍后可用 whalelife_task_status 查询结果。'}:

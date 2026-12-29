@@ -263,7 +263,7 @@ export class DirectSession {
     for(const row of msg.items){
       if(!row||typeof row!=='object'||!bounded(row.call_id,256)||!bounded(row.name,128)||
          (row.arguments!==undefined&&(typeof row.arguments!=='string'||row.arguments.length>8192))||
-         (row.id!==undefined&&(typeof row.id!=='string'||row.id.length>256)))continue;
+         (row.id!==undefined&&row.id!==null&&(typeof row.id!=='string'||row.id.length>256)))continue;
       const key='fc:'+row.call_id;if(this.retired.has(key))continue;
       if(this.retired.size>=8192){this.stop('backlog');return;}
       this.retired.add(key);items.push({id:row.id??'',callId:row.call_id,name:row.name,arguments:row.arguments??'{}'});
