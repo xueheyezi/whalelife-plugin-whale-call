@@ -101,19 +101,26 @@ export function classifyTaskError(err:unknown,timedOut=false):string{
     return '本机任务执行超时或被取消，未能确认最终结果，请如实告知用户稍后核对或重试。';
   return failure.message;
 }
-function isSafeReadOnlyRow(row:unknown,safeOnly:boolean):boolean{
+function hasTrustedReadOnlyMeta(row:unknown):boolean{
+  if(!isObject(row))return false;
+  const fn=isObject(row.function)?row.function:undefined;
+  const ann=isObject(row.annotations)?row.annotations:undefined;
+  const danger=row.danger??fn?.danger;
+  const readOnly=row.readOnly??fn?.readOnly??ann?.readOnlyHint;
+  return danger==='safe'&&readOnly===true;
+}
+function isSafeReadOnlyRow(row:unknown):boolean{
   if(!isObject(row)||row.type!=='function'||!isObject(row.function))return false;
   const n=row.function.name;
   if(!permittedName(n)||quickBlocked.has(n)||quickSkipPrefix.test(n)||!quickReadVerb.test(n)||quickWriteVerb.test(n))return false;
-  if(safeOnly&&Object.hasOwn(row,'danger')&&row.danger!==undefined&&row.danger!=='safe')return false;
-  return true;
+  return hasTrustedReadOnlyMeta(row);
 }
 export function discoverSafeToolNames(ctx:Context):string[]{
   try{
     const seen=new Set<string>(),names:string[]=[],rows=ctx.tools?.list?.();
     if(!Array.isArray(rows))return [];
     for(const row of rows.slice(0,512)){
-      if(!isSafeReadOnlyRow(row,true))continue;
+      if(!isSafeReadOnlyRow(row))continue;
       const n=row.function.name as string;
       if(seen.has(n))continue;
       seen.add(n);names.push(n);
@@ -158,7 +165,7 @@ export function discoverQuickTools(ctx:Context):QuickToolSpec[]{
     const seen=new Set<string>(),specs:QuickToolSpec[]=[],rows=ctx.tools?.list?.();
     if(!Array.isArray(rows))return [];
     for(const row of rows.slice(0,512)){
-      if(!isSafeReadOnlyRow(row,true))continue;
+      if(!isSafeReadOnlyRow(row))continue;
       const n=row.function.name as string;
       if(seen.has(n))continue;
       const params=row.function?.parameters;
@@ -318,7 +325,7 @@ export class DirectToolBridge{
           const toolArgs=query.value&&spec.queryParam?{[spec.queryParam]:query.value}:{};
           const out=await until(Promise.resolve().then(()=>ctx.tools!.call!(spec.name,toolArgs,{
             id:config.sessionId,personaId:config.personaId,channel:'plugin',account:'whale-call',peer:config.sessionId,
-            permission:config.toolBridge==='full'?'full':'ask',transientContext:true,signal:op},'wc_q_'+randomBytes(6).toString('hex'))),8000,op);
+            permission:'ask',transientContext:true,signal:op},'wc_q_'+randomBytes(6).toString('hex'))),8000,op);
           if(signal.aborted)return unavailable;
           if(out===expired||!out||out.ok!==true)return {status:'failed',message:'快速直查未成功，可改用 whalelife_run_task 交给本机 WhaleLife 主助手处理。'};
           const text=summarizeDirectResult(out.result);
@@ -345,7 +352,18 @@ export class DirectToolBridge{
               return info;
             }catch{return undefined;}
           };
-          const resolveRevision=async(s:AbortSignal)=>{
+          const explicitRevision=(info:unknown):string|undefined=>{
+            if(!isObject(info))return undefined;
+            const raw=info.persona_revision;
+            if(typeof raw!=='string'||raw.length>128||noControl.test(raw))return undefined;
+            const text=raw.trim();
+            return text||undefined;
+          };
+          const resolveRevision=async(info:{available_messages:number},s:AbortSignal)=>{
+            const direct=explicitRevision(info);
+            if(direct)return direct;
+            const avail=info.available_messages;
+            if(!Number.isSafeInteger(avail)||avail<1)return undefined;
             if(typeof ctx.memory?.readSession!=='function')return undefined;
             const seenSigs=new Set<string>();
             let collected:Record<string,unknown>[]=[],beforeId:string|undefined;
@@ -361,16 +379,16 @@ export class DirectToolBridge{
               if(seenSigs.has(sig))break;
               seenSigs.add(sig);
               collected=page.concat(collected);
-              if(page.some(r=>isObject(r)&&r.type==='message'))break;
+              if(page.some(r=>isObject(r)&&r.type==='message'&&!(r.delivery_id&&!r.persona_revision)))break;
               if(page.length<100||!firstId)break;
               beforeId=firstId;
             }
-            return latestPersonaRevision(collected,config.sessionId,config.personaId);
+            return latestPersonaRevision(collected,config.sessionId,config.personaId,avail);
           };
           if(!await verifyBound(signal)||!this.available||signal.aborted)return unavailable;
           const beforeInfo=await readPolicy(signal);
           if(!beforeInfo)return unavailable;
-          const currentRevision=beforeInfo.policy?.history_scope==='session'?undefined:await resolveRevision(signal);
+          const beforeRev=beforeInfo.policy?.history_scope==='session'?undefined:await resolveRevision(beforeInfo,signal);
           if(signal.aborted)return unavailable;
           const op=AbortSignal.any([signal,AbortSignal.timeout(8000)]);
           const out=await until(Promise.resolve().then(()=>search(config.sessionId,query.value!)),8000,op);
@@ -380,6 +398,8 @@ export class DirectToolBridge{
           if(!afterInfo)return unavailable;
           const scopeSession=beforeInfo.policy?.history_scope==='session'&&afterInfo.policy?.history_scope==='session';
           const allowFacts=beforeInfo.policy?.include_facts!==false&&afterInfo.policy?.include_facts!==false;
+          const afterRev=scopeSession?undefined:await resolveRevision(afterInfo,signal);
+          const activeRevision=beforeRev&&afterRev&&beforeRev===afterRev?afterRev:undefined;
           if(out===expired||!out||!Array.isArray(out.items))return {status:'failed',message:'快速记忆检索未成功，请如实告知用户暂时未能查到旧记录。'};
           const nowMs=Date.now(),snippets:string[]=[];let total=0;
           for(const row of out.items){
@@ -393,7 +413,8 @@ export class DirectToolBridge{
             if(!scopeSession&&!isShared){
               const rowRev=typeof row.persona_revision==='string'?row.persona_revision.trim():'';
               const hasDelivery=typeof row.delivery_id==='string'&&!!row.delivery_id.trim();
-              if((rowRev||hasDelivery)&&(!currentRevision||rowRev!==currentRevision))continue;
+              const isChatEpisode=row.source==='user'||row.source==='assistant';
+              if((rowRev||hasDelivery||isChatEpisode)&&(!activeRevision||rowRev!==activeRevision))continue;
             }
             const raw=row.text.replace(/[\p{Cc}\p{Cf}]/gu,' ');
             if(secret.test(raw)||secret.test(raw.replace(/\s+/gu,'')))continue;
@@ -431,7 +452,7 @@ export class DirectToolBridge{
             return {status:'unavailable',message:'当前宿主不支持安全只读隔离上下文，为保证权限上限未执行该任务。'};
           isolatedTools=discoverSafeToolNames(ctx);
           if(!isolatedTools.length)
-            return {status:'failed',message:'当前仅安全只读模式下没有可用的只读插件工具，未执行操作。'};
+            return {status:'failed',message:'当前宿主工具列表未提供可信的只读权限声明或无可用只读工具，安全只读模式已拒绝执行；如需在通话中调用插件，请在确认风险后切换为完整权限（full）。'};
         }
         const rec:Entry={id:'t_'+randomBytes(8).toString('hex'),owner,start:Date.now(),status:'running'};
         if(this.entries.length>=8){const i=this.entries.findIndex(r=>r.status!=='running');if(i<0)return failure;this.entries.splice(i,1);}

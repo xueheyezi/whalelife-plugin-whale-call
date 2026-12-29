@@ -130,10 +130,11 @@ export function parseDirectConfig(raw:unknown):DirectConfig|null{
     ...(raw.profiles!==undefined?{profiles:parsePersonaProfiles(raw.profiles)}:{})};
 }
 
-export function latestPersonaRevision(rows:readonly Row[],sessionId:string,personaId:string):string|undefined{
-  if(!Array.isArray(rows))return undefined;
+export function latestPersonaRevision(rows:readonly Row[],sessionId:string,personaId:string,available:number):string|undefined{
+  if(!Array.isArray(rows)||!Number.isSafeInteger(available)||available<1)return undefined;
   for(const row of rows.slice(-500).reverse()){
     if(!object(row)||row.type!=='message')continue;
+    if(row.delivery_id&&!row.persona_revision)continue;
     if(row.session!==sessionId||row.persona_id!==personaId)return undefined;
     return clean(row.persona_revision,128)||undefined;
   }

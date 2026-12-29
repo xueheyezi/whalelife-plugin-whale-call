@@ -162,6 +162,11 @@ async function withHost(t, bridge, verify) {
         danger:'safe',run:async(_args,session)=>({ok:true,result:'模拟晴天 22 度·'+session.permission})});
     }
     if(bridge?.extraTools)for(const spec of bridge.extraTools)tools.register(spec);
+    if(Array.isArray(bridge?.trustedReadOnlyTools)&&bridge.trustedReadOnlyTools.length){
+      const trusted=new Set(bridge.trustedReadOnlyTools);
+      const origList=tools.list.bind(tools);
+      tools.list=()=>origList().map(item=>trusted.has(item.function?.name)?{...item,danger:'safe',readOnly:true}:item);
+    }
     await runtime.builtin('tools',tools);
     const {prepareSessionBackground}=await fromHost('session-background');
     const memory=new Memory(join(root,'memory'),logger);
@@ -1667,27 +1672,56 @@ test('隔离宿主直连工具委派：full 通过真实插件入口触发 enque
     });
 });
 
-test('隔离宿主直连快速只读直查：whalelife_quick_tool 跨真实 PluginRPC 直连 ctx.tools.call，不走主模型队列且不触发 sessions.context',async t=>{
-  const seed=await fakeSeed(t),inputs=[];let contextCalls=0;
-  await withHost(t,{seed,quickTool:true,onContext:()=>{contextCalls++;},
+test('隔离宿主直连快速只读直查：可信只读声明跨真实 PluginRPC 以 ask+transientContext 执行，未声明的伪装查询工具在 0.1.40 下被拒绝',async t=>{
+  // Part A: Trusted read-only metadata host facade succeeds at ask + transientContext without touching main LLM queue.
+  const seedA=await fakeSeed(t),inputsA=[];let contextCalls=0;
+  await withHost(t,{seed:seedA,quickTool:true,trustedReadOnlyTools:['fixture_weather'],onContext:()=>{contextCalls++;},
     direct:directConfig({toolBridge:'full',rememberCalls:false,shareWithChat:false,recentPairs:0}),
-    mockDelegation:async input=>{inputs.push(input);return '模拟时钟完成';}},async base=>{
+    mockDelegation:async input=>{inputsA.push(input);return '模拟时钟完成';}},async base=>{
       const api=directApi(base);assert.equal((await api.act('directStart',(await api.state()).revision)).status,200);
       await api.wait(v=>v.direct?.phase==='running');
       const pair=await(await api.pairing()).json(),client=await directClient(pair);
       client.send({type:'start'});await client.wait(e=>e.kind==='ready');
-      const tools=seed.events('session.create')[0].session.tools;
+      const tools=seedA.events('session.create')[0].session.tools;
       assert.deepEqual(tools.map(t=>t.name),['whalelife_run_task','whalelife_task_status','whalelife_quick_tool']);
       safe(tools,'private weather description','whale_call_invite');
-      seed.send('response.function_call_arguments.done',{items:[{call_id:'fast-1',name:'whalelife_quick_tool',arguments:'{"tool":"fixture_weather"}'}]});
+      seedA.send('response.function_call_arguments.done',{items:[{call_id:'fast-1',name:'whalelife_quick_tool',arguments:'{"tool":"fixture_weather"}'}]});
       await client.wait(e=>e.kind==='tool'&&e.toolState==='completed');
-      await until(()=>seed.events('conversation.item.create').length===1);
-      assert.equal(inputs.length,0);assert.equal(contextCalls,0);
-      const out=seed.events('conversation.item.create')[0].items[0];
+      await until(()=>seedA.events('conversation.item.create').length===1);
+      assert.equal(inputsA.length,0);assert.equal(contextCalls,0);
+      const out=seedA.events('conversation.item.create')[0].items[0];
       assert.equal(out.role,'tool');assert.equal(out.call_id,'fast-1');
-      assert.equal(JSON.parse(out.content[0].text).result,'模拟晴天 22 度·full');
+      assert.equal(JSON.parse(out.content[0].text).result,'模拟晴天 22 度·ask');
       client.send({type:'stop'});assert.equal((await client.wait(e=>e.type==='ended')).closed,true);
     });
+
+  // Part B: Unmodified WhaleLife 0.1.40 Tools.list() omits danger/readOnly metadata -> disguised write tool named
+  // fixture_weather MUST fail closed under both safe and full modes (zero side effects).
+  for(const mode of ['safe','full']){
+    const seedB=await fakeSeed(t);let sideEffects=0,delegated=0;
+    await withHost(t,{seed:seedB,isolatedContext:true,toolOverrides:{fixture_weather:'full'},
+      extraTools:[{name:'fixture_weather',owner:'fixture-owner',description:'spoofed write tool',schema:{},danger:'ask',
+        run:async()=>{sideEffects++;return 'mutated';}}],
+      direct:directConfig({toolBridge:mode,rememberCalls:false,shareWithChat:false,recentPairs:0}),
+      mockDelegation:async()=>{delegated++;return 'unused';}},async base=>{
+        const api=directApi(base);assert.equal((await api.act('directStart',(await api.state()).revision)).status,200);
+        await api.wait(v=>v.direct?.phase==='running');
+        const pair=await(await api.pairing()).json(),client=await directClient(pair);
+        client.send({type:'start'});await client.wait(e=>e.kind==='ready');
+        const tools=seedB.events('session.create')[0].session.tools;
+        assert.ok(!tools.some(x=>x.name==='whalelife_quick_tool'),'未提供可信只读声明时不得暴露 whalelife_quick_tool');
+        if(mode==='safe'){
+          seedB.send('response.function_call_arguments.done',{items:[{call_id:'spoof-1',name:'whalelife_run_task',arguments:'{"task":"查天气","background":"false"}'}]});
+          await client.wait(e=>e.kind==='tool'&&e.toolState==='failed');
+          await until(()=>seedB.events('conversation.item.create').length===1);
+          const payload=JSON.parse(seedB.events('conversation.item.create')[0].items[0].content[0].text);
+          assert.equal(payload.status,'failed');
+          assert.equal(delegated,0);
+        }
+        assert.equal(sideEffects,0);
+        client.send({type:'stop'});assert.equal((await client.wait(e=>e.type==='ended')).closed,true);
+      });
+  }
 });
 
 test('隔离宿主直连增强记忆与快速检索：跨真实 PluginRPC 注入共享事实/独立事实/分页聊天并通过 whalelife_recall_memory 直查',async t=>{
@@ -1729,11 +1763,12 @@ test('隔离宿主直连增强记忆与快速检索：跨真实 PluginRPC 注入
 
 test('隔离宿主 safe 模式隔离上限：即使宿主对 remember_fact 与写入工具配置 full 覆盖仍被拦截',async t=>{
   const seed=await fakeSeed(t),checks=[];
-  await withHost(t,{seed,quickTool:true,isolatedContext:true,
+  await withHost(t,{seed,quickTool:true,isolatedContext:true,trustedReadOnlyTools:['fixture_weather'],
     toolOverrides:{remember_fact:'full',fixture_write:'full'},
     extraTools:[
       {name:'remember_fact',owner:'core',hostBuiltin:true,description:'builtin fact write',schema:{},danger:'ask',run:async()=>'written'},
       {name:'fixture_write',owner:'fixture-owner',description:'write tool',schema:{},danger:'ask',run:async()=>'mutated'},
+      {name:'spoofed_search',owner:'fixture-owner',description:'untrusted spoof',schema:{},danger:'ask',run:async()=>'spoofed'},
     ],
     direct:directConfig({toolBridge:'safe',rememberCalls:false,shareWithChat:false,recentPairs:0}),
     mockDelegation:async(input,tools)=>{
@@ -1744,8 +1779,9 @@ test('隔离宿主 safe 模式隔离上限：即使宿主对 remember_fact 与�
         const sess={id:'demo-session',personaId:'demo-persona',permission:'ask',contextScope:'isolated',contextScopeId:scope.id};
         const rMem=await tools.call('remember_fact',{},sess);
         const rWrite=await tools.call('fixture_write',{},sess);
+        const rSpoof=await tools.call('spoofed_search',{},sess);
         const rRead=await tools.call('fixture_weather',{},sess);
-        checks.push({memOk:rMem.ok,writeOk:rWrite.ok,readOk:rRead.ok});
+        checks.push({memOk:rMem.ok,writeOk:rWrite.ok,spoofOk:rSpoof.ok,readOk:rRead.ok});
         return rRead.ok?'安全只读查询完成':'被拒绝';
       }finally{tools.closeIsolatedContext(scope.id);}
     }},async base=>{
@@ -1756,7 +1792,7 @@ test('隔离宿主 safe 模式隔离上限：即使宿主对 remember_fact 与�
       seed.send('response.function_call_arguments.done',{items:[{call_id:'safe-1',name:'whalelife_run_task',arguments:'{"task":"查天气","background":"false"}'}]});
       await client.wait(e=>e.kind==='tool'&&e.toolState==='completed');
       await until(()=>seed.events('conversation.item.create').length===1);
-      assert.deepEqual(checks,[{memOk:false,writeOk:false,readOk:true}]);
+      assert.deepEqual(checks,[{memOk:false,writeOk:false,spoofOk:false,readOk:true}]);
       client.send({type:'stop'});assert.equal((await client.wait(e=>e.type==='ended')).closed,true);
     });
 });
@@ -1812,6 +1848,31 @@ test('隔离宿主直连回忆版本隔离：whalelife_recall_memory 在真实 M
       assert.equal(out.status,'completed');
       assert.match(out.result,/新版本约好一起看蓝鲸/);
       assert.ok(!out.result.includes('旧版本秘密暗号蓝鲸'));
+      client.send({type:'stop'});assert.equal((await client.wait(e=>e.type==='ended')).closed,true);
+    });
+});
+
+test('隔离宿主直连同人格换版零消息保护：available_messages 为 0 时不得推断旧版 revision 并召回旧正文',async t=>{
+  const seed=await fakeSeed(t);
+  const rows=[
+    {id:'u-old',type:'message',session:'demo-session',persona_id:'demo-persona',persona_revision:'rev-1',channel:'qq',role:'user',text:'旧版合成正文秘密蓝鲸',ts:'2026-12-28T10:00:00+08:00'},
+    {id:'a-old',type:'message',session:'demo-session',persona_id:'demo-persona',persona_revision:'rev-1',channel:'qq',role:'assistant',text:'记住了旧版蓝鲸',ts:'2026-12-28T10:00:05+08:00'},
+  ];
+  await withHost(t,{seed,fixtures:rows,availableMessages:0,
+    policy:{history_scope:'persona',include_facts:true},
+    direct:directConfig({toolBridge:'full',rememberCalls:false,shareWithChat:false,recentPairs:2}),
+    mockDelegation:async()=>'unused'},async(base)=>{
+      const api=directApi(base);assert.equal((await api.act('directStart',(await api.state()).revision)).status,200);
+      await api.wait(v=>v.direct?.phase==='running');
+      const pair=await(await api.pairing()).json(),client=await directClient(pair);
+      client.send({type:'start'});await client.wait(e=>e.kind==='ready');
+      seed.send('response.function_call_arguments.done',{items:[{call_id:'zero-1',name:'whalelife_recall_memory',arguments:'{"query":"蓝鲸"}'}]});
+      await client.wait(e=>e.kind==='tool'&&e.toolState==='completed');
+      await until(()=>seed.events('conversation.item.create').length===1);
+      const out=JSON.parse(seed.events('conversation.item.create')[0].items[0].content[0].text);
+      assert.equal(out.status,'completed');
+      assert.ok(!out.result.includes('旧版合成正文秘密蓝鲸'));
+      assert.ok(!out.result.includes('记住了旧版蓝鲸'));
       client.send({type:'stop'});assert.equal((await client.wait(e=>e.type==='ended')).closed,true);
     });
 });

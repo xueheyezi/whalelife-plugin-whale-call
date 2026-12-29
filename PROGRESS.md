@@ -16,6 +16,9 @@
   - `safe` 模式权限上限：`whalelife_run_task` 在 `safe` 模式下要求 `sessions.isolatedContext === true`（缺失则 fail-closed）并强制传递 `context: { mode: 'isolated', tools: safeTools }`，阻断宿主单工具 `full` 覆盖（含默认 `remember_fact: 'full'`）与非只读插件工具；`whalelife_quick_tool` 透传 `transientContext: true` 并进一步收紧只读动词白名单。
   - 邀请令牌诊断脱敏：`whale_call_invite` 返回 `token` 字段配合 `#token=` 链接（`receipt` 仍不含 `url` 与 `token`），触发 WhaleLife `0.1.40` `Diagnostics` 自动学习并全局脱敏为 `[REDACTED]`。
   - 记忆召回版本与授权重核：`whalelife_recall_memory` 强制要求 `sessions.context` 可用，按 `history_scope` 限定最新 `persona_revision` 与 `persona_id`，并在 `search()` 返回前重新核对 `history_enabled` 与 `include_facts`（过滤 `cognition`/共享事实）；`DirectPersonaPlan.prepare()` 在读取事实后及最终返回前均重核 `include_facts`。
+- **独立复核二轮加固（针对 `WC20R2T9` 报告）**：
+  - 可信只读声明强制 fail-closed：`isSafeReadOnlyRow()` 与 `discoverQuickTools()` 强制要求工具元数据具备 `danger: 'safe'` 且 `readOnly: true`（拒绝仅凭名称伪装的查询工具及 WhaleLife `0.1.40` 未暴露权限元数据的工具）；`whalelife_quick_tool` 固定以 `permission: 'ask'`（绝不升权为 `'full'`）与 `transientContext: true` 调用。
+  - 人格换版 `available_messages === 0` 保护：`latestPersonaRevision()` 与 `whalelife_recall_memory` 在 `available_messages < 1`（或换版后前后快照 `available_messages` / 版本不一致）时绝不从最后一条旧消息推断当前 revision，并过滤所有带版本、投递标识或对话来源（`user`/`assistant`）的旧消息。
 
 ## 第二十四阶段 v0.19.2 · 精简项目说明与安装指引（聚焦浏览器/手机 PWA 直连当前实现）
 

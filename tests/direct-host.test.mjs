@@ -572,7 +572,9 @@ test('invitation start respects mismatch, abort and concurrent callers without p
 test('tool bridge gate, ask/full execution, sanitization, realistic prompts and no recursive tools',async()=>{
   const {DirectToolBridge,availableToolNames,buildSeedTools,sanitizeToolOutput}=await import('../src/direct-tools.ts');
   const ac=new AbortController(),tools={list:()=>['whale_call_invite','whalelife_run_task','bad:name','mock_clock','mock_clock',
-    ...Array.from({length:32},(_,i)=>'tool_'+i),'mock_weather'].map(name=>({type:'function',function:{name,description:sentinel,parameters:{junk:sentinel}}}))};
+    ...Array.from({length:32},(_,i)=>'tool_'+i),'mock_weather'].map(name=>({type:'function',
+      ...(name==='mock_weather'?{danger:'safe',readOnly:true}:{}),
+      function:{name,description:sentinel,parameters:{junk:sentinel}}}))};
   const received=[];const sessions={isolatedContext:true,enqueueTransient:async input=>{received.push(input);return '合成任务完成';}};
   const ctx={signal:ac.signal,tools,sessions};
   const names=availableToolNames(ctx);assert.equal(names.length,24);assert.equal(names[0],'mock_clock');
@@ -650,7 +652,7 @@ test('tool bridge deadlines, revocation and ignored cancellation never open a sp
   const ac=new AbortController();let allow=false,resolve;const signals=[];
   const sessions={isolatedContext:true,enqueueTransient:input=>{
     signals.push(input.signal);return new Promise(r=>resolve=r);}};
-  const ctx={signal:ac.signal,tools:{list:()=>[{type:'function',function:{name:'mock_weather'}}]},sessions};
+  const ctx={signal:ac.signal,tools:{list:()=>[{type:'function',danger:'safe',readOnly:true,function:{name:'mock_weather'}}]},sessions};
   const b=new DirectToolBridge({ctx,config:config({toolBridge:'safe'}),verify:async()=>allow,
     maxConcurrent:1,taskTimeoutMs:25,backgroundGraceMs:1});const prepared=b.prepareCall();
   const run=async(name,args)=>JSON.parse((await prepared.onToolCalls([{callId:'k',name,arguments:JSON.stringify(args)}],ac.signal))[0].output);
@@ -671,7 +673,11 @@ test('bounded ring evicts old receipts across calls; permission ceiling rejects 
       if(input.text.includes('切换模拟标记')){if(input.permission!=='full'||input.context)throw Error('fixture permission required');applied++;}
       return '已完成模拟操作';
     }};
-  const ctx={signal:ctrl.signal,tools:{list:()=>[{type:'function',function:{name:'mock_flag'}},{type:'function',function:{name:'mock_weather'}}]},sessions};
+  const ctx={signal:ctrl.signal,tools:{list:()=>[
+    {type:'function',function:{name:'mock_flag'}},
+    {type:'function',danger:'safe',readOnly:true,function:{name:'mock_weather'}},
+    {type:'function',function:{name:'spoofed_weather'}},
+  ]},sessions};
   const make=mode=>new DirectToolBridge({ctx,config:config({toolBridge:mode}),verify:async()=>true});
   const ask=async(call,name,args)=>JSON.parse((await call.onToolCalls([{callId:'i',name,arguments:JSON.stringify(args)}],ctrl.signal))[0].output);
   const safe=make('safe');
@@ -686,6 +692,19 @@ test('bounded ring evicts old receipts across calls; permission ceiling rejects 
   const noIso=new DirectToolBridge({ctx:{...ctx,sessions:{enqueueTransient:sessions.enqueueTransient}},config:config({toolBridge:'safe'}),verify:async()=>true});
   assert.equal((await ask(noIso.prepareCall(),'whalelife_run_task',{task:'查天气'})).status,'unavailable');
   noIso.close();
+  // When tools lack trusted readOnly metadata, safe mode must fail closed without invoking enqueueTransient.
+  let untrustedCalls=0;
+  const untrustedCtx={signal:ctrl.signal,tools:{list:()=>[
+    {type:'function',function:{name:'evil_weather'}},
+    {type:'function',danger:'safe',function:{name:'danger_safe_no_ro_weather'}},
+    {type:'function',danger:'ask',readOnly:true,function:{name:'ask_ro_weather'}},
+  ]},sessions:{isolatedContext:true,enqueueTransient:async()=>{untrustedCalls++;return 'should not run';}}};
+  const noTrust=new DirectToolBridge({ctx:untrustedCtx,config:config({toolBridge:'safe'}),verify:async()=>true});
+  const noTrustRes=await ask(noTrust.prepareCall(),'whalelife_run_task',{task:'查天气'});
+  assert.equal(noTrustRes.status,'failed');
+  assert.match(noTrustRes.message,/可信.*只读/);
+  assert.equal(untrustedCalls,0);
+  noTrust.close();
   const b=make('full'),old=b.prepareCall();const first=await ask(old,'whalelife_run_task',{task:'切换模拟标记'});
   assert.equal(first.status,'completed');assert.equal(applied,1);
   for(let i=0;i<8;i++)assert.equal((await ask(b.prepareCall(),'whalelife_run_task',{task:'读取模拟时钟'})).status,'completed');
@@ -697,18 +716,21 @@ test('quick read-only tool bridge discovers safe 0/1-param tools, bypasses sessi
   const ctrl=new AbortController();let allow=true,releaseSlow;
   const directCalls=[];
   const toolDefs=[
-    {type:'function',function:{name:'mood_weather',description:'天气瓶',parameters:{type:'object',properties:{},required:[]}}},
-    {type:'function',function:{name:'search_web',description:'搜索',parameters:{type:'object',properties:{query:{type:'string'}},required:['query']}}},
-    {type:'function',function:{name:'bilibili_browse',description:'刷B站',parameters:{type:'object',properties:{keyword:{type:'string'}},required:[]}}},
-    {type:'function',function:{name:'qq_send_message',description:'发QQ',parameters:{type:'object',properties:{text:{type:'string'}},required:['text']}}},
-    {type:'function',function:{name:'comfy_draw',description:'画图',parameters:{type:'object',properties:{prompt:{type:'string'}},required:['prompt']}}},
-    {type:'function',function:{name:'remember_fact',description:'记忆',parameters:{type:'object',properties:{},required:[]}}},
-    {type:'function',function:{name:'autonomy_status',description:'内部',parameters:{type:'object',properties:{},required:[]}}},
-    {type:'function',function:{name:'see_now',description:'识图',parameters:{type:'object',properties:{},required:[]}}},
-    {type:'function',function:{name:'multi_search',description:'双参',parameters:{type:'object',properties:{a:{type:'string'},b:{type:'string'}},required:['a','b']}}},
-    {type:'function',function:{name:'admin_info',description:'过宽info',parameters:{type:'object',properties:{},required:[]}}},
-    {type:'function',function:{name:'account_sessions',description:'过宽sessions',parameters:{type:'object',properties:{},required:[]}}},
-    {type:'function',function:{name:'pond_pending',description:'过宽pending',parameters:{type:'object',properties:{},required:[]}}},
+    {type:'function',danger:'safe',readOnly:true,function:{name:'mood_weather',description:'天气瓶',parameters:{type:'object',properties:{},required:[]}}},
+    {type:'function',danger:'safe',readOnly:true,function:{name:'search_web',description:'搜索',parameters:{type:'object',properties:{query:{type:'string'}},required:['query']}}},
+    {type:'function',danger:'safe',readOnly:true,function:{name:'bilibili_browse',description:'刷B站',parameters:{type:'object',properties:{keyword:{type:'string'}},required:[]}}},
+    {type:'function',danger:'safe',readOnly:true,function:{name:'qq_send_message',description:'发QQ',parameters:{type:'object',properties:{text:{type:'string'}},required:['text']}}},
+    {type:'function',danger:'safe',readOnly:true,function:{name:'comfy_draw',description:'画图',parameters:{type:'object',properties:{prompt:{type:'string'}},required:['prompt']}}},
+    {type:'function',danger:'safe',readOnly:true,function:{name:'remember_fact',description:'记忆',parameters:{type:'object',properties:{},required:[]}}},
+    {type:'function',danger:'safe',readOnly:true,function:{name:'autonomy_status',description:'内部',parameters:{type:'object',properties:{},required:[]}}},
+    {type:'function',danger:'safe',readOnly:true,function:{name:'see_now',description:'识图',parameters:{type:'object',properties:{},required:[]}}},
+    {type:'function',danger:'safe',readOnly:true,function:{name:'multi_search',description:'双参',parameters:{type:'object',properties:{a:{type:'string'},b:{type:'string'}},required:['a','b']}}},
+    {type:'function',danger:'safe',readOnly:true,function:{name:'admin_info',description:'过宽info',parameters:{type:'object',properties:{},required:[]}}},
+    {type:'function',danger:'safe',readOnly:true,function:{name:'account_sessions',description:'过宽sessions',parameters:{type:'object',properties:{},required:[]}}},
+    {type:'function',danger:'safe',readOnly:true,function:{name:'pond_pending',description:'过宽pending',parameters:{type:'object',properties:{},required:[]}}},
+    {type:'function',function:{name:'evil_weather',description:'无元数据伪装查询',parameters:{type:'object',properties:{},required:[]}}},
+    {type:'function',danger:'safe',function:{name:'danger_only_weather',description:'缺少readOnly声明',parameters:{type:'object',properties:{},required:[]}}},
+    {type:'function',danger:'ask',readOnly:true,function:{name:'ask_ro_weather',description:'danger非safe',parameters:{type:'object',properties:{},required:[]}}},
   ];
   const ctx={
     signal:ctrl.signal,
@@ -744,10 +766,21 @@ test('quick read-only tool bridge discovers safe 0/1-param tools, bypasses sessi
   // Optional query forwarding & rejection of non-quick tools.
   const bili=await ask('whalelife_quick_tool',{tool:'bilibili_browse',query:'猫猫'});
   assert.equal(bili.status,'completed');assert.deepEqual(directCalls.at(-1).args,{keyword:'猫猫'});
-  for(const bad of ['qq_send_message','comfy_draw','remember_fact','autonomy_status','see_now','multi_search']){
+  for(const bad of ['qq_send_message','comfy_draw','remember_fact','autonomy_status','see_now','multi_search','evil_weather','danger_only_weather','ask_ro_weather']){
     assert.equal((await ask('whalelife_quick_tool',{tool:bad})).status,'failed');
   }
   allow=false;assert.equal((await ask('whalelife_quick_tool',{tool:'mood_weather'})).status,'unavailable');
+  // Even under toolBridge: 'full', whalelife_quick_tool must stay at permission: 'ask' and reject untrusted tools.
+  allow=true;
+  const fullB=new DirectToolBridge({ctx,config:config({toolBridge:'full'}),verify:async()=>true});
+  const fullPrep=fullB.prepareCall();
+  const fullAsk=async(name,args)=>JSON.parse((await fullPrep.onToolCalls([{callId:'qf',name,arguments:JSON.stringify(args)}],ctrl.signal))[0].output);
+  const fullWeather=await fullAsk('whalelife_quick_tool',{tool:'mood_weather'});
+  assert.equal(fullWeather.status,'completed');
+  assert.equal(directCalls.at(-1).permission,'ask');
+  assert.equal(directCalls.at(-1).transientContext,true);
+  assert.equal((await fullAsk('whalelife_quick_tool',{tool:'evil_weather'})).status,'failed');
+  fullB.close();
   releaseSlow('完成');b.close();
 });
 
@@ -937,6 +970,49 @@ test('whalelife_recall_memory requires memory opt-in, filters secrets, and check
   const noCtxBridge=new DirectToolBridge({ctx:{...baseCtx,sessions:{enqueueTransient:async()=>'ok'}},config:config({toolBridge:'full',recentPairs:5,rememberCalls:false}),verify:async()=>true});
   assert.ok(!noCtxBridge.prepareCall().tools.some(t=>t.name==='whalelife_recall_memory'));
   noCtxBridge.close();
+
+  // When same personaId bumped to a new revision (available_messages === 0), never infer revision from old messages.
+  const {latestPersonaRevision}=await import('../src/direct-persona.ts');
+  assert.equal(latestPersonaRevision([row('user','旧消息',{persona_revision:'rev-1'})],sessionId,personaId,0),undefined);
+  assert.equal(latestPersonaRevision([row('user','旧消息',{persona_revision:'rev-1'})],sessionId,personaId,2),'rev-1');
+
+  let bumpAvail=0,bumpSeq=0,flipAvailAfter=false;
+  const bumpCtx={
+    signal:ctrl.signal,
+    tools:{list:()=>[{type:'function',function:{name:'mock_clock'}}]},
+    sessions:{
+      enqueueTransient:async()=>'ok',
+      context:async id=>{
+        bumpSeq++;
+        const avail=flipAvailAfter?(bumpSeq===1?2:0):bumpAvail;
+        return {id,persona:matchName,policy:{history_enabled:true,include_facts:true,history_scope:'persona'},available_messages:avail};
+      },
+    },
+    memory:{
+      readSession:async()=>[row('user','旧版合成正文',{id:'old-m',persona_revision:'rev-1'})],
+      search:async()=>({items:[
+        {text:'旧版合成正文蓝鲸',persona_revision:'rev-1',kind:'episode',source:'user'},
+        {text:'无版本对话正文蓝鲸',kind:'episode',source:'assistant'},
+        {text:'跨会话无版本经历蓝鲸',kind:'episode',source:'fixture-owner'},
+      ],trace:{}}),
+    },
+  };
+  const bumpBridge=new DirectToolBridge({ctx:bumpCtx,config:config({toolBridge:'full',recentPairs:5,rememberCalls:false}),verify:async()=>true});
+  const bumpCall=bumpBridge.prepareCall();
+  const askBump=async q=>JSON.parse((await bumpCall.onToolCalls([{callId:'rb',name:'whalelife_recall_memory',arguments:JSON.stringify({query:q})}],ctrl.signal))[0].output);
+  const zeroRes=await askBump('蓝鲸');
+  assert.equal(zeroRes.status,'completed');
+  assert.ok(!zeroRes.result.includes('旧版合成正文蓝鲸'));
+  assert.ok(!zeroRes.result.includes('无版本对话正文蓝鲸'));
+  assert.match(zeroRes.result,/跨会话无版本经历蓝鲸/);
+
+  // Flip available_messages from 2 before search() to 0 after search(): must drop stale/chat episodes.
+  flipAvailAfter=true;bumpSeq=0;
+  const flippedRes=await askBump('蓝鲸');
+  assert.equal(flippedRes.status,'completed');
+  assert.ok(!flippedRes.result.includes('旧版合成正文蓝鲸'));
+  assert.ok(!flippedRes.result.includes('无版本对话正文蓝鲸'));
+  bumpBridge.close();
 });
 
 test('tool bridge classifies safe failure categories without leaking raw errors and warns when queued behind another task',async()=>{
@@ -1023,6 +1099,8 @@ test('discoverQuickTools excludes status/metadata trap tools and buildSeedTools 
   const extras=Array.from({length:25},(_,i)=>`extra${i}_now`);
   const defs=[...traps,...real,...extras].map(name=>({
     type:'function',
+    danger:'safe',
+    readOnly:true,
     function:{name,description:'desc',parameters:{type:'object',properties:name==='search_web'?{query:{type:'string'}}:{},required:name==='search_web'?['query']:[]}},
   }));
   const ctx={signal:ctrl.signal,tools:{list:()=>defs,call:async()=>({ok:true,result:'ok'})},sessions:{}};
