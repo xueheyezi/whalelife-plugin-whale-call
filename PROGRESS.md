@@ -1,5 +1,12 @@
 # 鲸语开发记录
 
+## 第二十一阶段 v0.18.2 · 优化通话插件队列提示、并发上限与全插件工具指引
+
+- **实机复盘**：`v0.18.1` 通话中 QQ 消息与心情天气瓶均已正常走通；画图失败系本机 ComfyUI 启动报错 `AssertionError: Torch not compiled with CUDA enabled` 导致插件等待 4 分钟超时，进而占满原并发上限（2）并阻塞同会话队列，且通用失败文案与 24 个工具示例名使语音模型将队列占满/未列出的插件（鱼塘来信、P 站、B 站）误判为“无权限/不可用”。
+- **修复与增强（`src/direct-tools.ts`、`src/direct-persona.ts`）**：
+  - 将默认单通调用上限由 6 提至 12、并发上限由 2 提至 4，并将队列占满与次数上限分别返回明确的非隐私提示，避免模型误报“没权限/不能用”；`whalelife_task_status` 在 `running` 时明确要求如实告知等待中。
+  - 在 `whalelife_run_task` 描述与系统提示中明确声明工具名列表仅为部分示例，覆盖全部已启用插件（QQ 消息/语音/发图、画图、天气、鱼塘来信、B 站、P 站等），不要因示例未列全或历史失败记录直接拒答。
+
 ## 第二十阶段 v0.18.1 · 修复豆包实时语音 Function Calling 布尔字符串入参及多插件工具列表截断
 
 - **实机诊断定位根因**：真人实测通话中豆包 Seeduplex 3.0 正常触发了 `response.function_call_arguments.done`（`whalelife_run_task`），但云端模型将 JSON Schema 的布尔字段 `background` 序列化为字符串（`"false"` / `"true"`），被 `DirectToolBridge` 严格 `typeof === 'boolean'` 校验拦下并返回失败。

@@ -627,11 +627,13 @@ test('tool bridge scopes task status per call; background survives hangup, reloa
   const runSyncStr=(call,signal)=>ask(call,'whalelife_run_task',{task:'字符串同步任务',background:'false'},signal);
   const stat=(call,id,signal)=>ask(call,'whalelife_task_status',id===undefined?{}:{taskId:id},signal);
   const results=await Promise.all([run(),run()]);assert.deepEqual(results.map(r=>r.status).sort(),['failed','running']);
+  assert.match(results.find(r=>r.status==='failed').message,/队列/);
   const id=results.find(r=>r.taskId).taskId;
-  assert.equal((await stat(old,id)).status,'running');assert.equal((await stat(other,id)).status,'not_found');
+  const runningStat=await stat(old,id);assert.equal(runningStat.status,'running');assert.match(runningStat.message,/仍在执行中/);assert.equal((await stat(other,id)).status,'not_found');
   allow=false;assert.equal((await stat(old,id)).status,'unavailable');allow=true;
   waiters.shift()('第一项完成');await delay(5);assert.equal((await stat(old,id)).result,'第一项完成');
-  const second=await runStr(old);assert.equal(second.status,'running');assert.equal((await run()).status,'failed');
+  const second=await runStr(old);assert.equal(second.status,'running');
+  const overQuota=await run();assert.equal(overQuota.status,'failed');assert.match(overQuota.message,/上限/);
   callStop.abort();assert.equal(queries[1].signal.aborted,false);waiters.shift()('第二项完成');await delay(5);
   const newSignal=new AbortController().signal;assert.equal((await stat(other,second.taskId,newSignal)).status,'not_found');
   // "false" string must wait synchronously rather than treating a non-empty string as truthy background=true.
