@@ -23,13 +23,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const tail = (text, limit = 1200) => (text.length <= limit ? text : text.slice(-limit));
 
 function parseArgs(argv) {
-  const opts = { whalelife: '', assetUrl: '', version: '', sizeBytes: 0, sha256: '', playwright: '', report: '' };
+  const opts = { whalelife: '', assetUrl: '', iconUrl: '', version: '', sizeBytes: 0, sha256: '', playwright: '', report: '' };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     const next = argv[i + 1];
     if (!next) throw new Error(`参数缺少值：${flag}`);
     if (flag === '--whalelife') opts.whalelife = resolve(next);
     else if (flag === '--asset-url') opts.assetUrl = next;
+    else if (flag === '--icon-url') opts.iconUrl = next;
     else if (flag === '--version') opts.version = next;
     else if (flag === '--size-bytes') opts.sizeBytes = Number(next);
     else if (flag === '--sha256') opts.sha256 = next.toLowerCase();
@@ -40,7 +41,7 @@ function parseArgs(argv) {
   }
   if (!opts.whalelife || !opts.assetUrl || !opts.version || !Number.isSafeInteger(opts.sizeBytes) ||
       opts.sizeBytes < 1 || !/^[a-f0-9]{64}$/.test(opts.sha256)) {
-    throw new Error('用法：node scripts/trial-selftest.mjs --whalelife <dir> --asset-url <url> --version <ver> --size-bytes <n> --sha256 <hex> [--playwright <path>] [--report <path>]');
+    throw new Error('用法：node scripts/trial-selftest.mjs --whalelife <dir> --asset-url <url> --version <ver> --size-bytes <n> --sha256 <hex> [--icon-url <url>] [--playwright <path>] [--report <path>]');
   }
   return opts;
 }
@@ -149,7 +150,7 @@ async function runCoreChecks(base, cookie, expectedVersion, opts) {
   assert.equal(htmlRes.status, 200, 'settings HTML 应为 200');
   assert.ok(html.includes('鲸语') && html.includes('id="setupSave"'), '设置页缺少核心标记');
 
-  const state0 = await fetchJson(base, 'plugins/whale-call/state', cookie);
+  const state0 = await fetchJson(base, 'plugins/whale-call/state', cookie, { method: 'POST' });
   assert.equal(state0.status, 200);
   assert.equal(state0.json?.phase, 'disabled', '默认状态必须为 disabled');
 
@@ -259,8 +260,11 @@ async function runCoreChecks(base, cookie, expectedVersion, opts) {
           if (url.startsWith(base)) return route.continue();
           return route.abort();
         });
-        const [pair] = cookie.split('=');
-        await ctx.addCookies([{ name: pair, value: cookie.slice(pair.length + 1), url: base }]);
+        const parsedCookies = cookie.split('; ').filter(Boolean).map((entry) => {
+          const eq = entry.indexOf('=');
+          return { name: entry.slice(0, eq), value: entry.slice(eq + 1), url: base };
+        });
+        await ctx.addCookies(parsedCookies);
         await page.goto(new URL('plugins/whale-call/settings', base).href, { waitUntil: 'networkidle' });
         await page.waitForFunction(() => !!document.querySelector('#setupSave') && !document.querySelector('#setupReload')?.disabled, { timeout: 10_000 });
         await page.evaluate(() => {
@@ -296,7 +300,7 @@ async function runCoreChecks(base, cookie, expectedVersion, opts) {
     return p?.status === 'stopped' ? p : undefined;
   }, 30_000, '插件停用');
   assert.equal((await fetch(new URL('plugins/whale-call/settings', base), { headers: { cookie } })).status, 404);
-  assert.equal((await fetch(new URL('plugins/whale-call/state', base), { headers: { cookie } })).status, 404);
+  assert.equal((await fetch(new URL('plugins/whale-call/state', base), { method: 'POST', headers: { cookie } })).status, 404);
   assert.equal((await fetch(base, { headers: { cookie } })).status, 200);
   assert.equal((await fetchJson(base, 'api/status', cookie)).status, 200);
 
@@ -311,7 +315,7 @@ async function runCoreChecks(base, cookie, expectedVersion, opts) {
     return p?.status === 'active' && p.version === expectedVersion ? p : undefined;
   }, 30_000, '插件恢复启用');
 
-  const stateAfter = await fetchJson(base, 'plugins/whale-call/state', cookie);
+  const stateAfter = await fetchJson(base, 'plugins/whale-call/state', cookie, { method: 'POST' });
   assert.equal(stateAfter.status, 200);
   assert.equal(stateAfter.json?.phase, 'direct');
   assert.equal(stateAfter.json?.direct?.toolBridge, 'safe');
@@ -382,6 +386,22 @@ try {
   }
   assert.equal(truncRejected, true, '截断包必须被 verify-package.mjs 拒绝');
   report.checks.archive = { ok: true, fileCount: verifyJson.fileCount, payloadBytes: verifyJson.payloadBytes, truncatedRejected: true };
+
+  // Optional public icon check
+  if (opts.iconUrl) {
+    const iconRes = await fetch(opts.iconUrl, { signal: AbortSignal.timeout(30_000) });
+    if (!iconRes.ok) throw new Error(`下载公开图标失败：HTTP ${iconRes.status}`);
+    const iconBytes = Buffer.from(await iconRes.arrayBuffer());
+    assert.ok(iconBytes.length >= 24 && iconBytes.length <= 1024 * 1024, `图标大小超限：${iconBytes.length}`);
+    assert.equal(iconBytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', '图标不是有效 PNG');
+    const width = iconBytes.readUInt32BE(16);
+    const height = iconBytes.readUInt32BE(20);
+    assert.ok(width > 0 && height > 0 && width <= 1024 && height <= 1024, `图标尺寸超限：${width}x${height}`);
+    assert.equal(width, 512, `图标宽度非 512：${width}`);
+    assert.equal(height, 512, `图标高度非 512：${height}`);
+    assert.equal(iconBytes.length, 434669, `图标字节数不匹配：${iconBytes.length}`);
+    report.checks.icon = { ok: true, bytes: iconBytes.length, width, height, sha256: sha256(iconBytes) };
+  }
 
   // 2. Build local draft catalog
   const baseCatalog = JSON.parse(await readFile(join(opts.whalelife, 'market', 'catalog.json'), 'utf8'));
@@ -478,7 +498,7 @@ try {
       const p = s.json?.plugins?.find((x) => x.id === PLUGIN_ID);
       return p?.status === 'active' && p.version === opts.version ? p : undefined;
     }, 30_000, '重启后插件自动启用');
-    const state = await fetchJson(restartBase, 'plugins/whale-call/state', cookie);
+    const state = await fetchJson(restartBase, 'plugins/whale-call/state', cookie, { method: 'POST' });
     assert.equal(state.status, 200);
     assert.equal(state.json?.phase, 'direct');
     assert.equal(state.json?.direct?.toolBridge, 'safe');

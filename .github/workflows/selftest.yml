@@ -89,6 +89,7 @@ jobs:
           node scripts/trial-selftest.mjs \
             --whalelife whalelife \
             --asset-url "https://github.com/${REPO}/releases/download/v${INPUT_VERSION}/whale-call-${INPUT_VERSION}.wlpkg.gz" \
+            --icon-url "https://raw.githubusercontent.com/${REPO}/v${INPUT_VERSION}/web-call/icon-512.png" \
             --version "$INPUT_VERSION" \
             --size-bytes "$INPUT_SIZE" \
             --sha256 "$INPUT_SHA256" \

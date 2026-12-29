@@ -93,7 +93,13 @@ test('按宿主导出的真实类型检查发布入口', async () => {
   config.compilerOptions.paths.whalelife = [resolve(host, pkg.exports)];
   const parsed = ts.parseJsonConfigFileContent(config, ts.sys, process.cwd());
   const program = ts.createProgram([join(output, 'index.ts')], parsed.options);
-  const errors = ts.getPreEmitDiagnostics(program).filter(d => !d.file || d.file.fileName.startsWith(output));
+  const norm = p => p.replaceAll('\\', '/');
+  const outPrefix = process.platform === 'win32' ? norm(output).toLowerCase() : norm(output);
+  const inOutput = fileName => {
+    const f = process.platform === 'win32' ? norm(fileName).toLowerCase() : norm(fileName);
+    return f.startsWith(outPrefix);
+  };
+  const errors = ts.getPreEmitDiagnostics(program).filter(d => !d.file || inOutput(d.file.fileName));
   assert.equal(errors.length, 0, errors.map(e => ts.flattenDiagnosticMessageText(e.messageText, '\n')).join('\n'));
 });
 

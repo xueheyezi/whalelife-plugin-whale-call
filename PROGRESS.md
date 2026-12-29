@@ -1,5 +1,10 @@
 # 鲸语开发记录
 
+## 第二十三阶段 v0.19.1 · 修复 WhaleLife 0.1.40 导出类型检查（TS2774）与跨平台发布自测
+
+- **宿主导出类型兼容修复（`src/direct-tools.ts`）**：将 `sessions.enqueueTransient` 条件判断改为 `typeof sessions.enqueueTransient==='function'`，消除在 WhaleLife `v0.1.40` 真实导出类型下的 `TS2774` 报错。
+- **跨平台验证与自测修正（`tests/host.integration.mjs`、`scripts/trial-selftest.mjs`、`.github/workflows/selftest.yml`）**：规范化 Windows 宿主类型检查的路径分隔符与大小写过滤，避免漏报；将 `trial-selftest.mjs` 中 `plugins/whale-call/state` 全部改为 `POST`，支持多 cookie 解析及 `--icon-url` 公开图标校验。
+
 ## 第二十二阶段 v0.19.0 · 通话工具调用低延迟优化（只读秒查通道、轻量化绑定校验与动作即时回应）
 
 - **实机时延拆解**：实测日志显示 `v0.18.2` 下 QQ 消息、天气与画图发图均已正常闭环，但单次 `verifyBound` 串行调用两次 `sessions.context` 扫库白耗约 1 秒；强迫每次 QQ 发送先查收件人列表多绕一轮主模型（约 3 秒）；简单只读工具（如 200ms 的 `mood_weather`）也要经 26 万 token 主模型两轮推理（约 6–7 秒）；动作类任务同步死等导致长达 12 秒无声等待。

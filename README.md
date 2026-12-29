@@ -2,6 +2,8 @@
 
 WhaleLife 独立社区插件。支持通过 **浏览器 / 手机竖屏 PWA 直连**（推荐，超低延迟、支持本地瞬时打断与双向通话记忆）或 **QQ 语音通话** 与指定人格进行实时语音对话。
 
+**v0.19.1 修复宿主类型兼容声明并完善跨平台自测。** 修复 `src/direct-tools.ts` 在 WhaleLife 0.1.40 导出类型下的条件检查（TS2774）及 Windows 宿主类型检查过滤路径规范化。
+
 **v0.19.0 通话工具调用低延迟优化。** 扩展了 `v0.18.0` 的直连通话工具委派能力（`toolBridge`，默认关闭）：
 
 - 新增只读秒查通道 `whalelife_quick_tool`：宿主支持 `ctx.tools.call` 时，按严格白名单筛选无副作用、无参数或单字符串参数的只读查询工具（排除发送、写入、画图、控制、记忆/排查内置、多模态及隐私文件类工具），独立并发上限 2、每通最多 24 次、单次超时 8 秒、执行前复核绑定、全量结果扫描（最多 64 KiB）后脱敏截断（保留 16 KiB），跳过主会话模型与会话队列以降低查询延迟。
@@ -101,7 +103,7 @@ npm run bench:realtime -- --balanced
 ```
 
 - 构建产物在 `dist/whale-call`。构建只复制明列文件，不打包第三方客户端、测试或本机配置。无需安装至正式环境即可验证。
-- 社区商店发行包由 WhaleLife 主仓官方 `tools/build-community-package.mjs <dist目录> <输出目录> --from-dir` 生成 `.wlpkg.gz`，并可用 `node scripts/verify-package.mjs <包文件> --dist dist/whale-call --version 0.19.0` 独立校验清单、摘要、安全白名单与隐私规则。`npm run build` 仅生成本地发布目录。
+- 社区商店发行包由 WhaleLife 主仓官方 `tools/build-community-package.mjs <dist目录> <输出目录> --from-dir` 生成 `.wlpkg.gz`，并可用 `node scripts/verify-package.mjs <包文件> --dist dist/whale-call --version 0.19.1` 独立校验清单、摘要、安全白名单与隐私规则。`npm run build` 仅生成本地发布目录。
 
 ### 平台兼容性与打包依赖
 
