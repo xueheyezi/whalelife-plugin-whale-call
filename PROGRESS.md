@@ -1,5 +1,9 @@
 # 鲸语开发记录
 
+## 第二十四阶段 v0.19.2 · 精简项目说明与安装指引（聚焦浏览器/手机 PWA 直连当前实现）
+
+- **文档收敛（`README.md`、`docs/豆包实时语音开通.md`、`docs/手机远程直连指引.md`、`plugin.yaml`）**：移除对外项目说明中历史遗留的旧 QQ 接听、VB-CABLE 虚拟声卡、KoishiRTC 独立控制桥与旧命令行小窗章节，统一聚焦于当前已落地的浏览器 / 手机竖屏 PWA 直连、WhaleLife 内置设置页、豆包 Seeduplex 3.0、多音色库与人格绑定、双向通话记忆、一次性私聊邀请与通话中调用其他插件（含 `whalelife_quick_tool` 只读秒查通道）。保留既有兼容模块、测试与 `THIRD_PARTY_NOTICES.md` 法律声明不变。
+
 ## 第二十三阶段 v0.19.1 · 修复 WhaleLife 0.1.40 导出类型检查（TS2774）与跨平台发布自测
 
 - **宿主导出类型兼容修复（`src/direct-tools.ts`）**：将 `sessions.enqueueTransient` 条件判断改为 `typeof sessions.enqueueTransient==='function'`，消除在 WhaleLife `v0.1.40` 真实导出类型下的 `TS2774` 报错。
