@@ -147,8 +147,12 @@ async function withHost(t, bridge, verify) {
     const {Memory}=await fromHost('memory');
     const {MemoryEngine}=await fromHost('memory-engine');
     const {Tools}=await fromHost('tools'),tools=new Tools(logger);
-    if(bridge?.mockDelegation)tools.register({name:'fixture_clock',owner:'fixture-owner',description:'private fixture description',schema:{},
-      danger:'safe',run:()=>{throw Error('Only the mock session may answer');}});
+    if(bridge?.mockDelegation){
+      tools.register({name:'fixture_clock',owner:'fixture-owner',description:'private fixture description',schema:{},
+        danger:'safe',run:()=>{throw Error('Only the mock session may answer');}});
+      if(bridge.quickTool)tools.register({name:'fixture_weather',owner:'fixture-owner',description:'private weather description',schema:{},
+        danger:'safe',run:async(_args,session)=>({ok:true,result:'模拟晴天 22 度·'+session.permission})});
+    }
     await runtime.builtin('tools',tools);
     const {prepareSessionBackground}=await fromHost('session-background');
     const memory=new Memory(join(root,'memory'),logger);
@@ -1646,6 +1650,29 @@ test('隔离宿主直连工具委派：full 通过真实插件入口触发 enque
       const out=seed.events('conversation.item.create')[0].items[0];assert.equal(out.role,'tool');assert.equal(out.call_id,'mock-1');
       assert.equal(JSON.parse(out.content[0].text).result,'模拟时钟完成');assert.equal(seed.events('response.create').length,0);
       safe(client.events,'fixture_clock','查询模拟时钟','模拟时钟完成','mock-1',seed.key);
+      client.send({type:'stop'});assert.equal((await client.wait(e=>e.type==='ended')).closed,true);
+    });
+});
+
+test('隔离宿主直连快速只读直查：whalelife_quick_tool 跨真实 PluginRPC 直连 ctx.tools.call，不走主模型队列且不触发 sessions.context',async t=>{
+  const seed=await fakeSeed(t),inputs=[];let contextCalls=0;
+  await withHost(t,{seed,quickTool:true,onContext:()=>{contextCalls++;},
+    direct:directConfig({toolBridge:'full',rememberCalls:false,shareWithChat:false,recentPairs:0}),
+    mockDelegation:async input=>{inputs.push(input);return '模拟时钟完成';}},async base=>{
+      const api=directApi(base);assert.equal((await api.act('directStart',(await api.state()).revision)).status,200);
+      await api.wait(v=>v.direct?.phase==='running');
+      const pair=await(await api.pairing()).json(),client=await directClient(pair);
+      client.send({type:'start'});await client.wait(e=>e.kind==='ready');
+      const tools=seed.events('session.create')[0].session.tools;
+      assert.deepEqual(tools.map(t=>t.name),['whalelife_run_task','whalelife_task_status','whalelife_quick_tool']);
+      safe(tools,'private weather description','whale_call_invite');
+      seed.send('response.function_call_arguments.done',{items:[{call_id:'fast-1',name:'whalelife_quick_tool',arguments:'{"tool":"fixture_weather"}'}]});
+      await client.wait(e=>e.kind==='tool'&&e.toolState==='completed');
+      await until(()=>seed.events('conversation.item.create').length===1);
+      assert.equal(inputs.length,0);assert.equal(contextCalls,0);
+      const out=seed.events('conversation.item.create')[0].items[0];
+      assert.equal(out.role,'tool');assert.equal(out.call_id,'fast-1');
+      assert.equal(JSON.parse(out.content[0].text).result,'模拟晴天 22 度·full');
       client.send({type:'stop'});assert.equal((await client.wait(e=>e.type==='ended')).closed,true);
     });
 });

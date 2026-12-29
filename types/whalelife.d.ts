@@ -25,6 +25,7 @@ export interface ToolSession {
   signal?: AbortSignal;
   personaId?: string;
   channel?: string;
+  account?: string;
   peer?: string;
   readonly transientContext?: boolean;
   readonly contextScope?: 'isolated' | 'task';
@@ -62,6 +63,7 @@ export interface Context {
   };
   tools?: {
     list?():{type:'function';function:{name:string;description:string;parameters:Record<string,unknown>}}[];
+    call?<Result = unknown>(name: string, args: unknown, session: ToolSession, callId?: string): Promise<{ ok: true; result: Result } | { ok: false; result: string }>;
     registerTransient<Arguments = Record<string, unknown>, Content = unknown, Receipt = unknown>(tool: {
       name: string; description: string; schema: Record<string, unknown>; danger?: 'safe' | 'ask' | 'full';
       origin?: { platform?: string; action?: string };

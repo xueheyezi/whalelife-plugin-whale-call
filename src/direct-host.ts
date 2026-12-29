@@ -104,11 +104,11 @@ export class DirectHost{
     this.persona=new DirectPersonaPlan(options.ctx,this.config);
     this.toolBridge=new DirectToolBridge({ctx:options.ctx,config:this.config,
       verify:async signal=>{
-        const c=this.config;if(!await this.persona.resolveName(signal)||signal.aborted)return false;
-        const ids=await options.ctx.sessions.list();if(signal.aborted||ids.filter(s=>s.id===c.sessionId).length!==1)return false;
-        const bound=await options.ctx.sessions.context(c.sessionId,c.personaId);
-        const list=await options.ctx.personas.list();
-        return !signal.aborted&&bound.id===c.sessionId&&bound.persona===c.matchName&&
+        const c=this.config;
+        if(signal.aborted||options.ctx.signal.aborted)return false;
+        const [ids,list]=await Promise.all([options.ctx.sessions.list(),Promise.resolve().then(()=>options.ctx.personas.list())]);
+        return !signal.aborted&&!options.ctx.signal.aborted&&
+          ids.filter(s=>s.id===c.sessionId).length===1&&
           list.filter(p=>p.name===c.matchName||p.id===c.personaId).length===1&&
           list.some(p=>p.id===c.personaId&&p.name===c.matchName);
       }});

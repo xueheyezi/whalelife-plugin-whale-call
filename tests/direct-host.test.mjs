@@ -677,3 +677,59 @@ test('bounded ring evicts old receipts across calls; permission ceiling rejects 
   for(let i=0;i<8;i++)assert.equal((await ask(b.prepareCall(),'whalelife_run_task',{task:'读取模拟时钟'})).status,'completed');
   assert.equal((await ask(old,'whalelife_task_status',{taskId:first.taskId})).status,'not_found');b.close();
 });
+
+test('quick read-only tool bridge discovers safe 0/1-param tools, bypasses session queue, redacts late secrets and enforces revocation',async()=>{
+  const {DirectToolBridge,discoverQuickTools}=await import('../src/direct-tools.ts');
+  const ctrl=new AbortController();let allow=true,releaseSlow;
+  const directCalls=[];
+  const toolDefs=[
+    {type:'function',function:{name:'mood_weather',description:'天气瓶',parameters:{type:'object',properties:{},required:[]}}},
+    {type:'function',function:{name:'search_web',description:'搜索',parameters:{type:'object',properties:{query:{type:'string'}},required:['query']}}},
+    {type:'function',function:{name:'bilibili_browse',description:'刷B站',parameters:{type:'object',properties:{keyword:{type:'string'}},required:[]}}},
+    {type:'function',function:{name:'qq_send_message',description:'发QQ',parameters:{type:'object',properties:{text:{type:'string'}},required:['text']}}},
+    {type:'function',function:{name:'comfy_draw',description:'画图',parameters:{type:'object',properties:{prompt:{type:'string'}},required:['prompt']}}},
+    {type:'function',function:{name:'remember_fact',description:'记忆',parameters:{type:'object',properties:{},required:[]}}},
+    {type:'function',function:{name:'autonomy_status',description:'内部',parameters:{type:'object',properties:{},required:[]}}},
+    {type:'function',function:{name:'see_now',description:'识图',parameters:{type:'object',properties:{},required:[]}}},
+    {type:'function',function:{name:'multi_search',description:'双参',parameters:{type:'object',properties:{a:{type:'string'},b:{type:'string'}},required:['a','b']}}},
+  ];
+  const ctx={
+    signal:ctrl.signal,
+    tools:{
+      list:()=>toolDefs,
+      call:async(name,args,session)=>{
+        directCalls.push({name,args,permission:session.permission,channel:session.channel});
+        if(name==='mood_weather')return {ok:true,result:{ok:true,result:'上海阴天 10 度，微风。'}};
+        if(name==='search_web')return {ok:true,result:'x'.repeat(17000)+'Bearer secret-after-16k'};
+        if(name==='bilibili_browse')return {ok:true,result:{items:[{title:'模拟视频'}]}};
+        return {ok:false,result:'denied'};
+      },
+    },
+    sessions:{enqueueTransient:()=>new Promise(r=>{releaseSlow=r;})},
+  };
+  const discovered=discoverQuickTools(ctx);
+  assert.deepEqual(discovered.map(d=>[d.name,d.queryParam??'',d.required]),[
+    ['mood_weather','',false],['search_web','query',true],['bilibili_browse','keyword',false],
+  ]);
+  const b=new DirectToolBridge({ctx,config:config({toolBridge:'safe'}),verify:async()=>allow,maxConcurrent:1,backgroundGraceMs:5});
+  const prepared=b.prepareCall();
+  assert.deepEqual(prepared.tools.map(t=>t.name),['whalelife_run_task','whalelife_task_status','whalelife_quick_tool']);
+  const ask=async(name,args)=>JSON.parse((await prepared.onToolCalls([{callId:'q',name,arguments:JSON.stringify(args)}],ctrl.signal))[0].output);
+  // Saturate enqueueTransient queue first; quick read-only call must still finish immediately without waiting.
+  assert.equal((await ask('whalelife_run_task',{task:'后台耗时画图',background:'true'})).status,'running');
+  const weather=await ask('whalelife_quick_tool',{tool:'mood_weather',query:null});
+  assert.equal(weather.status,'completed');assert.equal(weather.result,'上海阴天 10 度，微风。');
+  assert.equal(directCalls[0].permission,'ask');assert.equal(directCalls[0].channel,'plugin');assert.deepEqual(directCalls[0].args,{});
+  // Required query check & full-string secret scan past 16KB prefix.
+  assert.equal((await ask('whalelife_quick_tool',{tool:'search_web'})).status,'failed');
+  const leaked=await ask('whalelife_quick_tool',{tool:'search_web',query:'新闻'});
+  assert.equal(leaked.status,'completed');assert.equal(leaked.result,'[敏感信息已隐藏]');
+  // Optional query forwarding & rejection of non-quick tools.
+  const bili=await ask('whalelife_quick_tool',{tool:'bilibili_browse',query:'猫猫'});
+  assert.equal(bili.status,'completed');assert.deepEqual(directCalls.at(-1).args,{keyword:'猫猫'});
+  for(const bad of ['qq_send_message','comfy_draw','remember_fact','autonomy_status','see_now','multi_search']){
+    assert.equal((await ask('whalelife_quick_tool',{tool:bad})).status,'failed');
+  }
+  allow=false;assert.equal((await ask('whalelife_quick_tool',{tool:'mood_weather'})).status,'unavailable');
+  releaseSlow('完成');b.close();
+});
