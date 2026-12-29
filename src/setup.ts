@@ -103,7 +103,7 @@ const defaultSearch:WebSearchConfig={enabled:false,type:'web_custom_api'};
 const id=(value:unknown)=>typeof value==='string'&&value.length<=128&&value===value.trim()&&
   !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/u.test(value)?value:undefined;
 const voiceId=(value:unknown):value is string=>typeof value==='string'&&/^[a-zA-Z0-9_-]{1,96}$/.test(value);
-const directKeys=['port','maxSeconds','style','background','expressiveness','recentPairs','rememberCalls','shareWithChat','eotMode','bargeIn','allowChatInvite','toolBridge'] as const;
+const directKeys=['port','maxSeconds','style','background','expressiveness','recentPairs','rememberCalls','shareWithChat','eotMode','bargeIn','keepBackgroundCall','allowChatInvite','toolBridge'] as const;
 function validatedDirect(row:Row,sessionId:string,personaId:string,matchName:string){
   const supplied=Object.fromEntries(directKeys.filter(k=>own(row,k)).map(k=>[k,row[k]]));
   const origin=row.publicOrigin;
@@ -165,7 +165,7 @@ export async function readSetupView(ctx:Context,dataDir:string,state:SetupState)
 }
 
 const allowed=['revision','enabled','personaId','sessionId','port','maxSeconds','publicOrigin','style','background',
-  'recentPairs','rememberCalls','shareWithChat','eotMode','bargeIn','allowChatInvite','toolBridge','voice','ttsModel','delivery','enableMusic','expressiveness','strictAudit',
+  'recentPairs','rememberCalls','shareWithChat','eotMode','bargeIn','keepBackgroundCall','allowChatInvite','toolBridge','voice','ttsModel','delivery','enableMusic','expressiveness','strictAudit',
   'webSearch','voiceKey','clearVoiceKey','webSearchKey','clearWebSearchKey','customVoices','profiles'];
 const denied=(status:400|409|503,error:string)=>({ok:false as const,status,error});
 type Change={name:SecretName;prior:Secret;raw:string|undefined};

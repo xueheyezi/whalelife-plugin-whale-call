@@ -174,6 +174,7 @@ button:disabled{cursor:default}
 <div><dt>手机 HTTPS 兼容</dt><dd id="directRemote">—</dd></div>
 <div><dt>默认判停</dt><dd id="directEot">—</dd></div>
 <div><dt>默认自然插话</dt><dd id="directBarge">—</dd></div>
+<div><dt>后台保持通话</dt><dd id="directKeepBg">—</dd></div>
 <div><dt>联网搜索</dt><dd id="directWebSearch">—</dd></div>
 <div><dt>语气表现力</dt><dd id="directExpressiveness">—</dd></div>
 <div><dt>通话调用插件</dt><dd id="directToolBridge">—</dd></div>
@@ -287,9 +288,10 @@ button:disabled{cursor:default}
     <label>语气表现力<select id="setupExpressiveness"><option value="calm">沉稳克制</option><option value="natural" selected>自然生动（推荐）</option><option value="vivid">丰富起伏（更强调情绪、停顿与笑意）</option></select><small>按人格分别保存；复刻音色听感偏平时，建议选「丰富起伏」并关闭响度均衡。</small></label>
     <label>通话风格<textarea id="setupStyle" rows="2" maxlength="480" placeholder="可选：补充声音语气、口癖或通话风格"></textarea></label>
     <label>共同背景<textarea id="setupBackground" rows="2" maxlength="480" placeholder="可选：补充共同背景（请勿填入密钥、链接或敏感号码）"></textarea></label>
-    <label>参考近期聊天<select id="setupRecentPairs"><option value="0">0 轮（不读取）</option><option value="1">1 轮</option><option value="2">2 轮</option><option value="3">3 轮</option><option value="4">4 轮</option><option value="5">5 轮</option></select></label>
-    <label class="setupCheck"><input id="setupRememberCalls" type="checkbox"><span>保存最近 4 轮已播完的通话记忆</span></label>
+    <label>参考近期聊天<select id="setupRecentPairs"><option value="0">0 轮（不读取）</option><option value="1">1 轮</option><option value="2">2 轮</option><option value="3">3 轮</option><option value="4">4 轮</option><option value="5">5 轮</option><option value="10">10 轮（推荐）</option><option value="15">15 轮</option><option value="20">20 轮（覆盖全天近期聊天）</option></select></label>
+    <label class="setupCheck"><input id="setupRememberCalls" type="checkbox"><span>保存最近 12 轮已播完的通话记忆</span></label>
     <label class="setupCheck"><input id="setupShareWithChat" type="checkbox"><span>将通话摘录写入会话对话与经历（供文字聊天直接衔接）</span></label>
+    <small>开启聊天或通话记忆后，会自动参考会话事实（若策略允许），并在开启插件调用时支持通话中快速检索更早记忆。</small>
   </div>
   <div class="setupGroup">
     <h3>05 · 直连与手机访问</h3>
@@ -299,6 +301,7 @@ button:disabled{cursor:default}
     </div>
     <label>判停方式<select id="setupEot"><option value="client">网页本地判停（更低延迟）</option><option value="server">云端判停</option></select></label>
     <label class="setupCheck"><input id="setupBargeIn" type="checkbox"><span>允许自然插话打断</span></label>
+    <label class="setupCheck"><input id="setupKeepBg" type="checkbox"><span>切到后台或最小化时保持通话（关闭 15 秒后台自动挂断；仍受单次通话上限与关闭标签页挂断约束，请注意避免忘记挂断产生豆包计费）</span></label>
     <label class="setupCheck"><input id="setupAllowChatInvite" type="checkbox"><span>允许人格在绑定私聊中发送一次性通话链接（5 分钟有效，无人连接自动停服；优先发手机 HTTPS 链接）</span></label>
     <label>手机 HTTPS Origin<input id="setupPublicOrigin" type="url" autocomplete="off" spellcheck="false" placeholder="可选，如 https://your-host.ts.net（不含路径）"><small>仅用于你已配置的 HTTPS 反向代理，不自动创建隧道。</small></label>
     <div class="setupLinks"><a href="https://tailscale.com/download" target="_blank" rel="noopener noreferrer">下载 Tailscale</a><a href="https://login.tailscale.com/admin/dns" target="_blank" rel="noopener noreferrer">开启 HTTPS 证书</a><a href="https://tailscale.com/docs/features/tailscale-serve" target="_blank" rel="noopener noreferrer">Serve 文档</a><a href="https://tailscale.com/docs/features/tailscale-funnel" target="_blank" rel="noopener noreferrer">Funnel 文档</a><a href="https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/" target="_blank" rel="noopener noreferrer">下载 Cloudflare Tunnel</a></div>
@@ -512,6 +515,7 @@ function renderDirect(){
   byId('directRemote').textContent=d?(d.hasRemote?'已启用（需自备代理）':'未启用'):'—';
   byId('directEot').textContent=d?(d.eotMode==='client'?'网页本地判停':'云端判停'):'—';
   byId('directBarge').textContent=d?(d.bargeIn?'启用':'关闭'):'—';
+  byId('directKeepBg').textContent=d?(d.keepBackgroundCall?'已开启（不断开）':'15 秒自动挂断'):'—';
   const f=d?.features;
   byId('directExpressiveness').textContent=d?({calm:'沉稳克制',vivid:'丰富起伏'}[d.expressiveness]||'自然生动'):'—';
   byId('directToolBridge').textContent=!d?'—':!d.toolBridge||d.toolBridge==='off'?'未开启':
@@ -521,10 +525,11 @@ function renderDirect(){
   byId('directWebSearch').textContent=f?(f.webSearchEnabled?(f.webSearchType==='web_global_api'?'已开启（Global）':'已开启（Custom）'):'未开启'):'—';
   byId('directMusic').textContent=f?(!f.enableMusic?'未开启':f.musicEffective?'已开启':'已开启（复刻/TTS3 自动跳过）'):'—';
   const n=value=>Number.isSafeInteger(value)&&value>=0?value:'—';
-  const flags=p?'最多 '+n(p.recentPairs)+' 轮近期聊天 · '+(p.rememberCalls?'保存最多 4 轮通话':'不保存通话')+
-    ' · '+(p.shareWithChat?'分享为会话纪要与经历':'不分享通话摘录'):'记忆授权待核对。';
+  const flags=p?'最多 '+n(p.recentPairs)+' 轮近期聊天 · '+(p.rememberCalls?'保存最多 12 轮通话':'不保存通话')+
+    ' · '+(p.shareWithChat?'分享为会话纪要与经历':'不分享通话摘录')+
+    ((p.recentPairs>0||p.rememberCalls)?' · 同步参考事实':''):'记忆授权待核对。';
   byId('directMemoryFlags').textContent=flags;
-  byId('directMemoryStats').textContent=p?'本次参考聊天 '+n(p.chats)+' 轮、通话 '+n(p.calls)+' 轮 · 本次加载后保存 '+n(p.saved)+' 轮 · 写入经历 '+n(p.shared)+' 条 · 错误 '+n(p.errors)+' 次':'';
+  byId('directMemoryStats').textContent=p?'本次参考聊天 '+n(p.chats)+' 轮、通话 '+n(p.calls)+' 轮、事实 '+n(p.facts??0)+' 条 · 本次加载后保存 '+n(p.saved)+' 轮 · 写入经历 '+n(p.shared)+' 条 · 错误 '+n(p.errors)+' 次':'';
   byId('directHistoryError').hidden=!p||(p.phase!=='unavailable'&&!p.errors);
   byId('directHistoryError').textContent=p?.phase==='unavailable'?'无法核对人格或历史授权，请检查绑定及历史开关。':'部分记忆未能保存。';
   if(!canStart)directConfirming=false;
@@ -542,6 +547,7 @@ function renderDirect(){
   byId('directConsentText').textContent='启动的仅是电脑本机服务。网页上手动开始后才向火山引擎发送麦克风音频、人格名称、通话设定和声音参数。'+flags+
     '。若启用记忆，仅在浏览器确认完整播放后保存简短转写；分享的经历和挂断后写入的纪要可能被有权访问的人格读取。旧宿主仅支持分享经历。'+
     (f?.webSearchEnabled?' 本次已开启内置联网搜索，可能产生额外的搜索 API 费用。':'')+
+    (d?.keepBackgroundCall?' 已开启后台保持通话，切到后台或最小化期间仍保持连接并计费，请留意单次通话上限并在不用时及时挂断。':'')+
     (d?.toolBridge&&d.toolBridge!=='off'?(d.toolBridgeAvailable?
       ' 本次已开启通话插件调用（'+(d.toolBridge==='full'?'全部插件权限':'仅安全工具')+'）。语音任务将交给 WhaleLife 主模型调用其他已启用插件，可能产生主模型费用并执行真实外部操作；画图等后台任务可在挂断后继续完成。':
       ' 通话插件调用已开启，但当前 WhaleLife 版本不支持临时任务接口，本次仅普通语音聊天。'):'');
@@ -635,7 +641,7 @@ function scrubSetupForm(){
   for(const id of ['setupPersona','setupSession','setupVoicePreset'])byId(id).replaceChildren();
   for(const id of ['setupVoiceId','setupStyle','setupBackground','setupPublicOrigin','setupPort','setupMaxSeconds',
     'setupNewVoiceLabel','setupNewVoiceId','setupBulkVoices'])setupSet(id,'');
-  for(const id of ['setupTts3','setupNormalize','setupWebSearch','setupMusic','setupRememberCalls','setupShareWithChat','setupBargeIn','setupAllowChatInvite',
+  for(const id of ['setupTts3','setupNormalize','setupWebSearch','setupMusic','setupRememberCalls','setupShareWithChat','setupBargeIn','setupKeepBg','setupAllowChatInvite',
     'setupNewVoiceTts3','setupBulkTts3'])setupCheck(id,false);
   byId('setupRemoteGuide').open=false;setupSet('setupToolBridge','off');setupCommands();
   setupSet('setupSpeed','0');setupSet('setupLoudness','0');setupSet('setupRecentPairs','0');
@@ -838,7 +844,7 @@ function populateSetup(data){
   setupSet('setupStyle',d.style);setupSet('setupBackground',d.background);setupSet('setupRecentPairs',d.recentPairs);
   setupCheck('setupRememberCalls',d.rememberCalls);setupCheck('setupShareWithChat',d.shareWithChat);
   setupSet('setupToolBridge',d.toolBridge||'off');setupSet('setupPort',d.port);setupCommands();setupSet('setupMaxSeconds',d.maxSeconds);setupSet('setupEot',d.eotMode);
-  setupCheck('setupBargeIn',d.bargeIn);setupCheck('setupAllowChatInvite',d.allowChatInvite);setupSet('setupPublicOrigin',d.publicOrigin);
+  setupCheck('setupBargeIn',d.bargeIn);setupCheck('setupKeepBg',d.keepBackgroundCall);setupCheck('setupAllowChatInvite',d.allowChatInvite);setupSet('setupPublicOrigin',d.publicOrigin);
   byId('setupDisable').hidden=!d.enabled;
   currentPersonaId=setupValue('setupPersona');profileDirty=!!d.personaId&&d.personaId===currentPersonaId;
   renderVoicePresets();
@@ -956,7 +962,7 @@ function setupPayload(enabled){
     expressiveness:active?.expressiveness??setupValue('setupExpressiveness'),strictAudit:setupValue('setupStrictAudit')==='true',
     style:active?.style??setupValue('setupStyle'),background:active?.background??setupValue('setupBackground'),recentPairs:Number(setupValue('setupRecentPairs')),
     rememberCalls:setupChecked('setupRememberCalls'),shareWithChat:setupChecked('setupShareWithChat'),
-    toolBridge:setupValue('setupToolBridge'),eotMode:setupValue('setupEot'),bargeIn:setupChecked('setupBargeIn'),allowChatInvite:setupChecked('setupAllowChatInvite'),voice:setupValue('setupVoiceId').trim(),
+    toolBridge:setupValue('setupToolBridge'),eotMode:setupValue('setupEot'),bargeIn:setupChecked('setupBargeIn'),keepBackgroundCall:setupChecked('setupKeepBg'),allowChatInvite:setupChecked('setupAllowChatInvite'),voice:setupValue('setupVoiceId').trim(),
     ttsModel:setupChecked('setupTts3')?'doubao-seed-tts-3.0':'',
     delivery:{tone:'configured',speed:Number(setupValue('setupSpeed')),loudness:Number(setupValue('setupLoudness')),
       normalize:setupChecked('setupNormalize'),interruption:setupData.realtime.delivery.interruption},

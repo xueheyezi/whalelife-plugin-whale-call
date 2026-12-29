@@ -120,7 +120,7 @@ export class DirectHost{
     const message=messages[this.phase]+(!this.lastClosed&&this.phase!=='starting'?' 上次云端关闭未确认，请核对服务用量。':'');
     return {phase:'direct' as const,revision:this.revision,actions,message,direct:{phase:this.phase,
       port:this.port,maxSeconds:this.config.maxSeconds,hasRemote:!!this.config.publicOrigin,
-      toolBridge:this.config.toolBridge,toolBridgeAvailable:this.toolBridge.available,allowChatInvite:this.config.allowChatInvite,expressiveness:this.config.expressiveness,eotMode:this.config.eotMode,bargeIn:this.config.bargeIn,persona:this.persona.status(),
+      toolBridge:this.config.toolBridge,toolBridgeAvailable:this.toolBridge.available,allowChatInvite:this.config.allowChatInvite,expressiveness:this.config.expressiveness,eotMode:this.config.eotMode,bargeIn:this.config.bargeIn,keepBackgroundCall:this.config.keepBackgroundCall,persona:this.persona.status(),
       features:{strictAudit:this.opts.model.strictAudit!==false,enableMusic:Boolean(this.opts.model.enableMusic),
         musicEffective:Boolean(this.opts.model.enableMusic&&supportsMusic(this.opts.model.voice,
           (this.activeDelivery??this.baseDelivery).tone,this.opts.model.ttsModel)),
@@ -228,7 +228,7 @@ export class DirectHost{
           server=(this.opts.createServer??createDirectServer)({
             model:{...this.opts.model,delivery:{...selected}},personaName:name,staticDir:this.opts.staticDir,
             host:'127.0.0.1',port:config.port,maxSeconds:config.maxSeconds,publicOrigin:config.publicOrigin,
-            eotMode:config.eotMode,bargeIn:config.bargeIn,
+            eotMode:config.eotMode,bargeIn:config.bargeIn,keepBackgroundCall:config.keepBackgroundCall,
             prepareSession:async signal=>{
               const call=AbortSignal.any([signal,active]);
               const prepared=await this.persona.prepare(call);

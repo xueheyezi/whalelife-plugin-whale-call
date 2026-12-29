@@ -76,20 +76,24 @@ function parsePairing(value,origin){
 // the background: on foreground, an already expired call is stopped first.
 class HiddenDeadline{
   constructor(expire,now=()=>Date.now(),schedule=(fn,ms)=>setTimeout(fn,ms),cancel=id=>clearTimeout(id)){
-    this.expire=expire;this.now=now;this.schedule=schedule;this.cancel=cancel;this.since=null;this.timer=null;
+    this.expire=expire;this.now=now;this.schedule=schedule;this.cancel=cancel;this.since=null;this.timer=null;this.enabled=true;
+  }
+  setEnabled(enabled){
+    this.enabled=Boolean(enabled);
+    if(!this.enabled)this.reset();
   }
   reset(){
     if(this.timer!==null)this.cancel(this.timer);
     this.since=this.timer=null;
   }
   check(){
-    if(this.since===null)return;
+    if(!this.enabled||this.since===null)return;
     const left=15000-(this.now()-this.since);
     if(left<=0){this.reset();this.expire();}
     else this.timer=this.schedule(()=>this.check(),left);
   }
   update(hidden,active){
-    if(!active){this.reset();return;}
+    if(!this.enabled||!active){this.reset();return;}
     if(hidden){
       if(this.since===null){this.since=this.now();this.check();}
     }else if(this.since!==null&&this.now()-this.since>=15000){
@@ -125,7 +129,7 @@ if(typeof window!=='undefined')(()=>{
   });
   const ui={orb:$('orb'),persona:$('persona'),state:$('state'),hint:$('hint'),clock:$('clock'),
     level:$('level'),start:$('start'),hangup:$('hangup'),mute:$('mute'),interrupt:$('interrupt'),
-    commit:$('commit'),eot:$('eot'),barge:$('barge'),summary:$('summary'),
+    commit:$('commit'),eot:$('eot'),barge:$('barge'),keepBg:$('keepBg'),summary:$('summary'),
     pairForm:$('pairForm'),pairCode:$('pairCode'),pairSubmit:$('pairSubmit'),
     buffer:$('buffer'),bufferState:$('bufferState'),protocol:$('protocol'),timings:$('timings')};
   ui.protocol.textContent=loopback?'本机直连':securePage?'远程 · HTTPS 加密':'远程 · 未加密';
@@ -186,7 +190,7 @@ if(typeof window!=='undefined')(()=>{
   }
   const eotMode=()=>ui.eot.value==='server'?'server':'client';
   const eotMs=()=>eotMode()==='server'?0:Number(ui.eot.value);
-  function config(){if(authReady)json({type:'config',eotMode:eotMode(),bargeIn:ui.barge.checked});}
+  function config(){if(authReady)json({type:'config',eotMode:eotMode(),bargeIn:ui.barge.checked,keepBackgroundCall:Boolean(ui.keepBg.checked)});}
   function profile(){
     const prebufferMs=Number(ui.buffer.value);
     ui.bufferState.textContent='当前 '+prebufferMs+' ms';
@@ -419,6 +423,8 @@ if(typeof window!=='undefined')(()=>{
             ui.persona.textContent=msg.personaName;document.title=msg.personaName+' · 鲸语通话';
           }
           if(Number.isInteger(msg.maxSeconds)&&msg.maxSeconds>=10&&msg.maxSeconds<=600)maxSeconds=msg.maxSeconds;
+          if(typeof msg.bargeIn==='boolean')ui.barge.checked=msg.bargeIn;
+          if(typeof msg.keepBackgroundCall==='boolean'){ui.keepBg.checked=msg.keepBackgroundCall;hidden.setEnabled(!ui.keepBg.checked);}
           if(phase==='pairing'||phase==='offline'){ui.eot.value=msg.eotMode==='client'?'450':'server';state('ready','配对成功，随时可以开始聊天。');}
           pingAt=performance.now();json({type:'ping'},s);
           resolve();return;
@@ -479,7 +485,7 @@ if(typeof window!=='undefined')(()=>{
       if(operation!==run||!authReady||!media)return;
       startSent=callBegan=performance.now();
       state('connecting','正在与已授权的语音服务建立会话。');
-      if(!json({type:'start',eotMode:eotMode(),bargeIn:ui.barge.checked}))throw Error();
+      if(!json({type:'start',eotMode:eotMode(),bargeIn:ui.barge.checked,keepBackgroundCall:Boolean(ui.keepBg.checked)}))throw Error();
       visibility();
     }catch{
       if(operation!==run)return;
@@ -503,6 +509,7 @@ if(typeof window!=='undefined')(()=>{
   ui.interrupt.addEventListener('click',()=>interrupt('manual'));
   ui.commit.addEventListener('click',()=>commit(true));
   ui.eot.addEventListener('change',config);ui.barge.addEventListener('change',config);
+  ui.keepBg.addEventListener('change',()=>{hidden.setEnabled(!ui.keepBg.checked);visibility();config();});
   ui.buffer.addEventListener('change',profile);
   function pair(){
     if(!securePage||phase==='pairing'||callActive||ending)return;

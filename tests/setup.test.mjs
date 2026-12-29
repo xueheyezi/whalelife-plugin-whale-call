@@ -380,3 +380,18 @@ test('tool settings default off, require exact mode, persist and expose configur
     view=await f.view();assert.equal(view.direct.toolBridge,mode);
   }
 });
+
+test('keepBackgroundCall and recentPairs up to 20 validate strictly and persist through setup',async t=>{
+  const f=await fixture(t);let view=await f.view();
+  assert.equal(view.direct.keepBackgroundCall,false);assert.equal(view.direct.recentPairs,0);
+  const base={voiceKey:f.seed.key,webSearch:{enabled:false,type:'web_custom_api'}};
+  for(const patch of [{keepBackgroundCall:'true'},{keepBackgroundCall:1},{recentPairs:21}]){
+    await rejected(await f.save(settings(view.revision,{...base,...patch})),400,[f.seed.key]);
+  }
+  const saved=await accepted(await f.save(settings(view.revision,{...base,keepBackgroundCall:true,recentPairs:20})),[f.seed.key]);
+  assert.equal(saved.state.direct.keepBackgroundCall,true);
+  assert.equal(saved.setup.direct.keepBackgroundCall,true);
+  assert.equal(saved.setup.direct.recentPairs,20);
+  const disk=await f.readConfig('direct.json');
+  assert.equal(disk.keepBackgroundCall,true);assert.equal(disk.recentPairs,20);
+});

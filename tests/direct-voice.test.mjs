@@ -430,6 +430,30 @@ test('auth timeout, idle and configured maxSeconds close through the local provi
   const ended=await limited.wait(m=>m.type==='ended');assert.equal(ended.reason,'limit');assert.equal(ended.closed,true);
 });
 
+test('keepBackgroundCall is advertised in ready, toggles default idle timeout 15s/45s, and rejects non-booleans',async t=>{
+  const native=setTimeout;
+  const idleDelays=[];
+  t.mock.method(globalThis,'setTimeout',(fn,ms,...args)=>{
+    if(ms===15000||ms===45000){idleDelays.push(ms);return native(fn,60000,...args);}
+    return native(fn,ms,...args);
+  });
+  const f=await serverFixture(t,{keepBackgroundCall:true});
+  const c=await client(f);c.auth();
+  const ready=await c.wait(m=>m.type==='ready');
+  assert.equal(ready.keepBackgroundCall,true);assert.equal(ready.bargeIn,true);
+  assert.equal(idleDelays.at(-1),45000);
+  c.send({type:'config',eotMode:'client',bargeIn:false,keepBackgroundCall:false});
+  const cfg=await c.wait(m=>m.type==='config');
+  assert.deepEqual(cfg,{type:'config',eotMode:'client',bargeIn:false,keepBackgroundCall:false});
+  assert.equal(idleDelays.at(-1),15000);
+  c.send({type:'start',keepBackgroundCall:true});
+  await c.wait(m=>m.kind==='ready');
+  assert.equal(idleDelays.at(-1),45000);
+  c.send({type:'config',keepBackgroundCall:'yes'});
+  assert.equal((await c.wait(m=>m.type==='error')).reason,'protocol');
+  await until(()=>!f.server.status().connected);
+});
+
 test('single-frame direct consent is isolated from other modes and revoked by any subsequent bytes',async()=>{
   const valid={direct:true,paid:true,key:marker};
   for(const [body,accepted] of [[valid,true],[{...valid,maxSeconds:10,port:0},true],

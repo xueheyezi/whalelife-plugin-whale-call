@@ -1,5 +1,18 @@
 # 鲸语开发记录
 
+## 第二十五阶段 v0.20.0 · 后台保持通话、增强记忆检索与通话工具桥接稳定性修复
+
+- **后台保持通话（`keepBackgroundCall`，默认关闭）**：设置页与通话页新增可选「切到后台或最小化时保持通话」开关（`src/direct-persona.ts`、`src/setup.ts`、`src/direct-host.ts`、`src/direct-server.ts`、`page.html`、`web-call/`）。默认保留切后台 15 秒自动挂断防空跑保护；开启后关闭网页端 15 秒后台挂断定时器并将后端无音频超时放宽至 45 秒，仍受 `maxSeconds` 单次通话上限与关闭标签页挂断约束。
+- **增强双向通话记忆与快速检索（`src/direct-persona.ts`、`src/direct-tools.ts`、`types/whalelife.d.ts`）**：
+  - 最近文字聊天上限由 `0–5` 轮提升至 `0–20` 轮，支持 `beforeId` 自动分页（最多 5 页共 500 条原始记录），合并同渠道连续助手气泡，单条放宽至 240 字，并注入相对时间戳、共享长期事实（`readFacts`）、会话印象（`localFacts`）与当前本地时间（全量敏感词扫描后截断，尊重 `include_facts` 授权）。
+  - 私有通话记忆上限由 4 轮提升至 12 轮。
+  - 在启用工具桥接且授权读取记忆时新增毫秒级 `whalelife_recall_memory` 检索工具，每次调用前复核会话绑定与 `history_enabled`，过滤敏感内容。
+- **通话工具桥接可靠性修复（`src/direct-tools.ts`、`src/direct-persona.ts`）**：
+  - 新增严格白名单的 `classifyTaskError()`，在不泄漏原始 URL、密钥、路径与堆栈的前提下，将主模型 `HTTP 429` 限流 / 额度不足、`401/403` 鉴权失败、`5xx` / 网络不可用、权限 / 审批拦截与超时 / 取消分类回传，防止模型编造“插件未连接 / 未授权”；后台任务前面仍有在途任务时明确提示排队等待。
+  - 收紧 `discoverQuickTools()` 过滤规则，剔除 `*_status`、`gallery_*`、`comfy_*`、`vision_*`、`voice_*`、`qq_*`、`pc_*`、`computer_*`、`screen_*`、`see_*` 等易诱导跳过主任务或脑补结果的陷阱工具，并优先采样高频只读内容工具。
+  - `availableToolNames()`、`discoverQuickTools()` 与 `buildSeedTools()` 扫描上限由 256 提至 512，优先展示看屏、电脑控制、画图、QQ 等高频动作工具，并强化系统提示词对真实 `completed` 回执与如实转告失败原因的要求。
+- **验证与打包**：通过 `npm run check`、`npm test`、`npm run build`、`WHALELIFE_ROOT` 真实 WhaleLife `0.1.40` `npm run test:host` 及官方预览打包 `scripts/verify-package.mjs` 全量校验。
+
 ## 第二十四阶段 v0.19.2 · 精简项目说明与安装指引（聚焦浏览器/手机 PWA 直连当前实现）
 
 - **文档收敛（`README.md`、`docs/豆包实时语音开通.md`、`docs/手机远程直连指引.md`、`plugin.yaml`）**：移除对外项目说明中历史遗留的旧 QQ 接听、VB-CABLE 虚拟声卡、KoishiRTC 独立控制桥与旧命令行小窗章节，统一聚焦于当前已落地的浏览器 / 手机竖屏 PWA 直连、WhaleLife 内置设置页、豆包 Seeduplex 3.0、多音色库与人格绑定、双向通话记忆、一次性私聊邀请与通话中调用其他插件（含 `whalelife_quick_tool` 只读秒查通道）。保留既有兼容模块、测试与 `THIRD_PARTY_NOTICES.md` 法律声明不变。

@@ -23,7 +23,7 @@ type Asset='index.html'|'app.js'|'worklet.js'|'styles.css'|'manifest.webmanifest
 export type DirectServerOptions={
   model:SeedOptions; instructions?:string; personaName:string; staticDir:string;
   host?:'127.0.0.1'|'localhost'|'::1'; port?:number; maxSeconds?:number; idleMs?:number;
-  allowedOrigins?:readonly string[]; eotMode?:EotMode; bargeIn?:boolean;
+  allowedOrigins?:readonly string[]; eotMode?:EotMode; bargeIn?:boolean; keepBackgroundCall?:boolean;
   publicOrigin?:string;
   prepareSession?:(signal:AbortSignal)=>Promise<PreparedDirect|undefined>;
   onStatus?:(status:DirectStatus)=>void;
@@ -32,7 +32,7 @@ export type DirectServerOptions={
 };
 type Client={
   socket:WebSocket; authenticated:boolean; authTimer?:NodeJS.Timeout; idleTimer?:NodeJS.Timeout;
-  limitTimer?:NodeJS.Timeout; eotMode:EotMode; bargeIn:boolean; session?:DirectSession;
+  limitTimer?:NodeJS.Timeout; eotMode:EotMode; bargeIn:boolean; keepBackgroundCall:boolean; session?:DirectSession;
   preparing?:AbortController; onFinish?:PreparedDirect['finish'];
   viaInvite?:boolean;inviteToken?:string;
   finishing:boolean; done?:Promise<void>;
@@ -88,7 +88,7 @@ export class DirectServer {
   private hostname:string;
   private requestedPort:number;
   private maxSeconds:number;
-  private idleMs:number;
+  private explicitIdleMs?:number;
   private pairing=randomBytes(32).toString('base64url');
   private invite?:{token:string;expiresAt:number};
   private allowedOrigins:Set<string>;
@@ -97,6 +97,7 @@ export class DirectServer {
   private delivery:Delivery;
   private eotMode:EotMode;
   private bargeIn:boolean;
+  private keepBackgroundCall:boolean;
   private port=0;
   private url='';
   private closing=false;
@@ -113,11 +114,12 @@ export class DirectServer {
     this.hostname=opts.host??'127.0.0.1';
     this.requestedPort=opts.port??6130;
     this.maxSeconds=opts.maxSeconds??120;
-    this.idleMs=opts.idleMs??15000;
-    this.eotMode=opts.eotMode??'server';this.bargeIn=opts.bargeIn??true;
+    this.explicitIdleMs=opts.idleMs;
+    this.eotMode=opts.eotMode??'server';this.bargeIn=opts.bargeIn??true;this.keepBackgroundCall=opts.keepBackgroundCall??false;
     if(!['127.0.0.1','localhost','::1'].includes(this.hostname) ||
        !uint(this.requestedPort,0,65535) || !uint(this.maxSeconds,10,600) ||
-       !uint(this.idleMs,1,600000) || !mode(this.eotMode) || typeof this.bargeIn!=='boolean' ||
+       (this.explicitIdleMs!==undefined&&!uint(this.explicitIdleMs,1,600000)) || !mode(this.eotMode) || typeof this.bargeIn!=='boolean' ||
+       typeof this.keepBackgroundCall!=='boolean' ||
        typeof opts.personaName!=='string' || !opts.personaName.trim() || opts.personaName.length>80 ||
        /[\x00-\x1f\x7f]/.test(opts.personaName) || typeof opts.staticDir!=='string')throw Error('invalid direct settings');
     this.delivery=delivery(opts.model.delivery??defaults);
@@ -234,7 +236,7 @@ export class DirectServer {
   }
   private accept(socket:WebSocket){
     if(this.closing){socket.close(1001);return;}
-    const client:Client={socket,authenticated:false,eotMode:this.eotMode,bargeIn:this.bargeIn,finishing:false};
+    const client:Client={socket,authenticated:false,eotMode:this.eotMode,bargeIn:this.bargeIn,keepBackgroundCall:this.keepBackgroundCall,finishing:false};
     this.clients.add(client);
     socket.on('error',()=>{void this.finish(client,'disconnect');});
     socket.on('close',()=>{void this.finish(client,'disconnect');});
@@ -258,7 +260,7 @@ export class DirectServer {
           clearTimeout(client.authTimer);client.authenticated=true;this.active=client;
           this.refreshIdle(client);
           this.send(client,{type:'ready',personaName:this.opts.personaName,maxSeconds:this.maxSeconds,
-            delivery:{...this.delivery},eotMode:client.eotMode});
+            delivery:{...this.delivery},eotMode:client.eotMode,bargeIn:client.bargeIn,keepBackgroundCall:client.keepBackgroundCall});
           this.report({phase:'connected'});
           return;
         }
@@ -272,16 +274,21 @@ export class DirectServer {
       }catch{this.deny(client,client.authenticated?'protocol':'auth');}
     });
   }
+  private clientIdleMs(client:Client){
+    return this.explicitIdleMs??(client.keepBackgroundCall?45000:15000);
+  }
   private refreshIdle(client:Client){
     clearTimeout(client.idleTimer);
-    client.idleTimer=setTimeout(()=>{void this.finish(client,'idle');},this.idleMs);client.idleTimer.unref();
+    client.idleTimer=setTimeout(()=>{void this.finish(client,'idle');},this.clientIdleMs(client));client.idleTimer.unref();
   }
   private config(client:Client,msg:Packet){
-    if(!exact(msg,['type','eotMode','bargeIn']) ||
+    if(!exact(msg,['type','eotMode','bargeIn','keepBackgroundCall']) ||
        (own(msg,'eotMode')&&!mode(msg.eotMode)) ||
-       (own(msg,'bargeIn')&&typeof msg.bargeIn!=='boolean'))return false;
+       (own(msg,'bargeIn')&&typeof msg.bargeIn!=='boolean') ||
+       (own(msg,'keepBackgroundCall')&&typeof msg.keepBackgroundCall!=='boolean'))return false;
     if(mode(msg.eotMode))client.eotMode=msg.eotMode;
     if(typeof msg.bargeIn==='boolean')client.bargeIn=msg.bargeIn;
+    if(typeof msg.keepBackgroundCall==='boolean')client.keepBackgroundCall=msg.keepBackgroundCall;
     return true;
   }
   private event(client:Client,event:DirectEvent){
@@ -343,7 +350,7 @@ export class DirectServer {
         void this.startSession(client);return;
       case 'config':
         if(!this.config(client,msg))break;
-        this.refreshIdle(client);this.send(client,{type:'config',eotMode:client.eotMode,bargeIn:client.bargeIn});return;
+        this.refreshIdle(client);this.send(client,{type:'config',eotMode:client.eotMode,bargeIn:client.bargeIn,keepBackgroundCall:client.keepBackgroundCall});return;
       case 'commit':
         if(!exact(msg,['type']))break;
         this.refreshIdle(client);client.session?.commitInput();return;

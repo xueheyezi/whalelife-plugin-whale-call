@@ -52,10 +52,13 @@ export interface Context {
     runTransient?(input:VoiceTransientInput):Promise<string>;
     appendContext?(input: SessionBackgroundInput): Promise<SessionBackgroundReceipt>;
     list(): Promise<{ id: string; name?: string }[]>;
-    context(id:string, persona:string):Promise<{id:string;persona:string;policy:{history_enabled:boolean};available_messages:number}>;
+    context(id:string, persona:string):Promise<{id:string;persona:string;policy:{history_enabled:boolean;include_facts?:boolean};available_messages:number}>;
   };
   memory: {
-    readSession(id:string,limit?:number):Promise<Record<string,unknown>[]>;
+    readSession(id:string,limit?:number,beforeId?:string):Promise<Record<string,unknown>[]>;
+    readFacts?():Promise<string[]>;
+    localFacts?(id:string):Promise<{text:string}>;
+    search?(id:string,query:string):Promise<{items:Record<string,unknown>[]}>;
     readDocument<T=unknown>(id:string,key:string):Promise<{revision:string|null;data:T|null}>;
     saveDocument<T=unknown>(id:string,input:{key:string;revision:string|null;data:T}):Promise<{revision:string|null;data:T|null}>;
     recordExperience(id:string,input:{event_id:string;outcome:'succeeded';text:string;occurred_at:string;

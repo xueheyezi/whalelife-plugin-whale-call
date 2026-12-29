@@ -15,7 +15,7 @@ type Row=Record<string,unknown>;
 export type PersonaState={
   phase:'ready'|'preparing'|'unavailable';
   recentPairs:number;rememberCalls:boolean;shareWithChat:boolean;
-  chats:number;calls:number;saved:number;shared:number;errors:number;
+  chats:number;calls:number;facts?:number;saved:number;shared:number;errors:number;
 };
 
 function clean(value:unknown,limit:number) {

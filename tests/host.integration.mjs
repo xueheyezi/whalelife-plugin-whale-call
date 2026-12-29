@@ -170,7 +170,7 @@ async function withHost(t, bridge, verify) {
       assert.ok(id==='demo-session'&&persona==='demo-persona'||
         bridge?.multiPersona&&id==='demo-session-b'&&persona==='demo-persona-b');
       if (bridge?.onContext) await bridge.onContext();
-      return {id,persona:persona==='demo-persona-b'?'小汐':'小潮',policy:{history_enabled:bridge?.history!==false},available_messages:8};
+      return {id,persona:persona==='demo-persona-b'?'小汐':'小潮',policy:{history_enabled:bridge?.history!==false},available_messages:bridge?.availableMessages??8};
     };
     await runtime.builtin('memory',memory);
     await runtime.builtin('sessions', { plugin: (owner,signal) => ({ ...(bridge?.mockDelegation?{enqueueTransient:bridge.mockDelegation}:{}),list: async () => [{ id: 'demo-session' },
@@ -662,7 +662,7 @@ nodeTest('发布副本入口 mock Context：实际环回配对、记忆文档、
       'setupSpeed','setupSpeedValue','setupLoudness','setupLoudnessValue','setupNormalize','setupWebSearch','setupWebSearchType','setupStrictAudit','setupExpressiveness',
       'setupWebSearchKey','setupWebSearchKeyState','setupClearSearchWrap','setupClearWebSearchKey','setupMusic','setupMusicNote',
       'setupStyle','setupBackground','setupRecentPairs','setupRememberCalls','setupShareWithChat','setupPort','setupMaxSeconds',
-      'setupEot','setupBargeIn','setupPublicOrigin','setupSave','setupDisable','setupReload','setupFeedback',
+      'setupEot','setupBargeIn','setupKeepBg','directKeepBg','setupPublicOrigin','setupSave','setupDisable','setupReload','setupFeedback',
       'setupBindings','setupProfileHint','setupVoiceLib','setupVoiceList','setupNewVoiceLabel','setupNewVoiceId',
       'setupNewVoiceTts3','setupAddVoice','setupBulkVoices','setupBulkTts3','setupImportVoices','setupVoiceLibMsg']){
       assert.equal(html.split('id="'+id+'"').length,2);
@@ -1679,6 +1679,43 @@ test('隔离宿主直连快速只读直查：whalelife_quick_tool 跨真实 Plug
       const out=seed.events('conversation.item.create')[0].items[0];
       assert.equal(out.role,'tool');assert.equal(out.call_id,'fast-1');
       assert.equal(JSON.parse(out.content[0].text).result,'模拟晴天 22 度·full');
+      client.send({type:'stop'});assert.equal((await client.wait(e=>e.type==='ended')).closed,true);
+    });
+});
+
+test('隔离宿主直连增强记忆与快速检索：跨真实 PluginRPC 注入共享事实/独立事实/分页聊天并通过 whalelife_recall_memory 直查',async t=>{
+  const seed=await fakeSeed(t),inputs=[];
+  const rows=[];
+  for(let i=1;i<=3;i++){
+    rows.push({id:'u-'+i,type:'message',session:'demo-session',persona_id:'demo-persona',persona_revision:'rev-1',channel:'qq',role:'user',text:'测试记忆事件'+i,ts:'2026-12-29T10:0'+i+':00+08:00'});
+    rows.push({id:'a-'+i,type:'message',session:'demo-session',persona_id:'demo-persona',persona_revision:'rev-1',channel:'qq',role:'assistant',text:'记住啦事件'+i,ts:'2026-12-29T10:0'+i+':05+08:00'});
+    for(let j=0;j<40;j++)rows.push({id:'rc-'+i+'-'+j,type:'channel_receipt',session:'demo-session',channel:'qq',ts:'2026-12-29T10:0'+i+':06+08:00'});
+  }
+  await withHost(t,{seed,fixtures:rows,availableMessages:rows.length,
+    direct:directConfig({toolBridge:'full',rememberCalls:true,shareWithChat:false,recentPairs:3,keepBackgroundCall:true}),
+    mockDelegation:async input=>{inputs.push(input);return '不应调用主模型';}},async(base,memory)=>{
+      await memory.writeFacts(['用户喜欢喝茉莉花茶']);
+      const curLocal=await memory.engine.localFacts('demo-session');
+      await memory.engine.saveLocalFacts('demo-session','今天下午要修自行车',curLocal.revision,false,'user');
+      await memory.engine.experience('demo-session','fixture-owner',{event_id:'ev-recall-1',outcome:'succeeded',
+        text:'上周一起去看海买了贝壳纪念品',occurred_at:'2026-12-22T15:00:00+08:00'});
+      const api=directApi(base);assert.equal((await api.act('directStart',(await api.state()).revision)).status,200);
+      await api.wait(v=>v.direct?.phase==='running');
+      const pair=await(await api.pairing()).json(),client=await directClient(pair);
+      client.send({type:'start'});await client.wait(e=>e.kind==='ready');
+      const created=seed.events('session.create')[0];
+      const ins=created.session.instructions;
+      assert.ok(ins.includes('用户喜欢喝茉莉花茶'));
+      assert.ok(ins.includes('今天下午要修自行车'));
+      assert.ok(ins.includes('测试记忆事件1')&&ins.includes('测试记忆事件3'));
+      assert.ok(created.session.tools.some(t=>t.name==='whalelife_recall_memory'));
+      seed.send('response.function_call_arguments.done',{items:[{call_id:'mem-1',name:'whalelife_recall_memory',arguments:'{"query":"贝壳"}'}]});
+      await client.wait(e=>e.kind==='tool'&&e.toolState==='completed');
+      await until(()=>seed.events('conversation.item.create').length===1);
+      assert.equal(inputs.length,0);
+      const out=seed.events('conversation.item.create')[0].items[0];
+      assert.equal(out.role,'tool');assert.equal(out.call_id,'mem-1');
+      assert.match(JSON.parse(out.content[0].text).result,/贝壳纪念品/);
       client.send({type:'stop'});assert.equal((await client.wait(e=>e.type==='ended')).closed,true);
     });
 });

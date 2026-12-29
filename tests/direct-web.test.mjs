@@ -202,6 +202,11 @@ test('manual pairing extracts only a valid code or exact same-origin link; backg
   guard.update(false,true);assert.equal(expired,1);
   guard.update(true,true);now+=18000;guard.update(false,true);assert.equal(expired,2);
   guard.update(true,true);guard.update(true,false);assert.equal(jobs.size,0);
+  // keepBackgroundCall disables the 15-second hidden hangup until re-enabled.
+  guard.setEnabled(false);guard.update(true,true);assert.equal(jobs.size,0);
+  now+=60000;guard.update(false,true);assert.equal(expired,2);
+  guard.setEnabled(true);guard.update(true,true);assert.equal([...jobs.values()][0].ms,15000);
+  now+=15000;guard.update(false,true);assert.equal(expired,3);
 });
 
 test('browser application emits played only for the drained current generation after provider listening, never after a local clear',async()=>{
@@ -238,9 +243,15 @@ test('browser application emits played only for the drained current generation a
     navigator:{mediaDevices:{getUserMedia:async()=>({getTracks:()=>[{stop(){}}]})}},
     WebSocket:Socket,AudioWorkletNode:Worklet,setTimeout:()=>1,clearTimeout(){},setInterval(){}});
   vm.runInContext(app,sandbox);
-  const ws=sockets[0];ws.emit('open');ws.msg({type:'ready',personaName:'测试鱼',maxSeconds:60,eotMode:'server'});
+  const ws=sockets[0];ws.emit('open');ws.msg({type:'ready',personaName:'测试鱼',maxSeconds:60,eotMode:'server',bargeIn:true,keepBackgroundCall:true});
+  assert.equal(element('keepBg').checked,true);
+  element('keepBg').checked=false;element('keepBg').handlers.get('change')();
+  assert.deepEqual(wire.at(-1),{type:'config',eotMode:'server',bargeIn:true,keepBackgroundCall:false});
+  element('keepBg').checked=true;element('keepBg').handlers.get('change')();
+  assert.deepEqual(wire.at(-1),{type:'config',eotMode:'server',bargeIn:true,keepBackgroundCall:true});
   element('start').handlers.get('click')();
   await until(()=>wire.some(m=>m.type==='start'));
+  assert.equal(wire.find(m=>m.type==='start').keepBackgroundCall,true);
   ws.msg({type:'event',kind:'ready',turnId:0});
   for(const [toolState,hint] of [['running','正在协调 WhaleLife 后台任务。'],['completed','后台状态已返回，等待语音回复。'],['failed','后台任务未能完成。']]){
     ws.msg({type:'event',kind:'tool',turnId:0,toolState,private:'should-not-appear'});

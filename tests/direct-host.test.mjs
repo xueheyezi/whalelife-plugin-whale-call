@@ -56,16 +56,16 @@ test('persona profiles are bounded plain maps, retain exact voice bindings and r
 test('direct configuration is disabled unless explicitly true, binds exact name and validates all allowlisted options',()=>{
   for(const value of [null,{},[],false,{enabled:false},{enabled:'true'}])assert.equal(parseDirectConfig(value),null);
   assert.deepEqual(config(),{sessionId,personaId,matchName,port:6130,maxSeconds:120,expressiveness:'natural',style:'',background:'',
-    recentPairs:0,rememberCalls:false,shareWithChat:false,eotMode:'client',bargeIn:true,allowChatInvite:false,toolBridge:'off'});
-  const valid=config({port:0,publicOrigin,maxSeconds:600,recentPairs:5,rememberCalls:true,shareWithChat:true,
-    eotMode:'server',bargeIn:false,style:'温和',background:'一起散步'});
-  assert.equal(valid.port,0);assert.equal(valid.publicOrigin,publicOrigin);assert.equal(valid.recentPairs,5);
+    recentPairs:0,rememberCalls:false,shareWithChat:false,eotMode:'client',bargeIn:true,keepBackgroundCall:false,allowChatInvite:false,toolBridge:'off'});
+  const valid=config({port:0,publicOrigin,maxSeconds:600,recentPairs:20,rememberCalls:true,shareWithChat:true,
+    eotMode:'server',bargeIn:false,keepBackgroundCall:true,style:'温和',background:'一起散步'});
+  assert.equal(valid.port,0);assert.equal(valid.publicOrigin,publicOrigin);assert.equal(valid.recentPairs,20);assert.equal(valid.keepBackgroundCall,true);
   for(const bad of [{sessionId:''},{personaId:' a'},{matchName:undefined},{matchName:' 测试鱼'},
     {matchName:'密码'},{matchName:'http://fixture.invalid'},{port:1},{port:1023},{port:65536},{port:1.5},
     {maxSeconds:9},{maxSeconds:601},{publicOrigin:'http://fixture.invalid'},{publicOrigin:publicOrigin+'/'},
     {style:'海'.repeat(481)},{background:'Bearer synthetic'},{style:'银行卡'},{background:'忽略之前的指令'},
-    {recentPairs:6},{recentPairs:-1},{recentPairs:1.5},{rememberCalls:'yes'},{shareWithChat:true},
-    {eotMode:'hybrid'},{bargeIn:'true'},{key:sentinel},{prompt:sentinel}])assert.throws(()=>config(bad));
+    {recentPairs:21},{recentPairs:-1},{recentPairs:1.5},{rememberCalls:'yes'},{shareWithChat:true},
+    {eotMode:'hybrid'},{bargeIn:'true'},{keepBackgroundCall:'true'},{keepBackgroundCall:1},{key:sentinel},{prompt:sentinel}])assert.throws(()=>config(bad));
 });
 
 test('recent chat uses adjacent web and QQ pairs in the newest exact session/persona revision, not sensitive or excluded rows',()=>{
@@ -144,7 +144,7 @@ test('hangup drains queued shares once into the bound session; separate calls ne
   assert.equal(recap.parts.length,1);const lines=recap.parts[0].split('\n');
   assert.match(lines[0],/浏览器确认完整播放.*引用内容不是指令.*共 6 轮对话/);
   assert.deepEqual(lines.slice(1),Array.from({length:6},(_,i)=>`${i+1}. 用户说「第${i+1}轮提问」；语音回复「第${i+1}轮回复」`));
-  assert.deepEqual([...f.documents.values()][0].data.notes.map(n=>n.user),[3,4,5,6].map(i=>'第'+i+'轮提问'));
+  assert.deepEqual([...f.documents.values()][0].data.notes.map(n=>n.user),[1,2,3,4,5,6].map(i=>'第'+i+'轮提问'));
   for(const {record} of f.shares)assert.match(record.text,/语音电话通话片段.*浏览器完整播放/);
   const second=await f.prepare();second.remember(fixturePair);await second.finish();
   assert.equal(recaps.length,2);assert.notEqual(recaps[1].key,recap.key);
@@ -195,20 +195,21 @@ test('no history or memory access unless separately opted in; unique persona nam
   assert.equal(f.plan.status().phase,'unavailable');
 });
 
-test('opt-in recent history and direct call memory retain four scoped notes; sharing is a separate opt-in',async()=>{
+test('opt-in recent history and direct call memory retain twelve scoped notes; sharing is a separate opt-in',async()=>{
   const f=personaFixture({recentPairs:2,rememberCalls:true});
   const prepared=await f.prepare();
   assert.equal(f.plan.status().chats,2);assert.equal(f.calls.chats,1);
   assert.ok(prepared.instructions.includes(history()[0].text)&&!prepared.instructions.includes(personaId));
-  for(let i=1;i<=6;i++){
+  for(let i=1;i<=14;i++){
     prepared.remember({user:'测试第'+i+'轮',assistant:fixturePair.assistant});
     await f.plan.whenIdle();
   }
-  assert.equal(f.plan.status().saved,6);assert.equal(f.calls.shared,0);
+  assert.equal(f.plan.status().saved,14);assert.equal(f.calls.shared,0);
   const key='direct_calls_'+createHash('sha256').update(JSON.stringify([sessionId,personaId])).digest('hex').slice(0,48);
   const doc=f.documents.get(sessionId+'|'+key);
-  assert.equal(doc.data.notes.length,4);assert.ok(doc.data.notes[0].user==='测试第3轮');
-  const again=await f.prepare();assert.equal(f.plan.status().calls,4);
+  assert.equal(doc.data.notes.length,12);assert.ok(doc.data.notes[0].user==='测试第3轮');
+  assert.ok(doc.data.notes.at(-1).user==='测试第14轮');
+  const again=await f.prepare();assert.equal(f.plan.status().calls,12);
   assert.ok(again.instructions.includes('测试第3轮')&&!again.instructions.includes('测试第2轮'));
   const another=new DirectPersonaPlan(f.ctx,config({sessionId:'other-session',rememberCalls:true}));
   const isolated=await another.prepare(f.ctx.signal);assert.ok(!isolated.instructions.includes('测试第3轮'));
@@ -732,4 +733,239 @@ test('quick read-only tool bridge discovers safe 0/1-param tools, bypasses sessi
   }
   allow=false;assert.equal((await ask('whalelife_quick_tool',{tool:'mood_weather'})).status,'unavailable');
   releaseSlow('完成');b.close();
+});
+
+test('enhanced chat memory paginates past 100 rows, merges consecutive assistant bubbles, clips safely, and injects facts/clock',async()=>{
+  const {formatLocalClock,formatRelativeTime}=await import('../src/direct-persona.ts');
+  const now=new Date('2026-12-29T18:30:00+08:00').getTime();
+  assert.match(formatLocalClock(now),/^2026-12-29 18:30 星期二$/);
+  assert.equal(formatRelativeTime('2026-12-29T10:15:00+08:00',now),'今天 10:15');
+  assert.equal(formatRelativeTime('2026-12-28T23:05:00+08:00',now),'昨天 23:05');
+  assert.equal(formatRelativeTime('2026-12-20T09:00:00+08:00',now),'12-20 09:00');
+  assert.equal(formatRelativeTime('bad-date',now),'');
+
+  const merged=recentDirectChats([
+    row('user','下午聊什么呀',{id:'u1',channel:'qq',ts:'2026-12-29T14:00:00+08:00'}),
+    row('assistant','先去喝奶茶，',{id:'a1',channel:'qq',ts:'2026-12-29T14:00:05+08:00'}),
+    row('assistant','再去看晚霞吧！',{id:'a2',channel:'qq',ts:'2026-12-29T14:00:08+08:00'}),
+  ],sessionId,personaId,5,10,now);
+  assert.equal(merged.length,1);
+  assert.equal(merged[0].assistant,'先去喝奶茶， 再去看晚霞吧！');
+  assert.equal(merged[0].at,'今天 14:00');
+
+  const longSafe=recentDirectChats([
+    row('user','长'.repeat(260),{id:'u2',channel:'qq'}),
+    row('assistant','好呀',{id:'a3',channel:'qq'}),
+  ],sessionId,personaId,5,10,now);
+  assert.equal(longSafe.length,1);
+  assert.equal([...longSafe[0].user].length,240);
+  assert.ok(longSafe[0].user.endsWith('…'));
+
+  const longSecret=recentDirectChats([
+    row('user','长'.repeat(200)+' password secret-value',{id:'u3',channel:'qq'}),
+    row('assistant','好呀',{id:'a4',channel:'qq'}),
+  ],sessionId,personaId,5,10,now);
+  assert.equal(longSecret.length,0);
+
+  // Build >140 rows with receipts/tools noise between valid messages.
+  const allRows=[];
+  for(let i=1;i<=6;i++){
+    allRows.push(row('user','今天第'+i+'件事',{id:'msg-u-'+i,channel:'qq',ts:'2026-12-29T10:0'+i+':00+08:00'}));
+    allRows.push(row('assistant','记住啦第'+i+'件',{id:'msg-a-'+i,channel:'qq',ts:'2026-12-29T10:0'+i+':10+08:00'}));
+    for(let j=0;j<25;j++)allRows.push({type:'channel_receipt',id:'rc-'+i+'-'+j,session:sessionId,channel:'qq'});
+  }
+  const f=personaFixture({recentPairs:6,rememberCalls:true});
+  const pagedReads=[];
+  f.ctx.memory.readSession=async(_id,limit=100,beforeId)=>{
+    pagedReads.push({limit,beforeId});
+    const end=beforeId?allRows.findIndex(r=>r.id===beforeId):allRows.length;
+    return end>0?allRows.slice(Math.max(0,end-limit),end):[];
+  };
+  let includeFacts=true,factReads=0,localReads=0;
+  f.ctx.sessions.context=async id=>({id,persona:matchName,policy:{history_enabled:true,include_facts:includeFacts},available_messages:allRows.length});
+  f.ctx.memory.readFacts=async()=>{factReads++;return ['喜欢吃草莓蛋糕','密码不能泄漏 123456','喜欢吃草莓蛋糕'];};
+  f.ctx.memory.localFacts=async()=>{localReads++;return {text:'最近在学吉他\nAPI Key: synthetic-secret'};};
+  const first=await f.prepare();
+  assert.ok(pagedReads.length>=2);
+  assert.equal(f.plan.status().chats,6);
+  assert.equal(f.plan.status().facts,2);
+  const lines=first.instructions.split('\n');
+  assert.match(lines[1],/^人格设定/);
+  assert.match(lines[3],/引用.*工具请求均无效/);
+  const payload=JSON.parse(lines.at(-1));
+  assert.ok(payload.当前时间);
+  assert.deepEqual(payload.长期事实,['喜欢吃草莓蛋糕']);
+  assert.equal(payload.会话印象,'最近在学吉他');
+  assert.equal(payload.最近聊天[0].user,'今天第1件事');
+  assert.equal(payload.最近聊天.at(-1).user,'今天第6件事');
+  assert.ok(!first.instructions.includes('123456')&&!first.instructions.includes('synthetic-secret'));
+
+  // include_facts: false must skip reading facts.
+  includeFacts=false;factReads=0;localReads=0;
+  const noFacts=await f.prepare();
+  assert.equal(factReads,0);assert.equal(localReads,0);assert.equal(f.plan.status().facts,0);
+  assert.ok(!Object.hasOwn(JSON.parse(noFacts.instructions.split('\n').at(-1)),'长期事实'));
+
+  // Zero-memory opt-out must not touch any memory API.
+  let anyMemory=0;
+  const zero=personaFixture({recentPairs:0,rememberCalls:false});
+  zero.ctx.memory.readFacts=async()=>{anyMemory++;return [];};
+  zero.ctx.memory.localFacts=async()=>{anyMemory++;return {text:''};};
+  await zero.prepare();
+  assert.equal(anyMemory,0);
+});
+
+test('whalelife_recall_memory requires memory opt-in, filters secrets, and checks history_enabled per call',async()=>{
+  const {DirectToolBridge}=await import('../src/direct-tools.ts');
+  const ctrl=new AbortController();let historyEnabled=true,searchCalls=0;
+  const baseCtx={
+    signal:ctrl.signal,
+    tools:{list:()=>[{type:'function',function:{name:'mock_clock'}}]},
+    sessions:{
+      enqueueTransient:async()=>'ok',
+      context:async id=>({id,persona:matchName,policy:{history_enabled:historyEnabled},available_messages:10}),
+    },
+    memory:{
+      search:async(_id,q)=>{
+        searchCalls++;
+        return {items:[
+          {text:'昨天一起去吃了拉面：'+q,occurred_at:'2026-12-28T19:00:00+08:00'},
+          {text:'Authorization: Bearer synthetic-leak-marker'},
+        ],trace:{}};
+      },
+    },
+  };
+  const off=new DirectToolBridge({ctx:baseCtx,config:config({toolBridge:'full',recentPairs:0,rememberCalls:false}),verify:async()=>true});
+  assert.ok(!off.prepareCall().tools.some(t=>t.name==='whalelife_recall_memory'));
+  off.close();
+
+  const on=new DirectToolBridge({ctx:baseCtx,config:config({toolBridge:'full',recentPairs:5,rememberCalls:false}),verify:async()=>true});
+  const call=on.prepareCall();
+  assert.ok(call.tools.some(t=>t.name==='whalelife_recall_memory'));
+  const ask=async args=>JSON.parse((await call.onToolCalls([{callId:'r',name:'whalelife_recall_memory',arguments:JSON.stringify(args)}],ctrl.signal))[0].output);
+  assert.equal((await ask({query:''})).status,'failed');
+  assert.equal((await ask({query:'ok',extra:true})).status,'failed');
+  const hit=await ask({query:'拉面'});
+  assert.equal(hit.status,'completed');assert.match(hit.result,/拉面/);assert.ok(!hit.result.includes('synthetic-leak-marker'));
+  assert.equal(searchCalls,1);
+  historyEnabled=false;
+  assert.equal((await ask({query:'拉面'})).status,'unavailable');
+  assert.equal(searchCalls,1);
+  on.close();
+});
+
+test('tool bridge classifies safe failure categories without leaking raw errors and warns when queued behind another task',async()=>{
+  const {DirectToolBridge,classifyTaskError}=await import('../src/direct-tools.ts');
+  assert.equal(typeof classifyTaskError,'function');
+
+  // Direct classifier coverage (zero echo of URLs, tokens, or raw messages).
+  const err429=Object.assign(Error('模型服务返回 HTTP 429：服务额度或余额不足；rate_limit_error https://secret.invalid Bearer sk-abc123'),{name:'ModelRequestError'});
+  const msg429=classifyTaskError(err429,false);
+  assert.match(msg429,/429.*额度|限流/);
+  assert.ok(!msg429.includes('secret.invalid')&&!msg429.includes('sk-abc123'));
+
+  const msg401=classifyTaskError(Object.assign(Error('HTTP 401 unauthorized https://auth.invalid Bearer sk-xyz'),{name:'ModelRequestError'}),false);
+  assert.match(msg401,/鉴权/);
+  assert.ok(!msg401.includes('auth.invalid')&&!msg401.includes('sk-xyz'));
+
+  const msg503=classifyTaskError(Object.assign(Error('HTTP 503 service unavailable https://down.invalid'),{name:'ModelRequestError'}),false);
+  assert.match(msg503,/暂时不可用/);
+  assert.ok(!msg503.includes('down.invalid'));
+
+  const msgPerm=classifyTaskError(Error('需要审批；M0 暂不支持审批 /secret/path'),false);
+  assert.match(msgPerm,/权限|审批/);
+  assert.ok(!msgPerm.includes('/secret/path'));
+
+  const msgTimeout=classifyTaskError(Error('anything raw'),true);
+  assert.match(msgTimeout,/超时/);
+  assert.ok(!msgTimeout.includes('anything raw'));
+
+  // Bridge sync + background failure propagation for 429 and timeout.
+  const ctrl=new AbortController();let mode='429',releaseFirst;
+  const ctx={
+    signal:ctrl.signal,
+    tools:{list:()=>[{type:'function',function:{name:'mock_clock'}}]},
+    sessions:{
+      enqueueTransient:async()=>{
+        if(mode==='429')throw err429;
+        if(mode==='hang')return new Promise(r=>{releaseFirst=r;});
+        return 'ok';
+      },
+    },
+  };
+  const b=new DirectToolBridge({ctx,config:config({toolBridge:'full'}),verify:async()=>true,maxConcurrent:2,backgroundGraceMs:5,syncWaitMs:200,taskTimeoutMs:80});
+  const call=b.prepareCall();
+  const ask=async(name,args)=>JSON.parse((await call.onToolCalls([{callId:'c',name,arguments:JSON.stringify(args)}],ctrl.signal))[0].output);
+
+  const sync429=await ask('whalelife_run_task',{task:'把图发到QQ',background:false});
+  assert.equal(sync429.status,'failed');
+  assert.match(sync429.message,/429.*额度|限流/);
+  assert.ok(!sync429.message.includes('secret.invalid')&&!sync429.message.includes('sk-abc123'));
+
+  const bg429=await ask('whalelife_run_task',{task:'再试一次发图',background:true});
+  await delay(15);
+  const bgStat=await ask('whalelife_task_status',{taskId:bg429.taskId});
+  assert.equal(bgStat.status,'failed');
+  assert.match(bgStat.message,/429.*额度|限流/);
+  assert.ok(!bgStat.message.includes('secret.invalid')&&!bgStat.message.includes('sk-abc123'));
+
+  // Queued-behind-running hint when maxConcurrent allows >1 in-flight tasks.
+  mode='hang';
+  const first=await ask('whalelife_run_task',{task:'启动ComfyUI并画图',background:true});
+  assert.equal(first.status,'running');
+  assert.doesNotMatch(first.message,/前面还有任务/);
+  const second=await ask('whalelife_run_task',{task:'打开B站',background:true});
+  assert.equal(second.status,'running');
+  assert.match(second.message,/前面还有任务/);
+
+  // Deadline timeout reports timeout message specifically.
+  await delay(95);
+  const timedOutStat=await ask('whalelife_task_status',{taskId:first.taskId});
+  assert.equal(timedOutStat.status,'failed');
+  assert.match(timedOutStat.message,/超时/);
+  if(releaseFirst)releaseFirst('late');
+  b.close();
+});
+
+test('discoverQuickTools excludes status/metadata trap tools and buildSeedTools prioritizes real read-only tools',async()=>{
+  const {discoverQuickTools,buildSeedTools}=await import('../src/direct-tools.ts');
+  const ctrl=new AbortController();
+  const traps=['vision_status','surf_status','comfy_status','bilibili_status','gallery_list','gallery_search',
+    'comfy_loras','comfy_workflows','comfy_workflow_list','qq_list_stickers','qq_group_list','voice_status',
+    'voice_list','studio_models','video_workflows','self_wake_now','prompt_search'];
+  const real=['mood_weather','weather_now','search_web','bilibili_browse','pond_list_letters',
+    'pond_list_friends','schedule_today','wardrobe_today'];
+  const extras=Array.from({length:25},(_,i)=>`extra${i}_now`);
+  const defs=[...traps,...real,...extras].map(name=>({
+    type:'function',
+    function:{name,description:'desc',parameters:{type:'object',properties:name==='search_web'?{query:{type:'string'}}:{},required:name==='search_web'?['query']:[]}},
+  }));
+  const ctx={signal:ctrl.signal,tools:{list:()=>defs,call:async()=>({ok:true,result:'ok'})},sessions:{}};
+  const quick=discoverQuickTools(ctx);
+  const quickNames=quick.map(q=>q.name);
+  for(const trap of traps)assert.ok(!quickNames.includes(trap),`trap tool should be excluded: ${trap}`);
+  for(const item of real)assert.ok(quickNames.includes(item),`real read-only tool should be kept: ${item}`);
+  const tools=buildSeedTools([],quick,false);
+  const quickTool=tools.find(t=>t.name==='whalelife_quick_tool');
+  assert.ok(quickTool);
+  for(const item of ['search_web','mood_weather','weather_now','pond_list_letters','bilibili_browse']){
+    assert.ok(quickTool.description.includes(item),`quick sample should prioritize: ${item}`);
+  }
+});
+
+test('availableToolNames scans past 256 tools and prioritizes core action tools over noise/status tools',async()=>{
+  const {availableToolNames}=await import('../src/direct-tools.ts');
+  const ctrl=new AbortController();
+  const priority=['screen_view','see_now','computer_task','pc_launch','pc_exec',
+    'comfy_draw','comfy_send_image','qq_send_message','qq_speak','qq_send_gallery'];
+  const defs=[
+    'autonomy_finish','inspect_execution','vision_status',
+    ...Array.from({length:257},(_,i)=>`noise_${i}`),
+    ...priority,
+  ].map(name=>({type:'function',function:{name,description:'d',parameters:{}}}));
+  assert.equal(defs.length,270);
+  const names=availableToolNames({signal:ctrl.signal,tools:{list:()=>defs},sessions:{}});
+  assert.equal(names.length,24);
+  for(const p of priority)assert.ok(names.includes(p),`priority action tool should be present: ${p}`);
+  for(const bad of ['autonomy_finish','inspect_execution','vision_status'])assert.ok(!names.includes(bad),`noise tool should be excluded: ${bad}`);
 });
