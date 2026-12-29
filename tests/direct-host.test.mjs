@@ -87,10 +87,10 @@ test('recent chat uses adjacent web and QQ pairs in the newest exact session/per
 
 function personaFixture(patch={}){
   const documents=new Map(),shares=[],calls={list:0,context:0,chats:0,reads:0,writes:0,shared:0};
-  const abort=new AbortController(),state={name:matchName,history:true,rows:history(),dupe:false};
+  const abort=new AbortController(),state={name:matchName,history:true,scope:'session',rows:history(),dupe:false};
   const ctx={signal:abort.signal,
     personas:{list:async()=>{calls.list++;const p={id:personaId,name:state.name};return state.dupe?[p,p]:[p];}},
-    sessions:{context:async id=>{calls.context++;return {id,persona:state.name,policy:{history_enabled:state.history},available_messages:state.rows.length};}},
+    sessions:{context:async id=>{calls.context++;return {id,persona:state.name,policy:{history_enabled:state.history,history_scope:state.scope},available_messages:state.rows.length};}},
     memory:{
       readSession:async()=>{calls.chats++;return state.rows;},
       readDocument:async(id,key)=>{calls.reads++;return documents.get(id+'|'+key)??{revision:null,data:null};},
@@ -831,7 +831,7 @@ test('enhanced chat memory paginates past 100 rows, merges consecutive assistant
     return end>0?allRows.slice(Math.max(0,end-limit),end):[];
   };
   let includeFacts=true,factReads=0,localReads=0;
-  f.ctx.sessions.context=async id=>({id,persona:matchName,policy:{history_enabled:true,include_facts:includeFacts},available_messages:allRows.length});
+  f.ctx.sessions.context=async id=>({id,persona:matchName,policy:{history_enabled:true,include_facts:includeFacts,history_scope:'session'},available_messages:allRows.length});
   f.ctx.memory.readFacts=async()=>{factReads++;return ['喜欢吃草莓蛋糕','密码不能泄漏 123456','喜欢吃草莓蛋糕'];};
   f.ctx.memory.localFacts=async()=>{localReads++;return {text:'最近在学吉他\nAPI Key: synthetic-secret'};};
   const first=await f.prepare();
@@ -859,7 +859,7 @@ test('enhanced chat memory paginates past 100 rows, merges consecutive assistant
   let ctxCount=0;
   f.ctx.sessions.context=async id=>{
     ctxCount++;
-    return {id,persona:matchName,policy:{history_enabled:true,include_facts:ctxCount<=1},available_messages:allRows.length};
+    return {id,persona:matchName,policy:{history_enabled:true,include_facts:ctxCount<=1,history_scope:'session'},available_messages:allRows.length};
   };
   const revokedFacts=await f.prepare();
   assert.equal(f.plan.status().facts,0);
@@ -1040,14 +1040,16 @@ test('whalelife_recall_memory requires memory opt-in, filters secrets, and check
 });
 
 test('DirectPersonaPlan.prepare rechecks facts, history_enabled, available_messages and persona_revision after readDocument',async()=>{
-  const mk=({flipFacts=false,flipHistory=false,flipAvail=false,flipRev=false}={})=>{
+  const mk=({flipFacts=false,flipHistory=false,flipAvail=false,flipRev=false,flipScope=false,initialScope='persona',omitRev=false}={})=>{
     const f=personaFixture({recentPairs:2,rememberCalls:true});
-    let docDone=false,curFacts=true,curHistory=true,curAvail=f.state.rows.length,curRev='revision-a';
+    let docDone=false,curFacts=true,curHistory=true,curAvail=omitRev?2:f.state.rows.length,curRev='revision-a',curScope=initialScope;
     f.ctx.memory.readFacts=async()=>['长期喜欢喝绿茶'];
     f.ctx.memory.localFacts=async()=>({text:'本地印象修单车'});
+    if(omitRev)f.ctx.memory.readSession=async()=>{throw Error('must not readSession without explicit revision');};
     f.ctx.sessions.context=async id=>{
       f.calls.context++;
-      return {id,persona:f.state.name,persona_revision:curRev,policy:{history_enabled:curHistory,include_facts:curFacts},available_messages:curAvail};
+      return {id,persona:f.state.name,...(omitRev?{}:{persona_revision:curRev}),
+        policy:{history_enabled:curHistory,include_facts:curFacts,history_scope:curScope},available_messages:curAvail};
     };
     const origReadDoc=f.ctx.memory.readDocument;
     f.ctx.memory.readDocument=async(...args)=>{
@@ -1058,6 +1060,7 @@ test('DirectPersonaPlan.prepare rechecks facts, history_enabled, available_messa
         if(flipHistory)curHistory=false;
         if(flipAvail)curAvail=0;
         if(flipRev)curRev='revision-b';
+        if(flipScope)curScope='persona';
       }
       return res;
     };
@@ -1077,6 +1080,24 @@ test('DirectPersonaPlan.prepare rechecks facts, history_enabled, available_messa
   const revChanged=await mk({flipRev:true}).prepare();
   assert.ok(revChanged);
   assert.ok(!revChanged.instructions.includes(history()[0].text));
+
+  // WC20R4P2: history_scope 'persona' with no explicit revision and available_messages=2 before/after
+  // must skip readSession and drop chat messages while keeping authorized non-chat facts.
+  const noRevPlan=mk({omitRev:true});
+  const noRev=await noRevPlan.prepare();
+  assert.ok(noRev);
+  assert.equal(noRevPlan.plan.status().chats,0);
+  assert.ok(!noRev.instructions.includes(history()[0].text));
+  assert.ok(noRev.instructions.includes('长期喜欢喝绿茶'));
+  assert.ok(noRev.instructions.includes('本地印象修单车'));
+
+  // Narrowing history_scope from 'session' to 'persona' during readDocument clears chats while keeping facts.
+  const scopeNarrowedPlan=mk({initialScope:'session',flipScope:true,omitRev:false});
+  const scopeNarrowed=await scopeNarrowedPlan.prepare();
+  assert.ok(scopeNarrowed);
+  assert.equal(scopeNarrowedPlan.plan.status().chats,0);
+  assert.ok(!scopeNarrowed.instructions.includes(history()[0].text));
+  assert.ok(scopeNarrowed.instructions.includes('长期喜欢喝绿茶'));
 
   const historyRevoked=await mk({flipHistory:true}).prepare();
   assert.equal(historyRevoked,undefined);

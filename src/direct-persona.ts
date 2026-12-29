@@ -322,29 +322,38 @@ export class DirectPersonaPlan{
       let chats:DirectChatPair[]=[],calls:Note[]=[],sharedFacts:string[]=[],localFact='';
       if(cfg.recentPairs||cfg.rememberCalls){
         const info=await this.context(active);
-        const initialRev=explicitRevision(info);
-        if(info.policy.include_facts!==false){
+        let factsAllowed=info.policy.include_facts!==false;
+        let scopeSession=info.policy.history_scope==='session';
+        let pinnedRev=scopeSession?undefined:explicitRevision(info);
+        let avail=info.available_messages;
+        const syncContext=(next:Awaited<ReturnType<DirectPersonaPlan['context']>>)=>{
+          if(next.policy.include_facts===false){factsAllowed=false;sharedFacts=[];localFact='';}
+          scopeSession=scopeSession&&next.policy.history_scope==='session';
+          if(!scopeSession){
+            const nextRev=explicitRevision(next);
+            if(!pinnedRev||!nextRev||nextRev!==pinnedRev)pinnedRev=undefined;
+          }
+          avail=next.available_messages;
+        };
+        if(factsAllowed){
           const facts=await this.readFactsSafe(active);
           sharedFacts=facts.sharedFacts;localFact=facts.localFact;
-          const afterFacts=await this.context(active);
-          if(afterFacts.policy.include_facts===false){sharedFacts=[];localFact='';}
+          syncContext(await this.context(active));
         }
-        if(cfg.recentPairs&&Number.isSafeInteger(info.available_messages)&&info.available_messages>=2){
-          const rows=await this.readRecentRows(active,cfg.recentPairs,info.available_messages);
+        if(cfg.recentPairs&&(scopeSession||pinnedRev)&&Number.isSafeInteger(avail)&&avail>=2){
+          const rows=await this.readRecentRows(active,cfg.recentPairs,avail);
           active.throwIfAborted();
-          chats=recentDirectChats(rows,cfg.sessionId,cfg.personaId,cfg.recentPairs,info.available_messages,nowMs,initialRev);
+          chats=recentDirectChats(rows,cfg.sessionId,cfg.personaId,cfg.recentPairs,avail,nowMs,pinnedRev);
         }
         if(cfg.rememberCalls){
           await this.queue;active.throwIfAborted();
-          const afterQueue=await this.context(active);
-          if(afterQueue.policy.include_facts===false){sharedFacts=[];localFact='';}
+          syncContext(await this.context(active));
           calls=notes((await this.ctx.memory.readDocument(cfg.sessionId,this.key)).data);
         }
         await this.checkedName(active);
-        const finalInfo=await this.context(active);
-        if(finalInfo.policy.include_facts===false){sharedFacts=[];localFact='';}
-        const finalRev=explicitRevision(finalInfo);
-        if(!Number.isSafeInteger(finalInfo.available_messages)||finalInfo.available_messages<2||(initialRev??finalRev)&&initialRev!==finalRev)chats=[];
+        syncContext(await this.context(active));
+        if(!factsAllowed){sharedFacts=[];localFact='';}
+        if(!Number.isSafeInteger(avail)||avail<2||(!scopeSession&&!pinnedRev))chats=[];
       }
       active.throwIfAborted();
       if(this.epoch!==epoch)return;

@@ -183,7 +183,7 @@ async function withHost(t, bridge, verify) {
       const rev=typeof bridge?.personaRevision==='function'?await bridge.personaRevision(id,persona):bridge?.personaRevision;
       return {id,persona:persona==='demo-persona-b'?'小汐':'小潮',
         ...(rev!==undefined?{persona_revision:rev}:{}),
-        policy:{history_enabled:bridge?.history!==false,...extraPolicy},available_messages:avail};
+        policy:{history_enabled:bridge?.history!==false,history_scope:'session',...extraPolicy},available_messages:avail};
     };
     await runtime.builtin('memory',memory);
     await runtime.builtin('sessions', { plugin: (owner,signal) => ({
@@ -617,7 +617,7 @@ async function withMockDirectHost(t,settings,verify){
     effect:setup=>{const cleanup=setup();cleanups.push(cleanup);return cleanup;},
     personas:{list:()=>[{id:'demo-persona',name:'小潮'},...(settings.multiPersona?[{id:'demo-persona-b',name:'小汐'}]:[])]},
     sessions:{list:async()=>[{id:'demo-session'},...(settings.multiPersona?[{id:'demo-session-b',name:'合成会话乙'}]:[])],
-      context:async(id,persona)=>({id,persona:persona==='demo-persona-b'?'小汐':'小潮',policy:{history_enabled:true},available_messages:8})},
+      context:async(id,persona)=>({id,persona:persona==='demo-persona-b'?'小汐':'小潮',policy:{history_enabled:true,history_scope:'session'},available_messages:8})},
     memory:{
       readSession:async()=>settings.fixtures??[],
       readDocument:async(id,key)=>docs.get(id+'|'+key)??{revision:null,data:null},
@@ -1845,6 +1845,9 @@ test('隔离宿主直连回忆版本隔离：宿主显式提供 persona_revision
       await api.wait(v=>v.direct?.phase==='running');
       const pair=await(await api.pairing()).json(),client=await directClient(pair);
       client.send({type:'start'});await client.wait(e=>e.kind==='ready');
+      const initIns=seed.events('session.create')[0].session.instructions;
+      assert.ok(initIns.includes('新版本约好一起看蓝鲸纪录片'));
+      assert.ok(!initIns.includes('旧版本秘密暗号蓝鲸'));
       seed.send('response.function_call_arguments.done',{items:[{call_id:'rev-1',name:'whalelife_recall_memory',arguments:'{"query":"蓝鲸"}'}]});
       await client.wait(e=>e.kind==='tool'&&e.toolState==='completed');
       await until(()=>seed.events('conversation.item.create').length===1);
@@ -1873,6 +1876,7 @@ test('隔离宿主直连无显式版本与排除输入保护：未提供 persona
     },
     direct:directConfig({toolBridge:'full',rememberCalls:false,shareWithChat:false,recentPairs:2}),
     mockDelegation:async()=>'unused'},async(base,memory)=>{
+      await memory.writeFacts(['长期事实蓝鲸手账']);
       await memory.engine.experience('demo-session','fixture-owner',{event_id:'ev-shell-1',outcome:'succeeded',
         text:'在海边捡到了蓝鲸贝壳纪念品',occurred_at:'2026-12-22T15:00:00+08:00'});
       await memory.engine.record('demo-session',{event_id:'cg-whale-1',kind:'cognition',source:'fixture-owner',
@@ -1881,6 +1885,10 @@ test('隔离宿主直连无显式版本与排除输入保护：未提供 persona
       await api.wait(v=>v.direct?.phase==='running');
       const pair=await(await api.pairing()).json(),client=await directClient(pair);
       client.send({type:'start'});await client.wait(e=>e.kind==='ready');
+      const initIns=seed.events('session.create')[0].session.instructions;
+      assert.ok(initIns.includes('长期事实蓝鲸手账'));
+      for(const hidden of ['旧版被排除蓝鲸正文','新版对话蓝鲸正文','记住新版蓝鲸'])
+        assert.ok(!initIns.includes(hidden),'initial prompt leaked: '+hidden);
 
       // 1) No explicit persona_revision (unmodified 0.1.40 shape) with excluded old tail row and available_messages=2:
       //    all conversation/revision episodes MUST be rejected while revisionless plugin experience & cognition survive.

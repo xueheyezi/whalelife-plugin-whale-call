@@ -22,6 +22,8 @@
 - **独立复核三轮加固（针对 `WC20R3V7` 报告）**：
   - 彻底移除 `latestPersonaRevision()` 与 `whalelife_recall_memory` 中的 `resolveRevision` / `readSession` 调用，绝不依据原始尾记录（含被排除旧输入）推断当前 `persona_revision`；在 `history_scope: 'persona'` 下，缺失可信显式 `persona_revision` 或前后快照不一致时一律拒绝带版本、`delivery_id`、`user`/`assistant`/`plugin_context` 对话类召回（仅允许无版本非对话经历及授权内的共享空间记录）。
   - `whalelife_recall_memory` 将最终 `verifyBound` + `sessions.context` 授权重核移至全部异步读取完成之后（其后零 `await`）；`DirectPersonaPlan.prepare()` 亦在全部异步读取结束后重核身份、`include_facts`、`available_messages` 与显式 `persona_revision` 一致性。
+- **独立复核四轮加固（针对 `WC20R4P2` 报告）**：
+  - `DirectPersonaPlan.prepare()` 改为在每次 `sessions.context` 检查中单调收紧 `factsAllowed`、`scopeSession` 与 `pinnedRev`：`history_scope: 'persona'`（或缺失 `history_scope`）下，仅当读取前后均存在明确且一致的 `persona_revision` 且 `available_messages >= 2` 时才读取并注入初始文字聊天；否则跳过 `readRecentRows()` 并清空 `chats`，仅保留授权内的非对话事实（`readFacts` / `localFacts`）。
 
 ## 第二十四阶段 v0.19.2 · 精简项目说明与安装指引（聚焦浏览器/手机 PWA 直连当前实现）
 
