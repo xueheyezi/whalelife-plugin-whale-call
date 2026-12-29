@@ -130,22 +130,18 @@ export function parseDirectConfig(raw:unknown):DirectConfig|null{
     ...(raw.profiles!==undefined?{profiles:parsePersonaProfiles(raw.profiles)}:{})};
 }
 
-export function latestPersonaRevision(rows:readonly Row[],sessionId:string,personaId:string,available:number):string|undefined{
-  if(!Array.isArray(rows)||!Number.isSafeInteger(available)||available<1)return undefined;
-  for(const row of rows.slice(-500).reverse()){
-    if(!object(row)||row.type!=='message')continue;
-    if(row.delivery_id&&!row.persona_revision)continue;
-    if(row.session!==sessionId||row.persona_id!==personaId)return undefined;
-    return clean(row.persona_revision,128)||undefined;
-  }
-  return undefined;
+function explicitRevision(info:unknown):string|undefined{
+  if(!object(info))return undefined;
+  const raw=info.persona_revision;
+  if(typeof raw!=='string'||raw.length>128||/[\p{Cc}\p{Cf}]/u.test(raw))return undefined;
+  return raw.trim()||undefined;
 }
 // Select adjacent stored user/assistant messages only from the current
 // contiguous revision of the explicitly bound session/persona. A discarded
 // message breaks adjacency; never stitch a web question to a QQ answer.
-export function recentDirectChats(rows:Row[],sessionId:string,personaId:string,limit:number,available:number,nowMs=Date.now()):DirectChatPair[]{
+export function recentDirectChats(rows:Row[],sessionId:string,personaId:string,limit:number,available:number,nowMs=Date.now(),expectedRevision?:string):DirectChatPair[]{
   if(!Array.isArray(rows)||!int(limit,1,20)||!Number.isSafeInteger(available)||available<2)return [];
-  const pairs:DirectChatPair[]=[];let revision='',assistant:{text:string;channel:string;ts:unknown}|undefined;
+  const pairs:DirectChatPair[]=[];let revision=expectedRevision??'',assistant:{text:string;channel:string;ts:unknown}|undefined;
   for(const row of rows.slice(-500).reverse()){
     if(!object(row)){assistant=undefined;continue;}
     if(row.type!=='message')continue;
@@ -326,6 +322,7 @@ export class DirectPersonaPlan{
       let chats:DirectChatPair[]=[],calls:Note[]=[],sharedFacts:string[]=[],localFact='';
       if(cfg.recentPairs||cfg.rememberCalls){
         const info=await this.context(active);
+        const initialRev=explicitRevision(info);
         if(info.policy.include_facts!==false){
           const facts=await this.readFactsSafe(active);
           sharedFacts=facts.sharedFacts;localFact=facts.localFact;
@@ -335,7 +332,7 @@ export class DirectPersonaPlan{
         if(cfg.recentPairs&&Number.isSafeInteger(info.available_messages)&&info.available_messages>=2){
           const rows=await this.readRecentRows(active,cfg.recentPairs,info.available_messages);
           active.throwIfAborted();
-          chats=recentDirectChats(rows,cfg.sessionId,cfg.personaId,cfg.recentPairs,info.available_messages,nowMs);
+          chats=recentDirectChats(rows,cfg.sessionId,cfg.personaId,cfg.recentPairs,info.available_messages,nowMs,initialRev);
         }
         if(cfg.rememberCalls){
           await this.queue;active.throwIfAborted();
@@ -343,8 +340,11 @@ export class DirectPersonaPlan{
           if(afterQueue.policy.include_facts===false){sharedFacts=[];localFact='';}
           calls=notes((await this.ctx.memory.readDocument(cfg.sessionId,this.key)).data);
         }
+        await this.checkedName(active);
         const finalInfo=await this.context(active);
         if(finalInfo.policy.include_facts===false){sharedFacts=[];localFact='';}
+        const finalRev=explicitRevision(finalInfo);
+        if(!Number.isSafeInteger(finalInfo.available_messages)||finalInfo.available_messages<2||(initialRev??finalRev)&&initialRev!==finalRev)chats=[];
       }
       active.throwIfAborted();
       if(this.epoch!==epoch)return;

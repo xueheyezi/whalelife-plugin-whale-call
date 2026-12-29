@@ -19,6 +19,9 @@
 - **独立复核二轮加固（针对 `WC20R2T9` 报告）**：
   - 可信只读声明强制 fail-closed：`isSafeReadOnlyRow()` 与 `discoverQuickTools()` 强制要求工具元数据具备 `danger: 'safe'` 且 `readOnly: true`（拒绝仅凭名称伪装的查询工具及 WhaleLife `0.1.40` 未暴露权限元数据的工具）；`whalelife_quick_tool` 固定以 `permission: 'ask'`（绝不升权为 `'full'`）与 `transientContext: true` 调用。
   - 人格换版 `available_messages === 0` 保护：`latestPersonaRevision()` 与 `whalelife_recall_memory` 在 `available_messages < 1`（或换版后前后快照 `available_messages` / 版本不一致）时绝不从最后一条旧消息推断当前 revision，并过滤所有带版本、投递标识或对话来源（`user`/`assistant`）的旧消息。
+- **独立复核三轮加固（针对 `WC20R3V7` 报告）**：
+  - 彻底移除 `latestPersonaRevision()` 与 `whalelife_recall_memory` 中的 `resolveRevision` / `readSession` 调用，绝不依据原始尾记录（含被排除旧输入）推断当前 `persona_revision`；在 `history_scope: 'persona'` 下，缺失可信显式 `persona_revision` 或前后快照不一致时一律拒绝带版本、`delivery_id`、`user`/`assistant`/`plugin_context` 对话类召回（仅允许无版本非对话经历及授权内的共享空间记录）。
+  - `whalelife_recall_memory` 将最终 `verifyBound` + `sessions.context` 授权重核移至全部异步读取完成之后（其后零 `await`）；`DirectPersonaPlan.prepare()` 亦在全部异步读取结束后重核身份、`include_facts`、`available_messages` 与显式 `persona_revision` 一致性。
 
 ## 第二十四阶段 v0.19.2 · 精简项目说明与安装指引（聚焦浏览器/手机 PWA 直连当前实现）
 

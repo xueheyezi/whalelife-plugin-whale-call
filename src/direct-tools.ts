@@ -4,7 +4,7 @@
  */
 import {randomBytes} from 'node:crypto';
 import type {Context} from 'whalelife';
-import {formatRelativeTime,latestPersonaRevision,type DirectConfig} from './direct-persona.ts';
+import {formatRelativeTime,type DirectConfig} from './direct-persona.ts';
 import type {SeedTool} from './seed.ts';
 import type {ToolCallItem,ToolCallResult} from './direct-session.ts';
 
@@ -359,47 +359,23 @@ export class DirectToolBridge{
             const text=raw.trim();
             return text||undefined;
           };
-          const resolveRevision=async(info:{available_messages:number},s:AbortSignal)=>{
-            const direct=explicitRevision(info);
-            if(direct)return direct;
-            const avail=info.available_messages;
-            if(!Number.isSafeInteger(avail)||avail<1)return undefined;
-            if(typeof ctx.memory?.readSession!=='function')return undefined;
-            const seenSigs=new Set<string>();
-            let collected:Record<string,unknown>[]=[],beforeId:string|undefined;
-            for(let pageIdx=0;pageIdx<5;pageIdx++){
-              const page=await until(Promise.resolve().then(()=>
-                beforeId===undefined
-                  ?ctx.memory.readSession(config.sessionId,100)
-                  :ctx.memory.readSession(config.sessionId,100,beforeId)),6000,s);
-              if(page===expired||!Array.isArray(page)||!page.length||s.aborted)break;
-              const firstId=typeof page[0]?.id==='string'?page[0].id:'';
-              const lastId=typeof page[page.length-1]?.id==='string'?page[page.length-1].id:'';
-              const sig=`${page.length}|${firstId}|${lastId}`;
-              if(seenSigs.has(sig))break;
-              seenSigs.add(sig);
-              collected=page.concat(collected);
-              if(page.some(r=>isObject(r)&&r.type==='message'&&!(r.delivery_id&&!r.persona_revision)))break;
-              if(page.length<100||!firstId)break;
-              beforeId=firstId;
-            }
-            return latestPersonaRevision(collected,config.sessionId,config.personaId,avail);
-          };
           if(!await verifyBound(signal)||!this.available||signal.aborted)return unavailable;
           const beforeInfo=await readPolicy(signal);
           if(!beforeInfo)return unavailable;
-          const beforeRev=beforeInfo.policy?.history_scope==='session'?undefined:await resolveRevision(beforeInfo,signal);
-          if(signal.aborted)return unavailable;
           const op=AbortSignal.any([signal,AbortSignal.timeout(8000)]);
           const out=await until(Promise.resolve().then(()=>search(config.sessionId,query.value!)),8000,op);
           if(signal.aborted)return unavailable;
+          // Final authorization recheck strictly after all async reads complete (zero trailing awaits).
           if(!await verifyBound(signal)||!this.available||signal.aborted)return unavailable;
           const afterInfo=await readPolicy(signal);
-          if(!afterInfo)return unavailable;
+          if(!afterInfo||signal.aborted)return unavailable;
+          const hasAvail=Number.isSafeInteger(beforeInfo.available_messages)&&beforeInfo.available_messages>0&&
+            Number.isSafeInteger(afterInfo.available_messages)&&afterInfo.available_messages>0;
           const scopeSession=beforeInfo.policy?.history_scope==='session'&&afterInfo.policy?.history_scope==='session';
           const allowFacts=beforeInfo.policy?.include_facts!==false&&afterInfo.policy?.include_facts!==false;
-          const afterRev=scopeSession?undefined:await resolveRevision(afterInfo,signal);
-          const activeRevision=beforeRev&&afterRev&&beforeRev===afterRev?afterRev:undefined;
+          const beforeRev=scopeSession?undefined:explicitRevision(beforeInfo);
+          const afterRev=scopeSession?undefined:explicitRevision(afterInfo);
+          const activeRevision=hasAvail&&beforeRev&&afterRev&&beforeRev===afterRev?afterRev:undefined;
           if(out===expired||!out||!Array.isArray(out.items))return {status:'failed',message:'快速记忆检索未成功，请如实告知用户暂时未能查到旧记录。'};
           const nowMs=Date.now(),snippets:string[]=[];let total=0;
           for(const row of out.items){
@@ -410,12 +386,11 @@ export class DirectToolBridge{
             if(rowPersona&&rowPersona!==config.personaId)continue;
             const isShared=typeof row.shared_space==='string'&&!!row.shared_space.trim();
             if(!allowFacts&&(row.kind==='cognition'||row.kind==='fact'||row.kind==='facts'||isShared))continue;
-            if(!scopeSession&&!isShared){
-              const rowRev=typeof row.persona_revision==='string'?row.persona_revision.trim():'';
-              const hasDelivery=typeof row.delivery_id==='string'&&!!row.delivery_id.trim();
-              const isChatEpisode=row.source==='user'||row.source==='assistant';
-              if((rowRev||hasDelivery||isChatEpisode)&&(!activeRevision||rowRev!==activeRevision))continue;
-            }
+            const rowRev=typeof row.persona_revision==='string'?row.persona_revision.trim():'';
+            const hasDelivery=typeof row.delivery_id==='string'&&!!row.delivery_id.trim();
+            const isChatEpisode=row.source==='user'||row.source==='assistant'||row.kind==='plugin_context';
+            if(!isShared&&isChatEpisode&&!hasAvail)continue;
+            if(!scopeSession&&!isShared&&(rowRev||hasDelivery||isChatEpisode)&&(!activeRevision||rowRev!==activeRevision))continue;
             const raw=row.text.replace(/[\p{Cc}\p{Cf}]/gu,' ');
             if(secret.test(raw)||secret.test(raw.replace(/\s+/gu,'')))continue;
             const cleaned=sanitizeToolOutput(row.text);

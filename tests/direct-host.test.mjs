@@ -914,55 +914,71 @@ test('whalelife_recall_memory requires memory opt-in, filters secrets, and check
   assert.equal(searchCalls,1);
   on.close();
 
-  // Revision scoping, cross-persona filtering, and post-search history/facts revocation.
-  let postFlipHistory=false,postFlipFacts=false,ctxCalls=0,dynHistory=true,dynIncludeFacts=true;
+  // Revision scoping, cross-persona filtering, call ordering, and post-search history/facts/revision revocation.
+  let postFlipHistory=false,postFlipFacts=false,postFlipRev=false,ctxCalls=0,dynHistory=true,dynIncludeFacts=true,dynRev='rev-2';
+  const callOrder=[];
   const revCtx={
     signal:ctrl.signal,
     tools:{list:()=>[{type:'function',function:{name:'mock_clock'}}]},
     sessions:{
       enqueueTransient:async()=>'ok',
       context:async id=>{
+        callOrder.push('context');
         ctxCalls++;
         if(ctxCalls===2&&postFlipHistory)dynHistory=false;
         if(ctxCalls===2&&postFlipFacts)dynIncludeFacts=false;
-        return {id,persona:matchName,policy:{history_enabled:dynHistory,include_facts:dynIncludeFacts,history_scope:'persona'},available_messages:10};
+        if(ctxCalls===2&&postFlipRev)dynRev='rev-3';
+        return {id,persona:matchName,persona_revision:dynRev,policy:{history_enabled:dynHistory,include_facts:dynIncludeFacts,history_scope:'persona'},available_messages:10};
       },
     },
     memory:{
-      readSession:async()=>[row('user','最新消息',{id:'m-new',persona_revision:'rev-2'})],
-      search:async()=>({items:[
-        {text:'当前版本拉面回忆',persona_revision:'rev-2',kind:'episode'},
-        {text:'旧版本隐藏回忆',persona_revision:'rev-1',kind:'episode'},
-        {text:'别人格回忆',persona_id:'other-persona',persona_revision:'rev-2',kind:'episode'},
-        {text:'无版本经历回忆',kind:'episode'},
-        {text:'已排除回忆',context_excluded:true,kind:'episode'},
-        {text:'已撤回回忆',reverted_at:'2026-12-29T00:00:00Z',kind:'episode'},
-        {text:'认知事实回忆',kind:'cognition'},
-        {text:'共享空间回忆',kind:'episode',shared_space:'shared'},
-      ],trace:{}}),
+      readSession:async()=>{throw Error('must not readSession');},
+      search:async()=>{
+        callOrder.push('search');
+        return {items:[
+          {text:'当前版本拉面回忆',persona_revision:'rev-2',kind:'episode'},
+          {text:'新版切换拉面回忆',persona_revision:'rev-3',kind:'episode'},
+          {text:'旧版本隐藏回忆',persona_revision:'rev-1',kind:'episode'},
+          {text:'别人格回忆',persona_id:'other-persona',persona_revision:'rev-2',kind:'episode'},
+          {text:'无版本经历回忆',kind:'episode'},
+          {text:'已排除回忆',context_excluded:true,kind:'episode'},
+          {text:'已撤回回忆',reverted_at:'2026-12-29T00:00:00Z',kind:'episode'},
+          {text:'认知事实回忆',kind:'cognition'},
+          {text:'共享空间回忆',kind:'episode',shared_space:'shared'},
+        ],trace:{}};
+      },
     },
   };
   const revBridge=new DirectToolBridge({ctx:revCtx,config:config({toolBridge:'full',recentPairs:5,rememberCalls:false}),verify:async()=>true});
   const revCall=revBridge.prepareCall();
   const askRev=async q=>JSON.parse((await revCall.onToolCalls([{callId:'r2',name:'whalelife_recall_memory',arguments:JSON.stringify({query:q})}],ctrl.signal))[0].output);
   const scoped=await askRev('回忆');
+  assert.deepEqual(callOrder,['context','search','context']);
   assert.equal(scoped.status,'completed');
   assert.match(scoped.result,/当前版本拉面回忆/);
   assert.match(scoped.result,/无版本经历回忆/);
   assert.match(scoped.result,/认知事实回忆/);
   assert.match(scoped.result,/共享空间回忆/);
-  for(const hidden of ['旧版本隐藏回忆','别人格回忆','已排除回忆','已撤回回忆'])assert.ok(!scoped.result.includes(hidden),hidden);
+  for(const hidden of ['旧版本隐藏回忆','新版切换拉面回忆','别人格回忆','已排除回忆','已撤回回忆'])assert.ok(!scoped.result.includes(hidden),hidden);
 
   // Flip include_facts to false after search(): cognitions and shared_space must be dropped.
-  ctxCalls=0;postFlipFacts=true;dynIncludeFacts=true;dynHistory=true;
+  ctxCalls=0;postFlipFacts=true;postFlipRev=false;postFlipHistory=false;dynIncludeFacts=true;dynHistory=true;dynRev='rev-2';
   const noFactRes=await askRev('回忆');
   assert.equal(noFactRes.status,'completed');
   assert.match(noFactRes.result,/当前版本拉面回忆/);
   assert.ok(!noFactRes.result.includes('认知事实回忆'));
   assert.ok(!noFactRes.result.includes('共享空间回忆'));
 
+  // Flip persona_revision from rev-2 to rev-3 during search(): both rev-2 and rev-3 conversation items must be dropped.
+  ctxCalls=0;postFlipFacts=false;postFlipRev=true;postFlipHistory=false;dynIncludeFacts=true;dynHistory=true;dynRev='rev-2';
+  const revFlipped=await askRev('回忆');
+  assert.equal(revFlipped.status,'completed');
+  assert.ok(!revFlipped.result.includes('当前版本拉面回忆'));
+  assert.ok(!revFlipped.result.includes('新版切换拉面回忆'));
+  assert.match(revFlipped.result,/无版本经历回忆/);
+
   // Flip history_enabled to false after search(): must fail closed with unavailable.
-  ctxCalls=0;postFlipFacts=false;postFlipHistory=true;dynIncludeFacts=true;dynHistory=true;
+  ctxCalls=0;postFlipFacts=false;postFlipRev=false;postFlipHistory=true;dynIncludeFacts=true;dynHistory=true;dynRev='rev-2';
   assert.equal((await askRev('回忆')).status,'unavailable');
   revBridge.close();
 
@@ -971,48 +987,99 @@ test('whalelife_recall_memory requires memory opt-in, filters secrets, and check
   assert.ok(!noCtxBridge.prepareCall().tools.some(t=>t.name==='whalelife_recall_memory'));
   noCtxBridge.close();
 
-  // When same personaId bumped to a new revision (available_messages === 0), never infer revision from old messages.
-  const {latestPersonaRevision}=await import('../src/direct-persona.ts');
-  assert.equal(latestPersonaRevision([row('user','旧消息',{persona_revision:'rev-1'})],sessionId,personaId,0),undefined);
-  assert.equal(latestPersonaRevision([row('user','旧消息',{persona_revision:'rev-1'})],sessionId,personaId,2),'rev-1');
-
-  let bumpAvail=0,bumpSeq=0,flipAvailAfter=false;
-  const bumpCtx={
-    signal:ctrl.signal,
-    tools:{list:()=>[{type:'function',function:{name:'mock_clock'}}]},
-    sessions:{
-      enqueueTransient:async()=>'ok',
-      context:async id=>{
-        bumpSeq++;
-        const avail=flipAvailAfter?(bumpSeq===1?2:0):bumpAvail;
-        return {id,persona:matchName,policy:{history_enabled:true,include_facts:true,history_scope:'persona'},available_messages:avail};
+  // When host omits explicit persona_revision under history_scope: 'persona', never infer revision from
+  // raw readSession tail records (whether available_messages is 0 or > 0 with excluded old-revision rows).
+  for(const avail of [0,10]){
+    let bumpSeq=0,flipAvailAfter=false;
+    const bumpOrder=[];
+    const bumpCtx={
+      signal:ctrl.signal,
+      tools:{list:()=>[{type:'function',function:{name:'mock_clock'}}]},
+      sessions:{
+        enqueueTransient:async()=>'ok',
+        context:async id=>{
+          bumpOrder.push('context');
+          bumpSeq++;
+          const curAvail=flipAvailAfter?(bumpSeq===1?2:0):avail;
+          return {id,persona:matchName,policy:{history_enabled:true,include_facts:true,history_scope:'persona'},available_messages:curAvail};
+        },
       },
-    },
-    memory:{
-      readSession:async()=>[row('user','旧版合成正文',{id:'old-m',persona_revision:'rev-1'})],
-      search:async()=>({items:[
-        {text:'旧版合成正文蓝鲸',persona_revision:'rev-1',kind:'episode',source:'user'},
-        {text:'无版本对话正文蓝鲸',kind:'episode',source:'assistant'},
-        {text:'跨会话无版本经历蓝鲸',kind:'episode',source:'fixture-owner'},
-      ],trace:{}}),
-    },
-  };
-  const bumpBridge=new DirectToolBridge({ctx:bumpCtx,config:config({toolBridge:'full',recentPairs:5,rememberCalls:false}),verify:async()=>true});
-  const bumpCall=bumpBridge.prepareCall();
-  const askBump=async q=>JSON.parse((await bumpCall.onToolCalls([{callId:'rb',name:'whalelife_recall_memory',arguments:JSON.stringify({query:q})}],ctrl.signal))[0].output);
-  const zeroRes=await askBump('蓝鲸');
-  assert.equal(zeroRes.status,'completed');
-  assert.ok(!zeroRes.result.includes('旧版合成正文蓝鲸'));
-  assert.ok(!zeroRes.result.includes('无版本对话正文蓝鲸'));
-  assert.match(zeroRes.result,/跨会话无版本经历蓝鲸/);
+      memory:{
+        readSession:async()=>{throw Error('must not readSession');},
+        search:async()=>{
+          bumpOrder.push('search');
+          return {items:[
+            {text:'旧版合成正文蓝鲸',persona_revision:'rev-1',kind:'episode',source:'user'},
+            {text:'带投递标识蓝鲸',delivery_id:'d-1',kind:'episode',source:'assistant'},
+            {text:'无版本对话正文蓝鲸',kind:'episode',source:'assistant'},
+            {text:'插件后台背景蓝鲸',kind:'plugin_context',source:'fixture-owner'},
+            {text:'跨会话无版本经历蓝鲸',kind:'episode',source:'fixture-owner'},
+          ],trace:{}};
+        },
+      },
+    };
+    const bumpBridge=new DirectToolBridge({ctx:bumpCtx,config:config({toolBridge:'full',recentPairs:5,rememberCalls:false}),verify:async()=>true});
+    const bumpCall=bumpBridge.prepareCall();
+    const askBump=async q=>JSON.parse((await bumpCall.onToolCalls([{callId:'rb',name:'whalelife_recall_memory',arguments:JSON.stringify({query:q})}],ctrl.signal))[0].output);
+    const missingRevRes=await askBump('蓝鲸');
+    assert.deepEqual(bumpOrder,['context','search','context']);
+    assert.equal(missingRevRes.status,'completed');
+    for(const hidden of ['旧版合成正文蓝鲸','带投递标识蓝鲸','无版本对话正文蓝鲸','插件后台背景蓝鲸'])
+      assert.ok(!missingRevRes.result.includes(hidden),`avail=${avail} hidden=${hidden}`);
+    assert.match(missingRevRes.result,/跨会话无版本经历蓝鲸/);
 
-  // Flip available_messages from 2 before search() to 0 after search(): must drop stale/chat episodes.
-  flipAvailAfter=true;bumpSeq=0;
-  const flippedRes=await askBump('蓝鲸');
-  assert.equal(flippedRes.status,'completed');
-  assert.ok(!flippedRes.result.includes('旧版合成正文蓝鲸'));
-  assert.ok(!flippedRes.result.includes('无版本对话正文蓝鲸'));
-  bumpBridge.close();
+    // Flip available_messages from 2 before search() to 0 after search(): still drops all chat/revision items.
+    flipAvailAfter=true;bumpSeq=0;
+    const flippedRes=await askBump('蓝鲸');
+    assert.equal(flippedRes.status,'completed');
+    for(const hidden of ['旧版合成正文蓝鲸','带投递标识蓝鲸','无版本对话正文蓝鲸','插件后台背景蓝鲸'])
+      assert.ok(!flippedRes.result.includes(hidden),`flipped hidden=${hidden}`);
+    assert.match(flippedRes.result,/跨会话无版本经历蓝鲸/);
+    bumpBridge.close();
+  }
+});
+
+test('DirectPersonaPlan.prepare rechecks facts, history_enabled, available_messages and persona_revision after readDocument',async()=>{
+  const mk=({flipFacts=false,flipHistory=false,flipAvail=false,flipRev=false}={})=>{
+    const f=personaFixture({recentPairs:2,rememberCalls:true});
+    let docDone=false,curFacts=true,curHistory=true,curAvail=f.state.rows.length,curRev='revision-a';
+    f.ctx.memory.readFacts=async()=>['长期喜欢喝绿茶'];
+    f.ctx.memory.localFacts=async()=>({text:'本地印象修单车'});
+    f.ctx.sessions.context=async id=>{
+      f.calls.context++;
+      return {id,persona:f.state.name,persona_revision:curRev,policy:{history_enabled:curHistory,include_facts:curFacts},available_messages:curAvail};
+    };
+    const origReadDoc=f.ctx.memory.readDocument;
+    f.ctx.memory.readDocument=async(...args)=>{
+      const res=await origReadDoc(...args);
+      if(!docDone){
+        docDone=true;
+        if(flipFacts)curFacts=false;
+        if(flipHistory)curHistory=false;
+        if(flipAvail)curAvail=0;
+        if(flipRev)curRev='revision-b';
+      }
+      return res;
+    };
+    return f;
+  };
+  const factsDropped=await mk({flipFacts:true}).prepare();
+  assert.ok(factsDropped);
+  assert.ok(!factsDropped.instructions.includes('长期喜欢喝绿茶'));
+  assert.ok(!factsDropped.instructions.includes('本地印象修单车'));
+  assert.ok(factsDropped.instructions.includes(history()[0].text));
+
+  const availDropped=await mk({flipAvail:true}).prepare();
+  assert.ok(availDropped);
+  assert.ok(!availDropped.instructions.includes(history()[0].text));
+  assert.ok(availDropped.instructions.includes('长期喜欢喝绿茶'));
+
+  const revChanged=await mk({flipRev:true}).prepare();
+  assert.ok(revChanged);
+  assert.ok(!revChanged.instructions.includes(history()[0].text));
+
+  const historyRevoked=await mk({flipHistory:true}).prepare();
+  assert.equal(historyRevoked,undefined);
 });
 
 test('tool bridge classifies safe failure categories without leaking raw errors and warns when queued behind another task',async()=>{

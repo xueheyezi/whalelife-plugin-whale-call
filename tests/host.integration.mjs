@@ -179,7 +179,11 @@ async function withHost(t, bridge, verify) {
         bridge?.multiPersona&&id==='demo-session-b'&&persona==='demo-persona-b');
       if (bridge?.onContext) await bridge.onContext();
       const extraPolicy=typeof bridge?.policy==='function'?await bridge.policy(id,persona):(bridge?.policy??{});
-      return {id,persona:persona==='demo-persona-b'?'小汐':'小潮',policy:{history_enabled:bridge?.history!==false,...extraPolicy},available_messages:bridge?.availableMessages??8};
+      const avail=typeof bridge?.availableMessages==='function'?await bridge.availableMessages(id,persona):(bridge?.availableMessages??8);
+      const rev=typeof bridge?.personaRevision==='function'?await bridge.personaRevision(id,persona):bridge?.personaRevision;
+      return {id,persona:persona==='demo-persona-b'?'小汐':'小潮',
+        ...(rev!==undefined?{persona_revision:rev}:{}),
+        policy:{history_enabled:bridge?.history!==false,...extraPolicy},available_messages:avail};
     };
     await runtime.builtin('memory',memory);
     await runtime.builtin('sessions', { plugin: (owner,signal) => ({
@@ -1825,7 +1829,7 @@ test('隔离宿主 Diagnostics 脱敏：whale_call_invite 输出的 token 在诊
     });
 });
 
-test('隔离宿主直连回忆版本隔离：whalelife_recall_memory 在真实 MemoryEngine 下过滤旧人格版本',async t=>{
+test('隔离宿主直连回忆版本隔离：宿主显式提供 persona_revision 时在真实 MemoryEngine 下过滤旧人格版本',async t=>{
   const seed=await fakeSeed(t);
   const rows=[
     {id:'u-old',type:'message',session:'demo-session',persona_id:'demo-persona',persona_revision:'rev-old',channel:'qq',role:'user',text:'旧版本秘密暗号蓝鲸',ts:'2026-12-28T10:00:00+08:00'},
@@ -1833,7 +1837,7 @@ test('隔离宿主直连回忆版本隔离：whalelife_recall_memory 在真实 M
     {id:'u-new',type:'message',session:'demo-session',persona_id:'demo-persona',persona_revision:'rev-new',channel:'qq',role:'user',text:'新版本约好一起看蓝鲸纪录片',ts:'2026-12-29T10:00:00+08:00'},
     {id:'a-new',type:'message',session:'demo-session',persona_id:'demo-persona',persona_revision:'rev-new',channel:'qq',role:'assistant',text:'好呀今晚就看蓝鲸',ts:'2026-12-29T10:00:05+08:00'},
   ];
-  await withHost(t,{seed,fixtures:rows,availableMessages:rows.length,
+  await withHost(t,{seed,fixtures:rows,availableMessages:rows.length,personaRevision:'rev-new',
     policy:{history_scope:'persona',include_facts:true},
     direct:directConfig({toolBridge:'full',rememberCalls:false,shareWithChat:false,recentPairs:2}),
     mockDelegation:async()=>'unused'},async(base)=>{
@@ -1852,27 +1856,61 @@ test('隔离宿主直连回忆版本隔离：whalelife_recall_memory 在真实 M
     });
 });
 
-test('隔离宿主直连同人格换版零消息保护：available_messages 为 0 时不得推断旧版 revision 并召回旧正文',async t=>{
+test('隔离宿主直连无显式版本与排除输入保护：未提供 persona_revision 时拒绝全部对话召回并在异步读取后重核授权',async t=>{
   const seed=await fakeSeed(t);
   const rows=[
-    {id:'u-old',type:'message',session:'demo-session',persona_id:'demo-persona',persona_revision:'rev-1',channel:'qq',role:'user',text:'旧版合成正文秘密蓝鲸',ts:'2026-12-28T10:00:00+08:00'},
-    {id:'a-old',type:'message',session:'demo-session',persona_id:'demo-persona',persona_revision:'rev-1',channel:'qq',role:'assistant',text:'记住了旧版蓝鲸',ts:'2026-12-28T10:00:05+08:00'},
+    {id:'u-new',type:'message',session:'demo-session',persona_id:'demo-persona',persona_revision:'rev-new',channel:'qq',role:'user',text:'新版对话蓝鲸正文',ts:'2026-12-28T10:00:00+08:00'},
+    {id:'a-new',type:'message',session:'demo-session',persona_id:'demo-persona',persona_revision:'rev-new',channel:'qq',role:'assistant',text:'记住新版蓝鲸',ts:'2026-12-28T10:00:05+08:00'},
+    {id:'u-old-excl',type:'message',session:'demo-session',persona_id:'demo-persona',persona_revision:'rev-old',channel:'qq',role:'user',text:'旧版被排除蓝鲸正文',context_excluded:true,ts:'2026-12-29T10:00:00+08:00'},
   ];
-  await withHost(t,{seed,fixtures:rows,availableMessages:0,
-    policy:{history_scope:'persona',include_facts:true},
+  let flipFacts=false,flipHistory=false,ctxSeq=0;
+  await withHost(t,{seed,fixtures:rows,availableMessages:2,
+    policy:async()=>{
+      ctxSeq++;
+      const revokedFacts=flipFacts&&ctxSeq>=2;
+      const revokedHistory=flipHistory&&ctxSeq>=2;
+      return {history_enabled:!revokedHistory,history_scope:'persona',include_facts:!revokedFacts};
+    },
     direct:directConfig({toolBridge:'full',rememberCalls:false,shareWithChat:false,recentPairs:2}),
-    mockDelegation:async()=>'unused'},async(base)=>{
+    mockDelegation:async()=>'unused'},async(base,memory)=>{
+      await memory.engine.experience('demo-session','fixture-owner',{event_id:'ev-shell-1',outcome:'succeeded',
+        text:'在海边捡到了蓝鲸贝壳纪念品',occurred_at:'2026-12-22T15:00:00+08:00'});
+      await memory.engine.record('demo-session',{event_id:'cg-whale-1',kind:'cognition',source:'fixture-owner',
+        evidence:['u-new'],text:'用户喜欢蓝鲸图案的杯子'});
       const api=directApi(base);assert.equal((await api.act('directStart',(await api.state()).revision)).status,200);
       await api.wait(v=>v.direct?.phase==='running');
       const pair=await(await api.pairing()).json(),client=await directClient(pair);
       client.send({type:'start'});await client.wait(e=>e.kind==='ready');
-      seed.send('response.function_call_arguments.done',{items:[{call_id:'zero-1',name:'whalelife_recall_memory',arguments:'{"query":"蓝鲸"}'}]});
+
+      // 1) No explicit persona_revision (unmodified 0.1.40 shape) with excluded old tail row and available_messages=2:
+      //    all conversation/revision episodes MUST be rejected while revisionless plugin experience & cognition survive.
+      ctxSeq=0;flipFacts=false;flipHistory=false;
+      seed.send('response.function_call_arguments.done',{items:[{call_id:'norev-1',name:'whalelife_recall_memory',arguments:'{"query":"蓝鲸"}'}]});
       await client.wait(e=>e.kind==='tool'&&e.toolState==='completed');
       await until(()=>seed.events('conversation.item.create').length===1);
-      const out=JSON.parse(seed.events('conversation.item.create')[0].items[0].content[0].text);
-      assert.equal(out.status,'completed');
-      assert.ok(!out.result.includes('旧版合成正文秘密蓝鲸'));
-      assert.ok(!out.result.includes('记住了旧版蓝鲸'));
+      const out1=JSON.parse(seed.events('conversation.item.create')[0].items[0].content[0].text);
+      assert.equal(out1.status,'completed');
+      for(const hidden of ['旧版被排除蓝鲸正文','新版对话蓝鲸正文','记住新版蓝鲸'])
+        assert.ok(!out1.result.includes(hidden),hidden);
+      assert.match(out1.result,/蓝鲸贝壳纪念品/);
+      assert.match(out1.result,/蓝鲸图案的杯子/);
+
+      // 2) Revoking include_facts during search() drops cognition while keeping non-fact plugin experience.
+      ctxSeq=0;flipFacts=true;flipHistory=false;
+      seed.send('response.function_call_arguments.done',{items:[{call_id:'norev-2',name:'whalelife_recall_memory',arguments:'{"query":"蓝鲸"}'}]});
+      await until(()=>seed.events('conversation.item.create').length===2);
+      const out2=JSON.parse(seed.events('conversation.item.create')[1].items[0].content[0].text);
+      assert.equal(out2.status,'completed');
+      assert.match(out2.result,/蓝鲸贝壳纪念品/);
+      assert.ok(!out2.result.includes('蓝鲸图案的杯子'));
+
+      // 3) Revoking history_enabled during search() returns unavailable.
+      ctxSeq=0;flipFacts=false;flipHistory=true;
+      seed.send('response.function_call_arguments.done',{items:[{call_id:'norev-3',name:'whalelife_recall_memory',arguments:'{"query":"蓝鲸"}'}]});
+      await until(()=>seed.events('conversation.item.create').length===3);
+      const out3=JSON.parse(seed.events('conversation.item.create')[2].items[0].content[0].text);
+      assert.equal(out3.status,'unavailable');
+
       client.send({type:'stop'});assert.equal((await client.wait(e=>e.type==='ended')).closed,true);
     });
 });
